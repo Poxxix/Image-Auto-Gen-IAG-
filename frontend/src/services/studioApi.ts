@@ -9,6 +9,7 @@ export type ReferenceStrengthMode =
   | "subject_keep"
   | "style_only"
 export type CarrierOverrideMode = "auto" | "flat_2d" | "in_situ"
+export type RealismMode = "real_world" | "studio_clean" | "creative_fantasy"
 export type RunMode = "fixed" | "continuous"
 export type MetadataExportMode = "csv" | "none"
 
@@ -144,6 +145,57 @@ export const REFERENCE_STRENGTH_OPTIONS: ReadonlyArray<{
     recommendedCategories: [],
   },
 ]
+
+export const REALISM_MODE_OPTIONS: ReadonlyArray<{
+  id: RealismMode
+  label: string
+  shortLabel: string
+  badge: string
+  description: string
+}> = [
+  {
+    id: "real_world",
+    label: "Đời thực 100%",
+    shortLabel: "100% Real-world",
+    badge: "ANTI-AI · REAL CRAFT",
+    description:
+      "Khử bóng nhựa AI & khóa vật lý thật (mực xăm phẳng dưới da thật, nét chì nằm trong thớ giấy, ảnh chụp đời thường + hạt cảm biến tự nhiên)",
+  },
+  {
+    id: "studio_clean",
+    label: "Chỉnh chu Studio",
+    shortLabel: "Studio clean",
+    badge: "POSTER · WALLPAPER",
+    description:
+      "Ánh sáng gọn sạch cho Wallpaper, Poster & sản phẩm thương mại nhưng vẫn giữ bề mặt vật liệu tự nhiên, không giả nhựa CGI",
+  },
+  {
+    id: "creative_fantasy",
+    label: "Giả tưởng / Tự do",
+    shortLabel: "Creative fantasy",
+    badge: "ANIME · CONCEPT",
+    description:
+      "Mở khóa hoàn toàn hiệu ứng 3D nổi, phát sáng, siêu thực & phép thuật cho Anime hoặc Concept Art",
+  },
+]
+
+export function getRecommendedRealismModeForCategory(
+  category: string
+): RealismMode {
+  const low = (category || "").trim().toLowerCase()
+  if (low === "anime" || low.includes("anime")) {
+    return "creative_fantasy"
+  }
+  if (
+    low === "wallpaper" ||
+    low === "posters & visuals" ||
+    low.includes("wallpaper") ||
+    low.includes("poster")
+  ) {
+    return "studio_clean"
+  }
+  return "real_world"
+}
 
 export function getRecommendedRefModeForCategory(
   category: string
@@ -431,6 +483,7 @@ export interface ImageSetJob {
   reference_mode: ReferenceMode
   reference_strength?: ReferenceStrengthMode
   carrier_override?: CarrierOverrideMode
+  realism_mode?: RealismMode
   run_mode: RunMode
   target_count: number
   batch_size: number
@@ -512,6 +565,8 @@ export interface StudioSettings {
   picassy_categories?: string[]
   cdp_slots?: Array<Pick<CdpSlotStatus, "slot_id" | "port" | "label" | "enabled"> & Partial<CdpSlotStatus>>
   optimize_prompt_english: boolean
+  default_realism_mode?: RealismMode
+  natural_sensor_grain?: boolean
   remove_watermark?: boolean
   fresh_chat_per_turn?: boolean
   max_turn_retries?: number
@@ -556,6 +611,7 @@ export interface SystemStatusResponse {
   filename_styles?: FilenameStyle[]
   reference_strength_modes?: ReferenceStrengthMode[]
   carrier_override_modes?: CarrierOverrideMode[]
+  realism_modes?: RealismMode[]
   reference_profiles?: Record<ReferenceStrengthMode, ReferenceModeProfile>
   factory_reference_profiles?: Record<ReferenceStrengthMode, ReferenceModeProfile>
   metadata_providers?: MetadataProviderType[]
@@ -589,6 +645,7 @@ export interface CreateJobPayload {
   reference_mode: ReferenceMode
   reference_strength?: ReferenceStrengthMode
   carrier_override?: CarrierOverrideMode
+  realism_mode?: RealismMode
   run_mode: RunMode
   target_count: number
   batch_size: number
@@ -1064,7 +1121,7 @@ export function getGenerationImageUrl(
 }
 
 export interface EditGenerationImagePayload {
-  operation: "inpaint" | "force_star" | "trim" | "commit_base64"
+  operation: "inpaint" | "force_star" | "natural_grain" | "trim" | "commit_base64"
   source_base64?: string
   mask_base64?: string
   boxes?: Array<{ x: number; y: number; w: number; h: number }>
@@ -1114,6 +1171,8 @@ export interface SuggestAxesPayload {
   model?: string
   reference_ids?: number[]
   use_browser_turn?: boolean
+  category?: string
+  realism_mode?: RealismMode
 }
 
 export interface SuggestAxesResponse {
@@ -1125,6 +1184,7 @@ export interface SuggestAxesResponse {
   base_prompt?: string
   aspect_ratio?: string
   reference_strength?: ReferenceStrengthMode
+  realism_mode?: RealismMode
   active_counts?: Record<string, number>
 }
 
@@ -1147,6 +1207,8 @@ export async function fetchSampleMasterPrompt(payload: {
   template_kind?: string
   target_count?: number
   metadata_language?: string
+  category?: string
+  realism_mode?: RealismMode
 }): Promise<{ prompt: string }> {
   return apiJson<{ prompt: string }>("/api/axes/sample-prompt", {
     method: "POST",

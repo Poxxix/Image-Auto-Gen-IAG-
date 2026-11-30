@@ -271,7 +271,7 @@ export function ReviewDeckModal({
   }
 
   const runPreviewOperation = async (payload: {
-    operation: "inpaint" | "force_star" | "trim"
+    operation: "inpaint" | "force_star" | "natural_grain" | "trim"
     mask_base64?: string
     boxes?: Array<{ x: number; y: number; w: number; h: number }>
     trim_percent?: number
@@ -405,6 +405,11 @@ export function ReviewDeckModal({
       if (e.key.toLowerCase() === "w") {
         e.preventDefault()
         void runPreviewOperation({ operation: "force_star" })
+        return
+      }
+      if (e.key.toLowerCase() === "g") {
+        e.preventDefault()
+        void runPreviewOperation({ operation: "natural_grain" })
         return
       }
       if (e.key.toLowerCase() === "b") {
@@ -640,6 +645,16 @@ export function ReviewDeckModal({
           >
             <Sparkle size={13} />
             Force Star (W)
+          </button>
+
+          <button
+            type="button"
+            disabled={processing || savingDisk}
+            onClick={() => runPreviewOperation({ operation: "natural_grain" })}
+            title="Apply subtle natural sensor micro-grain & anti-plastic tone roll-off (Shortcut: G)"
+            className="inline-flex h-8.5 items-center gap-1.5 rounded-md border border-[#2E2E2E] bg-[#262626] px-2.5 text-xs font-medium text-[#D4D4D4] hover:border-[#525252] hover:text-[#FAFAFA] disabled:opacity-40 cursor-pointer"
+          >
+            Film grain (G)
           </button>
 
           <button

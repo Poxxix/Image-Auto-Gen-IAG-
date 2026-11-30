@@ -16,12 +16,14 @@ from config import (
     MAX_CDP_SLOTS,
     SENSITIVE_SETTING_KEYS,
     format_picassy_keyword,
+    get_recommended_realism_mode_for_category,
     normalize_carrier_override,
     normalize_cdp_slots,
     normalize_export_image_format,
     normalize_filename_style,
     normalize_metadata_export_mode,
     normalize_picassy_categories,
+    normalize_realism_mode,
     normalize_reference_strength,
 )
 
@@ -56,6 +58,7 @@ SCHEMA: Dict[str, str] = {
             reference_mode TEXT DEFAULT 'prompt_only',
             reference_strength TEXT DEFAULT 'balanced',
             carrier_override TEXT DEFAULT 'auto',
+            realism_mode TEXT DEFAULT 'real_world',
             run_mode TEXT DEFAULT 'fixed',
             target_count INTEGER DEFAULT 6,
             batch_size INTEGER DEFAULT 4,
@@ -1023,6 +1026,10 @@ class DatabaseManager:
         data["carrier_override"] = normalize_carrier_override(
             data.get("carrier_override"), default="auto"
         )
+        data["realism_mode"] = normalize_realism_mode(
+            data.get("realism_mode"),
+            default=get_recommended_realism_mode_for_category(data.get("category")),
+        )
         data["preferred_cdp_slot"] = int(data.get("preferred_cdp_slot") or 0)
         data["active_cdp_slot"] = int(data.get("active_cdp_slot") or 0)
         data["caption_prompt"] = data.get("caption_prompt") or ""
@@ -1087,6 +1094,7 @@ class DatabaseManager:
         reference_mode: str = "prompt_only",
         reference_strength: str = "balanced",
         carrier_override: str = "auto",
+        realism_mode: Optional[str] = None,
         run_mode: str = "fixed",
         target_count: int = 6,
         batch_size: int = 4,
@@ -1129,13 +1137,17 @@ class DatabaseManager:
         clean_image_format = normalize_export_image_format(export_image_format)
         clean_ref_strength = normalize_reference_strength(reference_strength, default="balanced")
         clean_carrier = normalize_carrier_override(carrier_override, default="auto")
+        clean_realism = normalize_realism_mode(
+            realism_mode,
+            default=get_recommended_realism_mode_for_category(clean_category),
+        )
 
         now = now_iso()
         with self._conn() as conn:
             cur = conn.execute(
                 """
                 INSERT INTO jobs (
-                    theme, slug, base_prompt, reference_mode, reference_strength, carrier_override, run_mode,
+                    theme, slug, base_prompt, reference_mode, reference_strength, carrier_override, realism_mode, run_mode,
                     target_count, batch_size, session_cap, cycle_references,
                     aspect_ratio, metadata_language, metadata_export_mode,
                     export_image_format, primary_tag, category, filename_style,
@@ -1144,7 +1156,7 @@ class DatabaseManager:
                     model, export_dir, preset_id, fixed_elements_json,
                     variation_axes_json, reference_ids_json, status,
                     current_step, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     clean_theme,
@@ -1153,6 +1165,7 @@ class DatabaseManager:
                     reference_mode,
                     clean_ref_strength,
                     clean_carrier,
+                    clean_realism,
                     run_mode,
                     int(target_count),
                     int(batch_size),
@@ -1308,6 +1321,7 @@ class DatabaseManager:
             "reference_mode",
             "reference_strength",
             "carrier_override",
+            "realism_mode",
             "run_mode",
             "target_count",
             "batch_size",
@@ -1355,6 +1369,10 @@ class DatabaseManager:
         if "carrier_override" in updates:
             updates["carrier_override"] = normalize_carrier_override(
                 updates["carrier_override"], default="auto"
+            )
+        if "realism_mode" in updates:
+            updates["realism_mode"] = normalize_realism_mode(
+                updates["realism_mode"], default="real_world"
             )
         if "preferred_cdp_slot" in updates:
             val = int(updates["preferred_cdp_slot"] or 0)

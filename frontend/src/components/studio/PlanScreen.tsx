@@ -45,9 +45,11 @@ import { Switch } from "@/components/ui/switch"
 import {
   CARRIER_OVERRIDE_OPTIONS,
   EXPORT_IMAGE_FORMAT_OPTIONS,
+  REALISM_MODE_OPTIONS,
   REFERENCE_ADAPTIVE_PRESET_ID,
   REFERENCE_SAFE_AXES_DEFAULTS,
   REFERENCE_STRENGTH_OPTIONS,
+  getRecommendedRealismModeForCategory,
   getReferenceImageUrl,
   suggestVariationAxes,
   type CarrierOverrideMode,
@@ -61,6 +63,7 @@ import {
   type GenerationItem,
   type ImageSetJob,
   type MetadataExportMode,
+  type RealismMode,
   type ReferenceItem,
   type ReferenceModeProfile,
   type ReferenceStrengthMode,
@@ -169,6 +172,8 @@ export function PlanScreen({
     React.useState<ReferenceStrengthMode>("balanced")
   const [carrierOverrideDraft, setCarrierOverrideDraft] =
     React.useState<CarrierOverrideMode>("auto")
+  const [realismModeDraft, setRealismModeDraft] =
+    React.useState<RealismMode>("real_world")
   const [quickCountDraft, setQuickCountDraft] = React.useState<number>(6)
   const [preferredSlotDraft, setPreferredSlotDraft] = React.useState<number>(0)
   const [basePromptDraft, setBasePromptDraft] = React.useState("")
@@ -231,6 +236,10 @@ export function PlanScreen({
     )
     setCarrierOverrideDraft(
       (job.carrier_override as CarrierOverrideMode) || "auto"
+    )
+    setRealismModeDraft(
+      (job.realism_mode as RealismMode) ||
+        getRecommendedRealismModeForCategory(job.category || "")
     )
     setQuickCountDraft(Number(job.target_count || job.generations.length || 6))
     setPreferredSlotDraft(Number(job.preferred_cdp_slot || 0))
@@ -500,6 +509,7 @@ export function PlanScreen({
       if (res.theme) setThemeDraft(res.theme)
       if (res.base_prompt) setBasePromptDraft(res.base_prompt)
       if (res.reference_strength) setReferenceStrengthDraft(res.reference_strength)
+      if (res.realism_mode) setRealismModeDraft(res.realism_mode)
     }
     setFixedDraft({
       subject: res.fixed_elements?.subject || themeDraft.trim() || job.theme,
@@ -548,6 +558,8 @@ export function PlanScreen({
         model: job.model,
         reference_ids: job.reference_ids || [],
         use_browser_turn: true,
+        category: categoryDraft.trim() || job.category || "",
+        realism_mode: realismModeDraft,
       })
       applyAxesResponseToDraft(res, false)
     } catch (err) {
@@ -570,6 +582,7 @@ export function PlanScreen({
         filename_style: filenameStyleDraft,
         reference_strength: referenceStrengthDraft,
         carrier_override: carrierOverrideDraft,
+        realism_mode: realismModeDraft,
         preferred_cdp_slot: preferredSlotDraft,
         base_prompt: basePromptDraft.trim(),
         caption_prompt: captionPromptDraft.trim(),
@@ -792,7 +805,7 @@ export function PlanScreen({
       </div>
 
       {/* Interactive Post-Create Config Audit Strip (Catch & Fix Mistakes in 1 Click) */}
-      <div className="grid grid-cols-2 gap-2.5 rounded-lg border border-[#2E2E2E] bg-[#171717] p-3 sm:grid-cols-3 lg:grid-cols-6">
+      <div className="grid grid-cols-2 gap-2.5 rounded-lg border border-[#2E2E2E] bg-[#171717] p-3 sm:grid-cols-4 lg:grid-cols-7">
         {/* 1. Category */}
         <div className="flex flex-col gap-1 rounded border border-[#262626] bg-[#1C1C1C] px-2.5 py-2">
           <span className="text-[10px] font-medium text-[#8A8A8A]">Category</span>
@@ -809,7 +822,30 @@ export function PlanScreen({
           </select>
         </div>
 
-        {/* 2. Aspect Ratio */}
+        {/* 2. Realism & Craft Physics */}
+        <div className="flex flex-col gap-1 rounded border border-[#262626] bg-[#1C1C1C] px-2.5 py-2">
+          <span className="text-[10px] font-medium text-[#8A8A8A]">Realism physics</span>
+          <select
+            value={
+              job.realism_mode ||
+              getRecommendedRealismModeForCategory(job.category || "")
+            }
+            onChange={(e) =>
+              onUpdateJob(job.id, {
+                realism_mode: e.target.value as RealismMode,
+              })
+            }
+            className="h-7 rounded border border-[#2E2E2E] bg-[#262626] px-1.5 text-xs font-semibold text-[#F5F5F5] outline-none"
+          >
+            {REALISM_MODE_OPTIONS.map((rm) => (
+              <option key={rm.id} value={rm.id}>
+                {rm.label}
+              </option>
+            ))}
+          </select>
+        </div>
+
+        {/* 3. Aspect Ratio */}
         <div className="flex flex-col gap-1 rounded border border-[#262626] bg-[#1C1C1C] px-2.5 py-2">
           <span className="text-[10px] font-medium text-[#8A8A8A]">Aspect ratio</span>
           <select
@@ -1066,6 +1102,37 @@ export function PlanScreen({
                     </option>
                   ))}
                 </select>
+              </div>
+            </div>
+
+            <div className="flex flex-col gap-2">
+              <span className="text-xs font-medium text-[#F5F5F5]">
+                Độ chân thực &amp; Vật lý nghề (Anti-AI &amp; Craft physics)
+              </span>
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                {REALISM_MODE_OPTIONS.map((rm) => {
+                  const activeRm = realismModeDraft === rm.id
+                  return (
+                    <button
+                      key={rm.id}
+                      type="button"
+                      onClick={() => setRealismModeDraft(rm.id)}
+                      className={cn(
+                        "flex flex-col items-start gap-0.5 rounded-md border p-2.5 text-left transition-colors duration-150 cursor-pointer",
+                        activeRm
+                          ? "border-[#FAFAFA] bg-[#262626] text-[#F5F5F5]"
+                          : "border-[#2E2E2E] bg-[#171717] text-[#A3A3A3] hover:border-[#404040]"
+                      )}
+                    >
+                      <span className="text-xs font-semibold text-[#F5F5F5]">
+                        {rm.label}
+                      </span>
+                      <span className="text-[11px] text-[#A3A3A3]">
+                        {rm.description}
+                      </span>
+                    </button>
+                  )
+                })}
               </div>
             </div>
 
@@ -1962,6 +2029,8 @@ export function PlanScreen({
         basePrompt={basePromptDraft || job.base_prompt}
         targetCount={job.counts?.total || job.target_count}
         metadataLanguage={job.metadata_language || "English"}
+        category={categoryDraft || job.category || ""}
+        realismMode={realismModeDraft}
         onApplyImported={(data, opts) => {
           applyAxesResponseToDraft(data, opts.applyMetaFields)
           setShowJobEditor(true)

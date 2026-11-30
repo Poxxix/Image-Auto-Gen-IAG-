@@ -44,10 +44,12 @@ import { Switch } from "@/components/ui/switch"
 import {
   CARRIER_OVERRIDE_OPTIONS,
   EXPORT_IMAGE_FORMAT_OPTIONS,
+  REALISM_MODE_OPTIONS,
   REFERENCE_ADAPTIVE_PRESET_ID,
   REFERENCE_SAFE_AXES_DEFAULTS,
   REFERENCE_STRENGTH_OPTIONS,
   formatPicassyKeyword,
+  getRecommendedRealismModeForCategory,
   getRecommendedRefModeForCategory,
   getReferenceImageUrl,
   suggestVariationAxes,
@@ -60,6 +62,7 @@ import {
   type FilenameStyle,
   type FixedElements,
   type ImageSetJob,
+  type RealismMode,
   type ReferenceModeProfile,
   type ReferenceStrengthMode,
   type JobVariationAxesPool,
@@ -207,7 +210,11 @@ export function CreateScreen({
   const [primaryTag, setPrimaryTag] = React.useState("")
   const primaryTagManualRef = React.useRef(false)
   const refModeManualRef = React.useRef(false)
+  const realismManualRef = React.useRef(false)
   const [category, setCategory] = React.useState<string>(categoryOptions[0] || "Art")
+  const [realismMode, setRealismMode] = React.useState<RealismMode>(
+    getRecommendedRealismModeForCategory(categoryOptions[0] || "Art")
+  )
   const [filenameStyle, setFilenameStyle] = React.useState<FilenameStyle>(
     settings?.default_filename_style || "picassy_slug"
   )
@@ -436,7 +443,13 @@ export function CreateScreen({
     setPrimaryTag(editingJob.primary_tag || editingJob.theme || "")
     primaryTagManualRef.current = true
     refModeManualRef.current = true
-    setCategory(editingJob.category || categoryOptions[0] || "Art")
+    realismManualRef.current = true
+    const nextCat = editingJob.category || categoryOptions[0] || "Art"
+    setCategory(nextCat)
+    setRealismMode(
+      (editingJob.realism_mode as RealismMode) ||
+        getRecommendedRealismModeForCategory(nextCat)
+    )
     setFilenameStyle((editingJob.filename_style as FilenameStyle) || "picassy_slug")
     setPreferredCdpSlot(Number(editingJob.preferred_cdp_slot || 0))
     setBasePrompt(editingJob.base_prompt || "")
@@ -517,6 +530,12 @@ export function CreateScreen({
         primaryTagManualRef.current = true
       }
       if (d.category) setCategory(d.category)
+      if (d.realismMode) {
+        setRealismMode(d.realismMode)
+        realismManualRef.current = true
+      } else if (d.category) {
+        setRealismMode(getRecommendedRealismModeForCategory(d.category))
+      }
       if (d.basePrompt) setBasePrompt(d.basePrompt)
       if (d.referenceMode) setReferenceMode(d.referenceMode)
       if (d.referenceStrength) {
@@ -544,6 +563,7 @@ export function CreateScreen({
           theme,
           primaryTag,
           category,
+          realismMode,
           basePrompt,
           referenceMode,
           referenceStrength,
@@ -562,6 +582,7 @@ export function CreateScreen({
     theme,
     primaryTag,
     category,
+    realismMode,
     basePrompt,
     referenceMode,
     referenceStrength,
@@ -659,6 +680,10 @@ export function CreateScreen({
       if (res.reference_strength) {
         setReferenceStrength(res.reference_strength)
       }
+      if (res.realism_mode) {
+        setRealismMode(res.realism_mode)
+        realismManualRef.current = true
+      }
     }
     setFixedElements({
       subject: res.fixed_elements?.subject || theme.trim(),
@@ -709,6 +734,8 @@ export function CreateScreen({
         model: selectedModel,
         reference_ids: referenceMode === "prompt_only" ? [] : selectedRefIds,
         use_browser_turn: true,
+        category: category.trim(),
+        realism_mode: realismMode,
       })
       applyAxesSuggestionResult(res, false)
     } catch (err) {
@@ -796,6 +823,7 @@ export function CreateScreen({
       reference_mode: referenceMode,
       reference_strength: referenceStrength,
       carrier_override: carrierOverride,
+      realism_mode: realismMode,
       run_mode: runMode,
       target_count: targetCount,
       batch_size: batchSize,
@@ -1072,6 +1100,9 @@ export function CreateScreen({
                       onValueChange={(v) => {
                         if (!v) return
                         setCategory(v)
+                        if (!realismManualRef.current) {
+                          setRealismMode(getRecommendedRealismModeForCategory(v))
+                        }
                         if (!refModeManualRef.current) {
                           const rec = getRecommendedRefModeForCategory(v)
                           setReferenceStrength(rec)
@@ -1129,6 +1160,55 @@ export function CreateScreen({
                     placeholder="Focal objects, textures, or medium details shared across every shot…"
                     className="w-full rounded-md border border-[#2E2E2E] bg-[#262626] p-3 text-xs sm:text-sm text-[#F5F5F5] placeholder:text-[#737373] outline-none focus:border-[#A3A3A3]"
                   />
+                </div>
+
+                {/* Structure 1 + 2: Anti-AI Realism & Craft Physics Engine (Applies to BOTH Pure Prompt & Reference) */}
+                <div className="flex flex-col gap-2 rounded-md border border-[#2E2E2E] bg-[#171717] p-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-[#F5F5F5]">
+                      Độ chân thực &amp; Vật lý nghề (Anti-AI &amp; Craft physics)
+                    </span>
+                    <span className="font-mono-tech text-[10px] text-[#8A8A8A]">
+                      {
+                        REALISM_MODE_OPTIONS.find((rm) => rm.id === realismMode)
+                          ?.badge
+                      }
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-3">
+                    {REALISM_MODE_OPTIONS.map((rm) => {
+                      const activeRm = realismMode === rm.id
+                      return (
+                        <button
+                          key={rm.id}
+                          type="button"
+                          onClick={() => {
+                            realismManualRef.current = true
+                            setRealismMode(rm.id)
+                          }}
+                          className={cn(
+                            "flex flex-col items-start gap-0.5 rounded border p-2 text-left transition-colors duration-150 cursor-pointer",
+                            activeRm
+                              ? "border-[#FAFAFA] bg-[#262626] text-[#F5F5F5]"
+                              : "border-[#2E2E2E] bg-[#121212] text-[#A3A3A3] hover:border-[#404040] hover:text-[#F5F5F5]"
+                          )}
+                        >
+                          <span
+                            className={cn(
+                              "text-xs font-semibold",
+                              activeRm ? "text-[#FAFAFA]" : "text-[#D4D4D4]"
+                            )}
+                          >
+                            {rm.label}
+                          </span>
+                          <span className="line-clamp-2 text-[10px] leading-snug text-[#8A8A8A]">
+                            {rm.description}
+                          </span>
+                        </button>
+                      )
+                    })}
+                  </div>
                 </div>
               </div>
 
@@ -2675,6 +2755,8 @@ export function CreateScreen({
         basePrompt={basePrompt}
         targetCount={runMode === "continuous" ? sessionCap : targetCount}
         metadataLanguage={metadataLanguage}
+        category={category}
+        realismMode={realismMode}
         onApplyImported={(data, opts) =>
           applyAxesSuggestionResult(data, opts.applyMetaFields)
         }
@@ -2715,9 +2797,11 @@ export function CreateScreen({
               </span>
             </div>
             <div className="flex items-center justify-between px-3.5 py-2">
-              <span className="text-[#A3A3A3]">Category</span>
+              <span className="text-[#A3A3A3]">Category &amp; Realism</span>
               <span className="rounded bg-[#262626] px-2 py-0.5 font-semibold text-[#FAFAFA]">
-                {category}
+                {category} ·{" "}
+                {REALISM_MODE_OPTIONS.find((r) => r.id === realismMode)?.label ||
+                  realismMode}
               </span>
             </div>
             <div className="flex items-center justify-between px-3.5 py-2">

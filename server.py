@@ -26,18 +26,21 @@ from config import (
     METADATA_PROVIDERS,
     METADATA_VISION_MODES,
     PROVIDER_MODELS,
+    REALISM_MODES,
     REFERENCE_STRENGTH_MODES,
     REFERENCES_DIR,
     STUDIO_PRESETS,
     ensure_directories,
     format_picassy_keyword,
     get_effective_reference_profiles,
+    get_recommended_realism_mode_for_category,
     normalize_carrier_override,
     normalize_cdp_slots,
     normalize_export_image_format,
     normalize_filename_style,
     normalize_metadata_export_mode,
     normalize_picassy_categories,
+    normalize_realism_mode,
     normalize_reference_mode_profiles,
     normalize_reference_strength,
 )
@@ -70,6 +73,7 @@ from modules.prompt_planner import (
     resolve_axes_and_fixed,
     suggest_axes_for_theme,
 )
+from modules.realism_finisher import apply_natural_realism_finish_bytes
 from modules.reference_sources import (
     discover_pinterest_references,
     save_uploaded_reference,
@@ -146,6 +150,7 @@ class CreateJobRequest(BaseModel):
     reference_mode: str = "prompt_only"          # prompt_only | local_upload | pinterest
     reference_strength: str = "balanced"         # balanced | fashion_vibe | character_lock | layout_map | subject_keep | style_only
     carrier_override: str = "auto"               # auto | flat_2d | in_situ
+    realism_mode: Optional[str] = None           # real_world | studio_clean | creative_fantasy
     run_mode: str = "fixed"                      # fixed | continuous
     target_count: int = Field(default=6, ge=1, le=1000)
     batch_size: int = Field(default=4, ge=1, le=50)
@@ -177,6 +182,7 @@ class UpdateJobRequest(BaseModel):
     reference_mode: Optional[str] = None
     reference_strength: Optional[str] = None
     carrier_override: Optional[str] = None
+    realism_mode: Optional[str] = None
     run_mode: Optional[str] = None
     target_count: Optional[int] = None
     batch_size: Optional[int] = None
@@ -252,6 +258,8 @@ class SuggestAxesRequest(BaseModel):
     model: str = "chrome-cdp/gemini"
     reference_ids: List[int] = Field(default_factory=list)
     use_browser_turn: bool = True
+    category: str = ""
+    realism_mode: Optional[str] = None
 
 
 class SamplePromptRequest(BaseModel):
@@ -260,6 +268,8 @@ class SamplePromptRequest(BaseModel):
     template_kind: str = "adaptive"
     target_count: int = Field(default=20, ge=1, le=1000)
     metadata_language: str = "English"
+    category: str = ""
+    realism_mode: str = "real_world"
 
 
 class ImportAxesRequest(BaseModel):
@@ -310,6 +320,7 @@ def get_system_status() -> Dict[str, Any]:
         "filename_styles": FILENAME_STYLES,
         "reference_strength_modes": REFERENCE_STRENGTH_MODES,
         "carrier_override_modes": CARRIER_OVERRIDE_MODES,
+        "realism_modes": REALISM_MODES,
         "reference_profiles": get_effective_reference_profiles(
             settings.get("reference_mode_profiles")
         ),
@@ -379,6 +390,8 @@ def api_suggest_axes(req: SuggestAxesRequest) -> Dict[str, Any]:
             model=req.model,
             reference_ids=req.reference_ids,
             use_browser_turn=req.use_browser_turn,
+            category=req.category,
+            realism_mode=req.realism_mode,
         )
         db.log_activity(
             f"Suggested custom Continuity & 4 Variation Axes for '{req.theme.strip()}' via {res.get('source_label')}.",
@@ -403,6 +416,8 @@ def api_axes_sample_prompt(req: SamplePromptRequest) -> Dict[str, Any]:
             template_kind=req.template_kind,
             target_count=req.target_count,
             metadata_language=req.metadata_language,
+            category=req.category,
+            realism_mode=req.realism_mode,
         )
     }
 
@@ -604,6 +619,29 @@ def api_create_job(req: CreateJobRequest) -> Dict[str, Any]:
     if req.export_root_dir and req.export_root_dir.strip():
         db.update_settings({"export_root_dir": export_root})
 
+    settings_snapshot = db.get_settings(include_secrets=False)
+    allowed_cats = normalize_picassy_categories(
+        settings_snapshot.get("picassy_categories") or DEFAULT_PICASSY_CATEGORIES
+    )
+    clean_category = (req.category or "").strip()
+    if clean_category:
+        matched_cat = next((c for c in allowed_cats if c.lower() == clean_category.lower()), None)
+        if not matched_cat:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Category '{clean_category}' is not in configured Picassy categories: {', '.join(allowed_cats)}.",
+            )
+        clean_category = matched_cat
+
+    try:
+        clean_realism = normalize_realism_mode(
+            req.realism_mode,
+            default=get_recommended_realism_mode_for_category(clean_category),
+            strict=req.realism_mode is not None and bool(str(req.realism_mode).strip()),
+        )
+    except ValueError as verr:
+        raise HTTPException(status_code=400, detail=str(verr))
+
     ref_strength = normalize_reference_strength(req.reference_strength, default="balanced")
     carrier_ov = normalize_carrier_override(req.carrier_override, default="auto")
 
@@ -642,6 +680,8 @@ def api_create_job(req: CreateJobRequest) -> Dict[str, Any]:
             preset_id=effective_preset_id,
             fixed_elements=resolved_fixed,
             variation_axes=resolved_axes,
+            category=clean_category,
+            realism_mode=clean_realism,
         )
     except ValueError as verr:
         raise HTTPException(status_code=400, detail=str(verr))
@@ -653,7 +693,6 @@ def api_create_job(req: CreateJobRequest) -> Dict[str, Any]:
     except ValueError as verr:
         raise HTTPException(status_code=400, detail=str(verr))
 
-    settings_snapshot = db.get_settings(include_secrets=False)
     default_fmt = settings_snapshot.get("export_image_format") or "original"
     try:
         image_format = normalize_export_image_format(
@@ -676,18 +715,6 @@ def api_create_job(req: CreateJobRequest) -> Dict[str, Any]:
 
     raw_pt = (req.primary_tag or "").strip() or req.theme.strip()
     clean_primary_tag = format_picassy_keyword(raw_pt) or raw_pt
-    allowed_cats = normalize_picassy_categories(
-        settings_snapshot.get("picassy_categories") or DEFAULT_PICASSY_CATEGORIES
-    )
-    clean_category = (req.category or "").strip()
-    if clean_category:
-        matched_cat = next((c for c in allowed_cats if c.lower() == clean_category.lower()), None)
-        if not matched_cat:
-            raise HTTPException(
-                status_code=400,
-                detail=f"Category '{clean_category}' is not in configured Picassy categories: {', '.join(allowed_cats)}.",
-            )
-        clean_category = matched_cat
 
     job = db.create_job(
         theme=req.theme,
@@ -695,6 +722,7 @@ def api_create_job(req: CreateJobRequest) -> Dict[str, Any]:
         reference_mode=req.reference_mode,
         reference_strength=ref_strength,
         carrier_override=carrier_ov,
+        realism_mode=clean_realism,
         run_mode=req.run_mode,
         target_count=req.target_count,
         batch_size=req.batch_size,
@@ -809,6 +837,14 @@ def api_update_job(job_id: int, req: UpdateJobRequest) -> Dict[str, Any]:
         try:
             updates["carrier_override"] = normalize_carrier_override(
                 updates["carrier_override"], strict=True
+            )
+        except ValueError as verr:
+            raise HTTPException(status_code=400, detail=str(verr))
+
+    if "realism_mode" in updates:
+        try:
+            updates["realism_mode"] = normalize_realism_mode(
+                updates["realism_mode"], strict=True
             )
         except ValueError as verr:
             raise HTTPException(status_code=400, detail=str(verr))
@@ -933,6 +969,8 @@ def api_update_job(job_id: int, req: UpdateJobRequest) -> Dict[str, Any]:
                 fixed_elements=refreshed.get("fixed_elements"),
                 variation_axes=refreshed.get("variation_axes"),
                 existing_prompts=existing_prompts,
+                category=str(refreshed.get("category") or ""),
+                realism_mode=refreshed.get("realism_mode"),
             )
             db.create_generations_bulk(job_id, new_turns)
         updated = db.get_job(job_id) or refreshed
@@ -947,6 +985,8 @@ def api_update_job(job_id: int, req: UpdateJobRequest) -> Dict[str, Any]:
             "variation_axes",
             "reference_strength",
             "carrier_override",
+            "realism_mode",
+            "category",
         )
     ):
         job_fixed = updated.get("fixed_elements") or {}
@@ -955,6 +995,8 @@ def api_update_job(job_id: int, req: UpdateJobRequest) -> Dict[str, Any]:
         custom_label = str(job_va.get("custom_axis_label") or "Custom Variation")
         ref_str = str(updated.get("reference_strength") or "balanced")
         car_ov = str(updated.get("carrier_override") or "auto")
+        job_cat = str(updated.get("category") or "")
+        job_rm = updated.get("realism_mode")
         for gen in updated.get("generations") or []:
             if gen.get("status") == "planned" and not gen.get("is_locked"):
                 turn_axes = dict(gen.get("variation_axes") or {})
@@ -973,6 +1015,8 @@ def api_update_job(job_id: int, req: UpdateJobRequest) -> Dict[str, Any]:
                     variation_number=int(gen["index_num"]),
                     enabled_axes=job_enabled,
                     custom_axis_label=custom_label,
+                    category=job_cat,
+                    realism_mode=job_rm,
                 )
                 db.update_generation(
                     gen["id"],
@@ -1070,6 +1114,8 @@ def api_replan_job(job_id: int) -> Dict[str, Any]:
         fixed_elements=refreshed.get("fixed_elements"),
         variation_axes=refreshed.get("variation_axes"),
         existing_prompts=existing_prompts,
+        category=str(refreshed.get("category") or ""),
+        realism_mode=refreshed.get("realism_mode"),
     )
 
     db.create_generations_bulk(job_id, new_turns)
@@ -1109,6 +1155,8 @@ def api_add_generation(job_id: int, req: AddGenerationRequest) -> Dict[str, Any]
             fixed_elements=job.get("fixed_elements"),
             variation_axes=job.get("variation_axes"),
             existing_prompts=[g["prompt_final"] for g in gens],
+            category=str(job.get("category") or ""),
+            realism_mode=job.get("realism_mode"),
         )[0]
         prompt_final = planned["prompt_final"]
         turn_axes = planned["variation_axes"]
@@ -1261,6 +1309,8 @@ def api_update_generation(gen_id: int, req: UpdateGenerationRequest) -> Dict[str
             variation_number=int(gen["index_num"]),
             enabled_axes=job_va.get("enabled_axes"),
             custom_axis_label=str(turn_axes.get("custom_axis_label") or job_va.get("custom_axis_label") or "Custom Variation"),
+            category=str(job.get("category") or ""),
+            realism_mode=job.get("realism_mode"),
         )
 
     # If title and description are both provided on a metadata_pending item, mark it completed
@@ -1395,6 +1445,9 @@ def api_edit_generation_image(
             res = remove_gemini_watermark_bytes(working_bytes, force=True)
             out_bytes = res["raw_bytes"]
             label = "Force-cleaned Gemini star watermark"
+        elif op == "natural_grain":
+            out_bytes = apply_natural_realism_finish_bytes(working_bytes, strength=1.0)
+            label = "Applied natural sensor micro-grain & anti-plastic tone finish"
         elif op == "trim":
             out_bytes = trim_image_edges_bytes(
                 working_bytes,
@@ -1571,6 +1624,15 @@ def api_update_settings(updates: Dict[str, Any]) -> Dict[str, Any]:
         try:
             updates["default_filename_style"] = normalize_filename_style(
                 updates["default_filename_style"],
+                strict=True,
+            )
+        except ValueError as verr:
+            raise HTTPException(status_code=400, detail=str(verr))
+
+    if "default_realism_mode" in updates:
+        try:
+            updates["default_realism_mode"] = normalize_realism_mode(
+                updates["default_realism_mode"],
                 strict=True,
             )
         except ValueError as verr:

@@ -467,6 +467,8 @@ class JobRunner:
             fixed_elements=job.get("fixed_elements"),
             variation_axes=job.get("variation_axes"),
             existing_prompts=existing_prompts,
+            category=str(job.get("category") or ""),
+            realism_mode=job.get("realism_mode"),
         )
         db.create_generations_bulk(job_id, new_turns)
         db.log_activity(
@@ -684,6 +686,8 @@ class JobRunner:
                 strong_variation=True,
                 enabled_axes=(job.get("variation_axes") or {}).get("enabled_axes"),
                 custom_axis_label=str((job.get("variation_axes") or {}).get("custom_axis_label") or "Custom Variation"),
+                category=str(job.get("category") or ""),
+                realism_mode=job.get("realism_mode"),
             )
             gen = db.update_generation(gen_id, prompt_final=active_prompt) or gen
             _log("Retrying with style-DNA prompt only (dropped sticky input reference).")

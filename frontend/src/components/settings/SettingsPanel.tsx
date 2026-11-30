@@ -108,6 +108,8 @@ export function SettingsPanel({
       DEFAULT_PICASSY_CATEGORIES,
     cdp_slots: settings?.cdp_slots || DEFAULT_SLOTS,
     optimize_prompt_english: settings?.optimize_prompt_english ?? true,
+    default_realism_mode: settings?.default_realism_mode || "real_world",
+    natural_sensor_grain: settings?.natural_sensor_grain ?? true,
     remove_watermark: settings?.remove_watermark ?? true,
     fresh_chat_per_turn: settings?.fresh_chat_per_turn ?? true,
     max_turn_retries: settings?.max_turn_retries ?? 2,
@@ -908,6 +910,23 @@ export function SettingsPanel({
                     checked={form.remove_watermark ?? true}
                     onCheckedChange={(checked) =>
                       setForm((f) => ({ ...f, remove_watermark: checked }))
+                    }
+                  />
+                </div>
+
+                <div className="flex items-center justify-between gap-4 py-3">
+                  <div>
+                    <p className="text-xs font-medium text-[#F5F5F5]">
+                      Natural sensor micro-grain &amp; anti-plastic tone finish
+                    </p>
+                    <p className="text-[11px] text-[#737373]">
+                      Adds subtle ~1.2% midtone sensor/paper grain and gentle highlight roll-off on Real-World sets to eliminate waxy AI sheen
+                    </p>
+                  </div>
+                  <Switch
+                    checked={form.natural_sensor_grain ?? true}
+                    onCheckedChange={(checked) =>
+                      setForm((f) => ({ ...f, natural_sensor_grain: checked }))
                     }
                   />
                 </div>

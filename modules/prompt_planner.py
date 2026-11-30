@@ -13,7 +13,9 @@ from config import (
     PROVIDER_MODELS,
     STUDIO_PRESETS,
     get_effective_reference_profiles,
+    get_recommended_realism_mode_for_category,
     normalize_carrier_override,
+    normalize_realism_mode,
     normalize_reference_strength,
 )
 from database.db_manager import db
@@ -392,7 +394,7 @@ def _compact_prompt_clause(
         "easy to read at thumbnail size",
     )
     if has_reference:
-        # Reference role header already governs how the reference subject/style is used
+        # Reference role header already governs how the reference subject/style/carrier is used
         meta_noise_patterns = meta_noise_patterns + (
             "preserve the reference",
             "carry over the reference",
@@ -400,6 +402,8 @@ def _compact_prompt_clause(
             "derive the tonal range",
             "follow the reference",
             "taking cues from its",
+            "present the artwork",
+            "show the finished drawing",
         )
 
     for sent in sentences:
@@ -419,7 +423,7 @@ def _compact_prompt_clause(
     clipped = " ".join(words[:max_words]).rstrip(" ,;:-")
     # Remove trailing dangling prepositions/conjunctions
     while clipped and clipped.split()[-1].lower() in {
-        "and", "or", "with", "in", "on", "of", "to", "for", "from", "by", "the", "a", "an", "while", "so"
+        "and", "or", "with", "in", "on", "of", "to", "for", "from", "by", "the", "a", "an", "while", "so", "soft", "added"
     }:
         parts = clipped.split()[:-1]
         if not parts:
@@ -456,6 +460,170 @@ def _build_carrier_clause(ref_mode: str, carrier_override: str) -> str:
     return "freely staging a fresh scene medium"
 
 
+_REAL_WORLD_TRAP_REPLACEMENTS: tuple[tuple[str, str], ...] = (
+    (
+        r"\b(?:the\s+)?(?:very\s+)?(?:deepest\s+point\s+of\s+the\s+)?3d\s+void\b",
+        "trompe-l'oeil drop-shadow shading",
+    ),
+    (
+        r"\b(?:carved|hollow|sunken|excavated)\s+(?:3d\s+)?(?:void|cavity|hole|chasm|pit)(?:\s+in(?:to)?\s+(?:human\s+)?(?:skin|flesh))?\b",
+        "flat shaded illusion on intact skin",
+    ),
+    (
+        r"\bembedded\s+(?:deep\s+)?in(?:to)?\s+(?:human\s+)?(?:skin|flesh)\b",
+        "tattooed into intact human skin",
+    ),
+    (
+        r"\braised\s+(?:3d\s+)?(?:metallic|metal|gold|chrome|silver)(?:\s+filigree)?(?:\s+surface|\s+relief)?\b",
+        "flat shaded ink linework",
+    ),
+    (r"\bsurface\s+topography\b", "natural skin grain"),
+    (r"\b3d\s+illusion\s+tattoo\b", "flat trompe-l'oeil shaded tattoo"),
+    (
+        r"\b(?:floating|popping|rising|leaping|protruding)\s+(?:physically\s+)?(?:off|out\s+of|above)\s+the\s+(?:page|paper|sketchbook|canvas)\b",
+        "shaded with flat 2D anamorphic depth on the paper",
+    ),
+    (r"\bhyper[- ]?realistic\b", "authentic real-life"),
+    (r"\bphotorealistic\s+cgi\b", "natural photograph"),
+    (r"\bultra[- ]?(?:sharp|crisp|clean|detailed|hd)\b", "natural"),
+    (r"\brazor[- ]?sharp\b", "clear"),
+    (r"\b(?:extreme|ultra[- ]?shallow|shallow)\s+depth\s+of\s+field\b", "natural lens focus"),
+    (r"\b(?:creamy\s+|heavy\s+)?bokeh\b", "natural background falloff"),
+    (r"\bdirectional\s+studio\s+lighting\b", "natural ambient light"),
+    (r"\bdramatic\s+studio\s+(?:rim\s+|key\s+|spot)?lighting\b", "natural side light"),
+    (
+        r"\b(?:4k\s+retinal\s+clarity|8k|uhd|hdr|octane\s+render|unreal\s+engine|ray[- ]?traced|cgi)\b",
+        "",
+    ),
+    (
+        r"\b(?:surreal|ethereal|mystical|magical|bioluminescent|otherworldly|artisanal\s+precision|masterpiece|airbrushed)\b",
+        "",
+    ),
+)
+
+_STUDIO_CLEAN_TRAP_REPLACEMENTS: tuple[tuple[str, str], ...] = (
+    (r"\b(?:the\s+)?(?:very\s+)?(?:deepest\s+point\s+of\s+the\s+)?3d\s+void\b", "focal depth"),
+    (r"\bembedded\s+(?:deep\s+)?in(?:to)?\s+(?:human\s+)?(?:skin|flesh)\b", "applied on skin"),
+    (r"\b(?:8k|octane\s+render|unreal\s+engine|ray[- ]?traced)\b", ""),
+)
+
+
+def sanitize_ai_slop_terms(text: str, realism_mode: str = "real_world") -> str:
+    """
+    Structure 1 De-Slop Sanitizer:
+    Strips or translates CGI/fantasy buzzwords (`hyper-realistic`, `3D void`, `embedded in skin`,
+    `raised metallic filigree`, `surreal`, `extreme depth of field`, `8k`) into grounded real-world
+    terms when `realism_mode` is `real_world` (or light cleanup in `studio_clean`).
+    Leaves `creative_fantasy` 100% untouched.
+    """
+    s = str(text or "").strip()
+    if not s:
+        return ""
+    rm = normalize_realism_mode(realism_mode, default="real_world")
+    if rm == "creative_fantasy":
+        return s
+
+    rules = _REAL_WORLD_TRAP_REPLACEMENTS if rm == "real_world" else _STUDIO_CLEAN_TRAP_REPLACEMENTS
+    for pattern, repl in rules:
+        s = re.sub(pattern, repl, s, flags=re.IGNORECASE)
+
+    s = re.sub(r"\(\s*\)", "", s)
+    s = re.sub(r"\s*,\s*,+", ", ", s)
+    s = re.sub(r"\s*;\s*;+", "; ", s)
+    s = re.sub(r"(?:^|(?<=[.;,]))\s*[,;]+\s*", " ", s)
+    s = re.sub(r"\s{2,}", " ", s).strip(" ,;-")
+    return s
+
+
+def _build_craft_physics_clause(
+    theme: str,
+    category: str = "",
+    realism_mode: str = "real_world",
+    has_reference: bool = False,
+    carrier_override: str = "auto",
+) -> str:
+    """
+    Structure 2 Craft Physics & Reference Reality Grounding Engine (~16-22 words):
+    Enforces real-world material physics per craft domain (flat dermal ink in skin pores for Tattoos,
+    flat graphite/pigment in paper tooth for Art, wearable gel on natural 5-finger hands for Nail,
+    candid 35mm/smartphone optics & sewable fabric for Fashion/Photo) and grounds synthetic reference traits.
+    """
+    rm = normalize_realism_mode(
+        realism_mode,
+        default=get_recommended_realism_mode_for_category(category),
+    )
+    if rm == "creative_fantasy":
+        return ""
+    if rm == "studio_clean":
+        return "Material finish: clean physical textures and natural highlight roll-off without plastic CGI sheen."
+
+    comb = f"{category} {theme}".lower()
+    cat_low = (category or "").strip().lower()
+    co = normalize_carrier_override(carrier_override, default="auto")
+    ref_ground = "ground input into " if has_reference else ""
+
+    # 1. Tattoos (including trap themes like "3D Tattoo", "Metallic Tattoo")
+    if cat_low == "tattoos" or any(
+        kw in comb for kw in ("tattoo", "inked", "hình xăm", "flash sheet")
+    ):
+        if co == "flat_2d":
+            return (
+                f"Craft physics: {ref_ground}hand-drawn matte tattoo ink on real paper grain, "
+                "authentic needle line weights, zero 3D render or glow."
+            )
+        if any(kw in comb for kw in ("3d", "illusion", "metallic", "chrome", "gold")):
+            return (
+                f"Craft physics: {ref_ground}strictly flat 2D dermal tattoo ink in intact skin pores "
+                "using drop-shadow shading—no carved flesh holes, raised metal, or CGI glow."
+            )
+        return (
+            f"Craft physics: {ref_ground}real matte tattoo pigment settled under natural skin pores, "
+            "authentic needle linework, ordinary indoor light, zero waxy CGI."
+        )
+
+    # 2. Art / Drawings / Paintings (including trap themes like "3D Pencil Art")
+    if cat_low == "art" or any(
+        kw in comb
+        for kw in (
+            "pencil",
+            "charcoal",
+            "sketch",
+            "watercolor",
+            "acrylic",
+            "oil paint",
+            "gouache",
+            "pastel",
+            "drawing",
+            "tranh",
+            "vẽ",
+        )
+    ):
+        if any(kw in comb for kw in ("3d", "illusion", "anamorphic")):
+            return (
+                f"Craft physics: {ref_ground}strictly flat graphite/pigment marks inside real sketchbook "
+                "paper tooth on a desk—2D anamorphic shading only, nothing floating off paper."
+            )
+        return (
+            f"Craft physics: {ref_ground}hand-applied strokes on real paper/canvas tooth, "
+            "natural matte pigment, unstaged daylight, zero digital airbrush or glow."
+        )
+
+    # 3. Nail / Manicure
+    if cat_low == "nail" or any(
+        kw in comb for kw in ("nail", "manicure", "pedicure", "móng")
+    ):
+        return (
+            f"Craft physics: {ref_ground}wearable salon manicure on natural five-finger hand anatomy "
+            "with real cuticle/skin texture in daylight, zero plastic smoothing."
+        )
+
+    # 4. Fashion / Photography / Everyday Real-World
+    return (
+        f"Real-world optics: {ref_ground}candid 35mm or smartphone photo, unretouched skin pores, "
+        "wearable sewable fabric drape, natural ambient light, zero waxy AI sheen."
+    )
+
+
 def compose_prompt_from_axes(
     theme: str,
     base_prompt: str,
@@ -471,13 +639,15 @@ def compose_prompt_from_axes(
     enabled_axes: Optional[Dict[str, bool]] = None,
     custom_axis_label: str = "Custom Variation",
     nuance_tag: str = "",
+    category: str = "",
+    realism_mode: Optional[str] = None,
 ) -> str:
     """
-    Constructs a focused, high-success 70-115 word `prompt_final`:
-    1. Clear 1-sentence Reference Role (`subject_keep` | `balanced` | `style_only`) or Core Subject.
-    2. Turn Variation Axes placed UP FRONT (Sentence #2) so Gemini applies variations reliably.
-    3. Non-redundant Style/Continuity rules (never letting generic preset text fight reference Style DNA).
-    4. Clean aspect ratio & pure-visual constraint.
+    Constructs a focused, natural 75-135 word `prompt_final` combining:
+    1. Clear 1-sentence Reference Intent Role or Grounded Core Subject.
+    2. Cohesive Turn Variation flow at Sentence #2 (preserving Composition & Custom Axis hooks).
+    3. De-Slop sanitized Continuity + Real-World Craft Physics & Reference Grounding.
+    4. Clean aspect ratio & unretouched capture constraint.
     """
     ratio_labels = {
         "1:1": "1:1 square",
@@ -490,33 +660,50 @@ def compose_prompt_from_axes(
     active_axes = normalize_enabled_axes(raw_enabled=enabled_axes)
     active_fixed = normalize_enabled_fixed(fixed_elements)
     ref_mode = normalize_reference_strength(reference_strength, default="balanced")
+    eff_realism = normalize_realism_mode(
+        realism_mode,
+        default=get_recommended_realism_mode_for_category(category),
+    )
     clean_theme = theme.strip()
 
-    # Build concise Turn Variation Axes first so they sit at Sentence #2 (maximum model attention)
+    def _clean_clause(raw_txt: Any, max_w: int) -> str:
+        sanitized = sanitize_ai_slop_terms(str(raw_txt or ""), realism_mode=eff_realism)
+        return _compact_prompt_clause(
+            sanitized,
+            max_w,
+            has_reference=has_reference,
+            theme=clean_theme,
+        )
+
+    # Build cohesive Turn Variation flow up front (Sentence #2)
+    dense_axes = sum(1 for k in ("camera_angles", "compositions", "lighting", "atmospheres", "custom_axis") if active_axes.get(k)) >= 4
+    ax_cap = 12 if dense_axes else 14
     axis_parts: List[str] = []
-    if active_axes.get("camera_angles", True) and turn_axes.get("camera_angle"):
-        ax = _compact_prompt_clause(str(turn_axes["camera_angle"]), 16, has_reference=has_reference, theme=clean_theme)
-        if ax:
-            axis_parts.append(f"Perspective: {ax}")
     if active_axes.get("compositions", True) and turn_axes.get("composition"):
-        ax = _compact_prompt_clause(str(turn_axes["composition"]), 16, has_reference=has_reference, theme=clean_theme)
+        ax = _clean_clause(turn_axes["composition"], ax_cap)
         if ax:
             axis_parts.append(f"Composition: {ax}")
+    if active_axes.get("camera_angles", True) and turn_axes.get("camera_angle"):
+        ax = _clean_clause(turn_axes["camera_angle"], ax_cap - 1)
+        if ax:
+            axis_parts.append(f"angle: {ax}" if axis_parts else f"Perspective: {ax}")
     if active_axes.get("lighting", True) and turn_axes.get("lighting"):
-        ax = _compact_prompt_clause(str(turn_axes["lighting"]), 15, has_reference=has_reference, theme=clean_theme)
+        ax = _clean_clause(turn_axes["lighting"], ax_cap - 1)
         if ax:
-            axis_parts.append(f"Lighting: {ax}")
+            axis_parts.append(f"light: {ax}" if axis_parts else f"Lighting: {ax}")
     if active_axes.get("atmospheres", True) and turn_axes.get("atmosphere"):
-        ax = _compact_prompt_clause(str(turn_axes["atmosphere"]), 15, has_reference=has_reference, theme=clean_theme)
+        ax = _clean_clause(turn_axes["atmosphere"], ax_cap - 2)
         if ax:
-            axis_parts.append(f"Backdrop: {ax}")
+            axis_parts.append(f"setting: {ax}" if axis_parts else f"Backdrop: {ax}")
     if turn_axes.get("custom_axis") and (active_axes.get("custom_axis", False) or "custom_axis" in turn_axes):
         lbl = str(turn_axes.get("custom_axis_label") or custom_axis_label or "Technique").strip()
-        ax = _compact_prompt_clause(str(turn_axes["custom_axis"]), 16, has_reference=has_reference, theme=clean_theme)
+        ax = _clean_clause(turn_axes["custom_axis"], ax_cap)
         if ax:
             axis_parts.append(f"{lbl}: {ax}")
     if nuance_tag:
-        axis_parts.append(f"Detail focus: {nuance_tag.rstrip('.')}")
+        clean_nuance = sanitize_ai_slop_terms(nuance_tag.rstrip("."), realism_mode=eff_realism)
+        if clean_nuance:
+            axis_parts.append(f"nuance: {clean_nuance}")
 
     segments: List[str] = []
 
@@ -580,19 +767,14 @@ def compose_prompt_from_axes(
             )
 
         if axis_parts:
-            segments.append(". ".join(axis_parts) + ".")
+            segments.append("; ".join(axis_parts) + ".")
 
-        # Keep only non-generic, non-contradictory continuity notes when reference image already supplies Style DNA
-        compact_base = _compact_prompt_clause(base_prompt, 22, has_reference=True, theme=clean_theme)
+        compact_base = _clean_clause(base_prompt, 12)
         if compact_base:
-            segments.append(f"Direction: {compact_base}.")
+            segments.append(f"{compact_base}.")
 
         ref_fixed_parts: List[str] = []
-        for field_key, label in (
-            ("subject", "Subject note"),
-            ("style", "Medium"),
-            ("color_palette", "Palette"),
-        ):
+        for field_key in ("subject", "style", "color_palette"):
             if not active_fixed.get(field_key, True):
                 continue
             raw_val = str(fixed_elements.get(field_key) or "").strip()
@@ -600,44 +782,66 @@ def compose_prompt_from_axes(
                 continue
             if raw_val.lower().rstrip(".") in _GENERIC_DEFAULT_STYLE_SNIPPETS:
                 continue
-            cleaned_val = _compact_prompt_clause(raw_val, 15, has_reference=True, theme=clean_theme)
+            cleaned_val = _clean_clause(raw_val, 9)
             if cleaned_val:
-                ref_fixed_parts.append(f"{label}: {cleaned_val}")
+                ref_fixed_parts.append(cleaned_val)
         if ref_fixed_parts:
-            segments.append(". ".join(ref_fixed_parts) + ".")
+            segments.append(", ".join(ref_fixed_parts[:2]) + ".")
     else:
-        compact_base = _compact_prompt_clause(base_prompt, 26, has_reference=False, theme=clean_theme)
-        lead = f"Theme: \"{clean_theme}\"."
+        compact_base = _clean_clause(base_prompt, 20)
+        lead = f'"{clean_theme}"'
         if compact_base:
-            lead += f" {compact_base}."
+            lead = f'{lead} — {compact_base}.'
+        else:
+            lead = f"Subject: {lead}."
         segments.append(lead)
 
         if axis_parts:
-            segments.append(". ".join(axis_parts) + ".")
+            segments.append("; ".join(axis_parts) + ".")
 
-        fixed_parts: List[str] = []
+        fixed_prose_parts: List[str] = []
         if active_fixed.get("subject", True) and fixed_elements.get("subject"):
-            v = _compact_prompt_clause(str(fixed_elements["subject"]), 16, has_reference=False, theme=clean_theme)
+            v = _clean_clause(fixed_elements["subject"], 14)
             if v and v.lower() != clean_theme.lower():
-                fixed_parts.append(f"Subject: {v}")
+                fixed_prose_parts.append(v)
         if active_fixed.get("style", True) and fixed_elements.get("style"):
-            v = _compact_prompt_clause(str(fixed_elements["style"]), 16, has_reference=False, theme=clean_theme)
+            v = _clean_clause(fixed_elements["style"], 14)
             if v:
-                fixed_parts.append(f"Style: {v}")
+                fixed_prose_parts.append(v)
         if active_fixed.get("color_palette", True) and fixed_elements.get("color_palette"):
-            v = _compact_prompt_clause(str(fixed_elements["color_palette"]), 14, has_reference=False, theme=clean_theme)
+            v = _clean_clause(fixed_elements["color_palette"], 12)
             if v:
-                fixed_parts.append(f"Palette: {v}")
-        if active_fixed.get("brand_mood", True) and fixed_elements.get("brand_mood"):
-            v = _compact_prompt_clause(str(fixed_elements["brand_mood"]), 12, has_reference=False, theme=clean_theme)
+                fixed_prose_parts.append(f"palette of {v}" if not v.lower().startswith("palette") else v)
+        if (
+            eff_realism != "real_world"
+            and active_fixed.get("brand_mood", True)
+            and fixed_elements.get("brand_mood")
+        ):
+            v = _clean_clause(fixed_elements["brand_mood"], 10)
             if v:
-                fixed_parts.append(f"Mood: {v}")
-        if fixed_parts:
-            segments.append(". ".join(fixed_parts) + ".")
+                fixed_prose_parts.append(v)
+        if fixed_prose_parts:
+            prose_sent = ", ".join(fixed_prose_parts)
+            segments.append(prose_sent[0].upper() + prose_sent[1:] + ".")
 
-    segments.append(
-        f"Format: {ratio_desc} (variation #{variation_number}); pure artwork/photograph only, no text, borders, or watermarks."
+    physics_clause = _build_craft_physics_clause(
+        theme=clean_theme,
+        category=category,
+        realism_mode=eff_realism,
+        has_reference=has_reference,
+        carrier_override=carrier_override,
     )
+    if physics_clause:
+        segments.append(physics_clause)
+
+    if eff_realism == "real_world":
+        segments.append(
+            f"Format: {ratio_desc} (#{variation_number}); authentic unretouched capture, no text, borders, or watermarks."
+        )
+    else:
+        segments.append(
+            f"Format: {ratio_desc} (#{variation_number}); pure visual only, no text, borders, or watermarks."
+        )
     return " ".join(segments)
 
 
@@ -657,6 +861,8 @@ def plan_job_variations(
     fixed_elements: Optional[Dict[str, Any]] = None,
     variation_axes: Optional[Dict[str, Any]] = None,
     existing_prompts: Optional[List[str]] = None,
+    category: str = "",
+    realism_mode: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     """
     Plans `count` distinct turns starting at `start_index` (scales cleanly from 1 to 1000+):
@@ -767,6 +973,8 @@ def plan_job_variations(
                 enabled_axes=enabled_axes,
                 custom_axis_label=custom_label,
                 nuance_tag=nuance,
+                category=category,
+                realism_mode=realism_mode,
             )
             norm = prompt_final.strip().lower()
             if norm not in used_prompts or attempt >= 24:
@@ -851,6 +1059,8 @@ def mutate_generation_variation(
             enabled_axes=enabled_axes,
             custom_axis_label=custom_label,
             nuance_tag=nuance,
+            category=str(job.get("category") or ""),
+            realism_mode=job.get("realism_mode"),
         )
         if new_prompt.strip().lower() not in used:
             return {
@@ -869,13 +1079,46 @@ def mutate_generation_variation(
 # =============================================================================
 # 3-Tier AI Axes & Continuity Suggestion Engine
 # =============================================================================
+def _build_craft_guardrail_instructions(
+    theme: str,
+    category: str = "",
+    realism_mode: str = "real_world",
+) -> str:
+    rm = normalize_realism_mode(
+        realism_mode,
+        default=get_recommended_realism_mode_for_category(category),
+    )
+    if rm == "creative_fantasy":
+        return (
+            "REALISM MODE (`creative_fantasy`): Imaginative, stylized, glowing, or fantasy concept art elements are allowed.\n"
+        )
+    if rm == "studio_clean":
+        return (
+            "REALISM MODE (`studio_clean`): Use clean editorial lighting and authentic physical materials. Avoid CGI buzzwords (`8k`, `octane render`, `3D void`).\n"
+        )
+    return (
+        "CRITICAL REAL-WORLD CRAFT PHYSICS & ANTI-AI GUARDRAILS (`real_world` mode — 100% physically plausible in everyday life):\n"
+        "- Act as a Documentary Photographer & Master Real-World Craftsperson, NEVER a CGI/fantasy concept artist.\n"
+        "- TRAP KEYWORD RULE #1 ('3D Tattoo' / 'Metallic Tattoo'): A real tattoo is 100% FLAT 2D dermal pigment settled under intact human skin pores using trompe-l'oeil drop-shadow shading (`3RL-9RS` needle weights). NEVER describe carved flesh holes (`3D void`, `cavity`, `embedded in skin`), raised 3D metal topography, or glowing LEDs.\n"
+        "- TRAP KEYWORD RULE #2 ('3D Pencil Art' / '3D Drawing' / Sketch / Watercolor / Acrylic): Real artwork is 100% FLAT physical graphite/charcoal/paint strokes inside textured paper or canvas tooth on a real desk. NEVER describe objects floating physically off the page, self-luminous glow, or 3D clay renders.\n"
+        "- TRAP KEYWORD RULE #3 ('3D Nail' / Fashion): Keep manicures wearable on natural 5-finger hands with real cuticle texture, and outfits sewable/wearable in lived-in everyday light.\n"
+        "- STRICTLY BANNED AI-SLOP WORDS: `hyper-realistic`, `surreal`, `ethereal`, `mystical`, `3D void`, `surface topography`, `raised metallic filigree`, `extreme depth of field`, `creamy bokeh`, `8k`, `octane render`, `artisanal precision`.\n"
+    )
+
+
 def build_axes_suggestion_prompt(
     theme: str,
     base_prompt: str = "",
     has_reference: bool = False,
+    category: str = "",
+    realism_mode: str = "real_world",
 ) -> str:
+    eff_rm = normalize_realism_mode(
+        realism_mode,
+        default=get_recommended_realism_mode_for_category(category),
+    )
     ref_note = (
-        "Also analyze the attached reference image to extract its exact visual medium, lighting mood, and color palette. "
+        "Also analyze the attached reference image to extract its exact visual medium, lighting mood, and color palette (grounding any synthetic AI traits into physically real materials). "
         if has_reference
         else ""
     )
@@ -884,20 +1127,30 @@ def build_axes_suggestion_prompt(
         if base_prompt and base_prompt.strip()
         else ""
     )
+    cat_note = f" (Category: {category.strip()})" if category and category.strip() else ""
+    guardrail_block = _build_craft_guardrail_instructions(
+        theme=theme, category=category, realism_mode=eff_rm
+    )
+    role_title = (
+        "Grounded Documentary Photographer & Master Real-World Craftsperson"
+        if eff_rm == "real_world"
+        else "Senior Visual Creative Director"
+    )
     return (
-        f"You are an expert Visual Creative Director planning a cohesive multi-shot image set for the theme: \"{theme.strip()}\". "
+        f"You are a {role_title} planning a cohesive multi-shot image set for the theme: \"{theme.strip()}\"{cat_note}. "
         f"{base_note}{ref_note}"
-        "Determine whether traditional camera angle rotation makes sense for this theme (for wallpapers, 2D paintings/drawings, or straight-on front-facing portraits, set `enabled_axes.camera_angles` to false and instead use `custom_axis` for brushwork/motif/pose variations). "
-        "CRITICAL CONCISENESS RULE: Keep every single variation option SHORT (6 to 12 words max) and subject-flexible (control spatial framing, negative space, light direction, and stroke/surface rhythm without forcing rigid unrelated objects that break reference style). Keep each `fixed_elements` value under 14 words.\n"
+        "Determine whether camera angle rotation makes sense for this theme (for wallpapers, 2D paintings/drawings on paper, or straight-on front-facing portraits, set `enabled_axes.camera_angles` to false and instead use `custom_axis` for brushwork/motif/pose variations).\n"
+        f"{guardrail_block}"
+        "CRITICAL CONCISENESS RULE: Keep every single variation option SHORT (6 to 12 words max) in plain natural English and subject-flexible (control spatial framing, negative space, natural light, and craft stroke/surface rhythm without forcing rigid unrelated props). Keep each `fixed_elements` value under 14 words.\n"
         "Design a custom set of Locked Continuity Elements plus Variation Axes (6 distinct options per enabled axis) tailored 100% to this specific theme.\n"
         "IMPORTANT: Do NOT generate any image right now — reply ONLY with a single valid JSON object in this exact schema:\n"
         "```json\n"
         "{\n"
         '  "fixed_elements": {\n'
-        '    "subject": "Concise description of the locked primary subject / motif",\n'
-        '    "style": "Specific visual medium, rendering/camera style, lens or artistic technique",\n'
-        '    "color_palette": "Specific harmonious color palette tailored to this theme",\n'
-        '    "brand_mood": "Core emotional tone and aesthetic mood"\n'
+        '    "subject": "Concise description of the locked primary subject / physical craft",\n'
+        '    "style": "Specific real-world medium, natural camera optics, or hand-applied technique",\n'
+        '    "color_palette": "Specific natural color palette tailored to this theme",\n'
+        '    "brand_mood": "Core authentic tone and mood"\n'
         "  },\n"
         '  "variation_axes": {\n'
         '    "enabled_axes": {\n'
@@ -907,21 +1160,21 @@ def build_axes_suggestion_prompt(
         '      "atmospheres": true,\n'
         '      "custom_axis": true\n'
         "    },\n"
-        '    "custom_axis_label": "Optional 5th Domain Axis (e.g. Brushwork & Surface, Pose & Styling, Pattern Flow)",\n'
+        '    "custom_axis_label": "Optional 5th Domain Axis (e.g. Needle Shading & Placement, Pencil Stroke, Outfit Mix)",\n'
         '    "camera_angles": [\n'
-        '      "6 distinct camera angles (or 1 straight-on rule if disabled)"\n'
+        '      "6 distinct natural camera angles (or 1 straight-on rule if disabled)"\n'
         "    ],\n"
         '    "compositions": [\n'
-        '      "6 distinct framing, layout, or staging compositions"\n'
+        '      "6 distinct framing, layout, or placement compositions"\n'
         "    ],\n"
         '    "lighting": [\n'
-        '      "6 distinct lighting setups or illumination moods"\n'
+        '      "6 distinct natural lighting setups"\n'
         "    ],\n"
         '    "atmospheres": [\n'
-        '      "6 distinct environments, backgrounds, or paper/canvas grounds fitting this theme"\n'
+        '      "6 distinct real-world settings, skin placements, or paper/canvas grounds"\n'
         "    ],\n"
         '    "custom_axis": [\n'
-        '      "6 distinct medium/motif/expression variations specific to this theme"\n'
+        '      "6 distinct craft/motif/styling variations physically real for this theme"\n'
         "    ]\n"
         "  }\n"
         "}\n"
@@ -935,23 +1188,29 @@ def build_external_master_prompt(
     template_kind: str = "adaptive",
     target_count: int = 20,
     metadata_language: str = "English",
+    category: str = "",
+    realism_mode: str = "real_world",
 ) -> str:
     """
     Generates a copy-ready Master Prompt users can paste into any external AI
     (ChatGPT, Gemini, Claude, Grok) to co-design their exact Studio JSON configuration
     and import/paste it back into CreateScreen or PlanScreen.
     """
-    theme_txt = theme.strip() or "<INSERT YOUR TOPIC / SUBJECT HERE — e.g. Dark Botanical Phone Wallpapers / Charcoal Portraits / Minimalist Skincare>"
-    base_txt = base_prompt.strip() or "<Optional style direction, target platform (Pinterest / Etsy / Lockscreen), or constraints>"
+    eff_rm = normalize_realism_mode(
+        realism_mode,
+        default=get_recommended_realism_mode_for_category(category),
+    )
+    theme_txt = theme.strip() or "<INSERT YOUR TOPIC / SUBJECT HERE — e.g. 3D Tattoo / Charcoal Portraits / Streetwear Outfits>"
+    base_txt = base_prompt.strip() or "<Optional style direction, placement, or real-world craft notes>"
 
     kind_guidance = {
         "wallpaper": "This is a WALLPAPER / SCREEN ART set. Set `enabled_axes.camera_angles = false` (never rotate tilted cameras!). Focus on clean negative space for clocks/widgets, `compositions`, `lighting`, `atmospheres`, and use `custom_axis` for visual motif / color gradient flow.",
-        "painting": "This is a PAINTING / DRAWING / FINE ART set (charcoal, watercolor, oil, ink, illustration). Set `enabled_axes.camera_angles = false` so it stays flat frontal artwork. Focus on `compositions`, `lighting`, `atmospheres` (paper/canvas texture), and use `custom_axis` for brushwork / medium / stroke variation.",
+        "painting": "This is a HAND-DRAWN / PAINTING / FINE ART set (pencil, charcoal, watercolor, acrylic, oil, ink). Set `enabled_axes.camera_angles = false` so it stays flat physical artwork on textured paper/canvas. Focus on `compositions`, natural desk/window `lighting`, paper/canvas `atmospheres`, and use `custom_axis` for real pencil/brush stroke variation.",
         "front_facing": "This is a FRONT-FACING / SYMMETRICAL HERO set. Set `enabled_axes.camera_angles = false` and explicitly lock strict straight-on eye-level 0-degree front perspective inside `fixed_elements.subject`. Use `compositions`, `lighting`, `atmospheres`, and `custom_axis` for expression / pose / styling variations.",
-        "photography": "This is an EDITORIAL PHOTOGRAPHY set. Keep `camera_angles`, `compositions`, `lighting`, and `atmospheres` enabled with varied photographic lenses and angles.",
+        "photography": "This is a NATURAL PHOTOGRAPHY set. Keep `camera_angles`, `compositions`, `lighting`, and `atmospheres` enabled with candid real-world camera optics and lived-in environments.",
     }.get(
         (template_kind or "adaptive").lower(),
-        "Automatically decide whether `camera_angles` should be true or false (set false for wallpapers, paintings, or front-facing portraits) and optionally activate `custom_axis` for subject-specific diversity.",
+        "Automatically decide whether `camera_angles` should be true or false (set false for wallpapers, flat paper drawings/paintings, or front-facing portraits) and activate `custom_axis` for craft-specific diversity.",
     )
 
     options_hint = (
@@ -962,19 +1221,20 @@ def build_external_master_prompt(
 
     sample_schema = {
         "theme": theme.strip() or "My Custom Image Set",
-        "base_prompt": base_prompt.strip() or "Concise presentation note (<= 16 words)",
+        "base_prompt": base_prompt.strip() or "Concise grounded presentation note (<= 16 words)",
         "aspect_ratio": "4:5",
+        "realism_mode": eff_rm,
         "reference_strength": "balanced",
         "fixed_elements": {
-            "subject": "Concise focal motif or framing rule (<= 14 words)",
-            "style": "Concise medium & finish (<= 14 words)",
-            "color_palette": "Concise 3-5 tone palette (<= 12 words)",
-            "brand_mood": "Concise mood (<= 10 words)",
+            "subject": "Concise physical craft & focal motif rule (<= 14 words)",
+            "style": "Concise real-world medium & camera optics (<= 14 words)",
+            "color_palette": "Concise natural 3-5 tone palette (<= 12 words)",
+            "brand_mood": "Concise authentic mood (<= 10 words)",
             "enabled_fixed": {
                 "subject": True,
                 "style": True,
                 "color_palette": True,
-                "brand_mood": True,
+                "brand_mood": eff_rm != "real_world",
             },
         },
         "variation_axes": {
@@ -985,9 +1245,9 @@ def build_external_master_prompt(
                 "atmospheres": True,
                 "custom_axis": True,
             },
-            "custom_axis_label": "Brushwork, Motif & Styling",
+            "custom_axis_label": "Craft Technique, Motif & Placement",
             "camera_angles": [
-                "Provide 6-8 camera angles if camera_angles is true, or keep empty [] if disabled"
+                "Provide 6-8 natural camera angles if camera_angles is true, or keep empty [] if disabled"
             ],
             "compositions": [
                 "Option 1...", "Option 2...", "Option 3...", "Option 4...", "Option 5...", "Option 6..."
@@ -1004,17 +1264,22 @@ def build_external_master_prompt(
         },
     }
     schema_json = json.dumps(sample_schema, indent=2, ensure_ascii=False)
+    guardrail_block = _build_craft_guardrail_instructions(
+        theme=theme, category=category, realism_mode=eff_rm
+    )
 
     return (
-        "Act as a Senior Visual Creative Director & Prompt Architect.\n"
-        f"I am creating a batch of ~{max(1, target_count)} consistent, high-converting images.\n\n"
+        "Act as a Grounded Documentary Photographer, Master Craftsperson & Prompt Architect.\n"
+        f"I am creating a batch of ~{max(1, target_count)} consistent, authentic images that must NOT look waxy, plastic, or fake AI-generated.\n\n"
         f"- **Theme / Subject:** {theme_txt}\n"
+        f"- **Category:** {category.strip() or 'Auto'} · **Realism Mode:** `{eff_rm}`\n"
         f"- **Extra Notes / Visual Direction:** {base_txt}\n"
         f"- **Structure Guidance:** {kind_guidance}\n"
         f"- **Caption Language Target:** {metadata_language}\n\n"
-        "Please ask clarifying suggestions only if critical, OR directly generate a ready-to-import Studio Configuration.\n"
-        f"Provide {options_hint}, keeping visual prompts in natural English.\n"
-        "**CRITICAL SWEET-SPOT RULE (avoid bloated prompts!):** Keep `base_prompt` <= 16 words, each `fixed_elements` field <= 14 words, and EVERY option inside `variation_axes` strictly **6 to 12 words** focusing on spatial composition, light direction, negative space, and medium texture (do NOT write long multi-sentence paragraphs or inject rigid unrelated props that override reference image style). Set `reference_strength` to `\"subject_keep\"`, `\"balanced\"`, or `\"style_only\"`.\n\n"
+        f"{guardrail_block}\n"
+        "Please ask clarifying questions only if critical, OR directly generate a ready-to-import Studio Configuration.\n"
+        f"Provide {options_hint}, keeping visual prompts in plain natural English.\n"
+        "**CRITICAL SWEET-SPOT RULE (avoid bloated prompts!):** Keep `base_prompt` <= 16 words, each `fixed_elements` field <= 14 words, and EVERY option inside `variation_axes` strictly **6 to 12 words** focusing on spatial composition, natural light, negative space, and real physical material texture. Set `reference_strength` to `\"balanced\"`, `\"fashion_vibe\"`, `\"character_lock\"`, `\"layout_map\"`, `\"subject_keep\"`, or `\"style_only\"`.\n\n"
         "Return a **single valid JSON code block** using this exact structure so I can paste/import it straight back into my app:\n"
         f"```json\n{schema_json}\n```"
     )
@@ -1095,20 +1360,26 @@ def parse_external_axes_import(text: str) -> Optional[Dict[str, Any]]:
 
             enabled_fixed = normalize_enabled_fixed(fe)
 
+            parsed_rm = normalize_realism_mode(
+                str(parsed.get("realism_mode") or "").strip(),
+                default="real_world",
+            )
+            clean_fn = lambda s: sanitize_ai_slop_terms(str(s or "").strip(), realism_mode=parsed_rm)
+
             out: Dict[str, Any] = {
                 "fixed_elements": {
-                    "subject": str(fe.get("subject") or parsed.get("subject") or "").strip(),
-                    "style": str(fe.get("style") or parsed.get("style") or "").strip(),
-                    "color_palette": str(fe.get("color_palette") or fe.get("palette") or parsed.get("color_palette") or "").strip(),
-                    "brand_mood": str(fe.get("brand_mood") or fe.get("mood") or parsed.get("brand_mood") or "").strip(),
+                    "subject": clean_fn(fe.get("subject") or parsed.get("subject") or ""),
+                    "style": clean_fn(fe.get("style") or parsed.get("style") or ""),
+                    "color_palette": clean_fn(fe.get("color_palette") or fe.get("palette") or parsed.get("color_palette") or ""),
+                    "brand_mood": clean_fn(fe.get("brand_mood") or fe.get("mood") or parsed.get("brand_mood") or ""),
                     "enabled_fixed": enabled_fixed,
                 },
                 "variation_axes": {
-                    "camera_angles": (angles or [])[:24],
-                    "compositions": (comps or [])[:24],
-                    "lighting": (lights or [])[:24],
-                    "atmospheres": (atmos or [])[:24],
-                    "custom_axis": (custom_axis or [])[:24],
+                    "camera_angles": [clean_fn(x) for x in (angles or [])[:24] if clean_fn(x)],
+                    "compositions": [clean_fn(x) for x in (comps or [])[:24] if clean_fn(x)],
+                    "lighting": [clean_fn(x) for x in (lights or [])[:24] if clean_fn(x)],
+                    "atmospheres": [clean_fn(x) for x in (atmos or [])[:24] if clean_fn(x)],
+                    "custom_axis": [clean_fn(x) for x in (custom_axis or [])[:24] if clean_fn(x)],
                     "custom_axis_label": custom_label,
                     "enabled_axes": enabled_axes,
                 },
@@ -1116,13 +1387,15 @@ def parse_external_axes_import(text: str) -> Optional[Dict[str, Any]]:
             if parsed.get("theme"):
                 out["theme"] = str(parsed["theme"]).strip()
             if parsed.get("base_prompt"):
-                out["base_prompt"] = str(parsed["base_prompt"]).strip()
+                out["base_prompt"] = clean_fn(parsed["base_prompt"])
             if parsed.get("aspect_ratio") and str(parsed["aspect_ratio"]).strip() in ("1:1", "4:5", "9:16", "16:9", "3:2"):
                 out["aspect_ratio"] = str(parsed["aspect_ratio"]).strip()
             if parsed.get("reference_strength"):
                 out["reference_strength"] = normalize_reference_strength(
                     str(parsed["reference_strength"]).strip(), default="balanced"
                 )
+            if parsed.get("realism_mode"):
+                out["realism_mode"] = parsed_rm
             return out
         except Exception:
             continue
@@ -1150,6 +1423,8 @@ def _suggest_via_gemini_api(
     theme: str,
     base_prompt: str = "",
     image_path: Optional[str] = None,
+    category: str = "",
+    realism_mode: str = "real_world",
 ) -> Optional[Dict[str, Any]]:
     url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key={api_key}"
     parts: List[Dict[str, Any]] = []
@@ -1180,6 +1455,8 @@ def _suggest_via_gemini_api(
                 theme=theme,
                 base_prompt=base_prompt,
                 has_reference=has_ref,
+                category=category,
+                realism_mode=realism_mode,
             )
         }
     )
@@ -1205,6 +1482,8 @@ def _suggest_via_openai_api(
     theme: str,
     base_prompt: str = "",
     image_path: Optional[str] = None,
+    category: str = "",
+    realism_mode: str = "real_world",
 ) -> Optional[Dict[str, Any]]:
     url = "https://api.openai.com/v1/chat/completions"
     content_list: List[Dict[str, Any]] = []
@@ -1236,6 +1515,8 @@ def _suggest_via_openai_api(
                 theme=theme,
                 base_prompt=base_prompt,
                 has_reference=has_ref,
+                category=category,
+                realism_mode=realism_mode,
             ),
         }
     )
@@ -1268,6 +1549,8 @@ def _suggest_via_cdp_turn(
     theme: str,
     base_prompt: str = "",
     timeout_sec: float = 15.0,
+    category: str = "",
+    realism_mode: str = "real_world",
 ) -> Optional[Dict[str, Any]]:
     from playwright.sync_api import sync_playwright
     from modules.image_providers.browser_cdp_provider import (
@@ -1301,6 +1584,8 @@ def _suggest_via_cdp_turn(
             theme=theme,
             base_prompt=base_prompt,
             has_reference=False,
+            category=category,
+            realism_mode=realism_mode,
         )
         _send_chat_message(page, prompt)
         start = time.time()
@@ -1327,31 +1612,250 @@ def _suggest_via_cdp_turn(
     return None
 
 
-def _synthesize_contextual_axes(theme: str, base_prompt: str = "") -> Dict[str, Any]:
+def _synthesize_contextual_axes(
+    theme: str,
+    base_prompt: str = "",
+    category: str = "",
+    realism_mode: str = "real_world",
+) -> Dict[str, Any]:
     """
     Domain-aware smart fallback synthesizer when neither Official API nor Browser CDP is active.
-    Detects visual domain/medium from `theme` + `base_prompt` so non-preset topics
-    (Anime, 3D, Food, Nature, Cyberpunk, Streetwear, etc.) get tailored continuity & axes.
+    Prioritizes grounded Real-World Craft Physics (Tattoo, Hand-Drawn/3D Pencil Art, Nail, Fashion)
+    before digital 3D/Fantasy branches so trap themes like '3D Tattoo' or '3D Pencil Art' never
+    get polluted with CGI Blender/Octane tropes.
     """
-    combined = f"{theme} {base_prompt}".lower()
+    combined = f"{category} {theme} {base_prompt}".lower()
+    cat_low = (category or "").strip().lower()
     clean_theme = theme.strip()
+    eff_rm = normalize_realism_mode(
+        realism_mode,
+        default=get_recommended_realism_mode_for_category(category),
+    )
+
+    if eff_rm != "creative_fantasy":
+        # 0A. Grounded Tattoo Craft (including "3D Tattoo" trompe-l'oeil ink shading)
+        if cat_low == "tattoos" or any(
+            kw in combined for kw in ("tattoo", "inked", "hình xăm", "flash sheet")
+        ):
+            is_3d_ink = "3d" in combined or "illusion" in combined
+            return {
+                "fixed_elements": {
+                    "subject": (
+                        f"Flat 2D dermal tattoo ink of {clean_theme} using trompe-l'oeil drop-shadow shading on intact skin"
+                        if is_3d_ink
+                        else f"Authentic matte tattoo ink design of {clean_theme} settled in real human skin pores"
+                    ),
+                    "style": "Unretouched candid tattoo shop smartphone/35mm photo, real needle line weights (3RL-9RS), natural skin texture",
+                    "color_palette": "Matte carbon black tattoo ink, soft greywash dilution, natural warm human skin undertones",
+                    "brand_mood": "Grounded real-world tattoo craftsmanship",
+                },
+                "variation_axes": {
+                    "enabled_axes": {
+                        "camera_angles": True,
+                        "compositions": True,
+                        "lighting": True,
+                        "atmospheres": True,
+                        "custom_axis": True,
+                    },
+                    "custom_axis_label": "Needle Shading & Body Placement",
+                    "camera_angles": [
+                        "Natural handheld close-up perpendicular to forearm or shoulder skin",
+                        "Slight three-quarter candid angle showing natural arm curvature",
+                        "Medium-close crop framing the healed tattoo cleanly in context",
+                        "Relaxed eye-level studio chair perspective on upper arm",
+                        "Straight-on unretouched close shot showing real skin pores",
+                        "Gentle angled view capturing natural matte ink settle",
+                    ],
+                    "compositions": [
+                        "Centered placement along natural muscle flow with breathable skin margins",
+                        "Asymmetrical organic flow wrapping gently along the limb contour",
+                        "Clean focal motif with open negative skin breaks for readability",
+                        "Vertical forearm alignment with balanced upper and lower taper",
+                        "Compact emblem composition with subtle secondary dotwork accents",
+                        "Diagonal anatomical flow with clear separation between ink elements",
+                    ],
+                    "lighting": [
+                        "Soft diffused tattoo studio daylight from a side window",
+                        "Neutral indoor overhead shop light with zero harsh glare",
+                        "Even overcast window illumination preserving true ink values",
+                        "Gentle natural room light showing matte healed skin finish",
+                        "Clean diffused ring-free ambient light without specular oil sheen",
+                        "Warm everyday indoor afternoon light with soft shadow falloff",
+                    ],
+                    "atmospheres": [
+                        "Real unretouched forearm skin in an everyday tattoo parlor",
+                        "Natural outer arm placement against muted neutral indoor background",
+                        "Healed matte tattoo on calm relaxed human skin",
+                        "Candid studio bench backdrop softly out of natural focus",
+                        "Plain clean parlor arm-rest context in ordinary daylight",
+                        "Clean flat stencil/flash sheet study on heavyweight matte paper" if "flash" in combined else "Natural calf or shoulder blade skin with authentic pore grain",
+                    ],
+                    "custom_axis": [
+                        "Crisp 3RL fine linework paired with smooth flat drop-shadow greywash" if is_3d_ink else "Fine 3RL contour lines with delicate whip-shaded stippling",
+                        "Soft pepper-shaded cast shadow creating flat trompe-l'oeil depth on intact skin" if is_3d_ink else "Balanced blackwork solid fills with breathable skin-break highlights",
+                        "Subtle angled ink shadow beneath motif edges without raised relief" if is_3d_ink else "Delicate botanical or geometric secondary accents in matching needle weight",
+                        "Layered diluted greywash midtones fading cleanly into bare skin",
+                        "Bold 7RL outer contour anchored by fine internal cross-hatching",
+                        "Healed matte charcoal-black ink finish with organic hand-poked/coil rhythm",
+                    ],
+                },
+            }
+
+        # 0B. Grounded Hand-Drawn & Painted Art (including "3D Pencil Art" anamorphic sketchbook drawing)
+        if cat_low == "art" or any(
+            kw in combined
+            for kw in (
+                "pencil",
+                "charcoal",
+                "sketch",
+                "watercolor",
+                "acrylic",
+                "gouache",
+                "oil paint",
+                "drawing",
+                "pastel",
+                "tranh",
+                "vẽ",
+                "chì",
+            )
+        ):
+            is_3d_draw = "3d" in combined or "illusion" in combined or "anamorphic" in combined
+            if is_3d_draw:
+                return {
+                    "fixed_elements": {
+                        "subject": f"Flat hand-drawn graphite pencil {clean_theme} confined inside real sketchbook paper using anamorphic shading",
+                        "style": "Real physical HB-8B graphite strokes on cold-press paper tooth photographed candidly on a desk",
+                        "color_palette": "Matte graphite grey tones, dark 6B pencil shadows, natural off-white sketchbook paper",
+                        "brand_mood": "Authentic hand-drawn sketchbook study",
+                    },
+                    "variation_axes": {
+                        "enabled_axes": {
+                            "camera_angles": True,
+                            "compositions": True,
+                            "lighting": True,
+                            "atmospheres": True,
+                            "custom_axis": True,
+                        },
+                        "custom_axis_label": "Graphite Shading & Paper Craft",
+                        "camera_angles": [
+                            "Oblique 35-degree desk viewing angle aligned with the anamorphic pencil illusion",
+                            "Handheld overhead tabletop view showing full sketchbook sheet edges",
+                            "Three-quarter artist desk perspective with wooden pencil resting nearby",
+                            "Slightly angled natural phone photo of open spiral sketchbook",
+                            "Close tabletop crop highlighting paper grain and flat pencil cross-hatching",
+                            "Straight-on flat sketchbook page view revealing the 2D shaded construction",
+                        ],
+                        "compositions": [
+                            "Centered sketch on open cream page with visible hand-shaded cast shadow",
+                            "Diagonal placement across sketchbook sheet with light construction lines",
+                            "Off-center study leaving raw unshaded paper margin and eraser marks",
+                            "Ruled perspective guide lines faintly visible around the shaded motif",
+                            "Balanced page layout framed by natural sketchbook binding edge",
+                            "Intimate detail framing on layered graphite hatch transitions",
+                        ],
+                        "lighting": [
+                            "Natural side-window daylight across paper tooth without digital glow",
+                            "Soft overcast desk illumination showing matte graphite sheen",
+                            "Warm afternoon indoor desk lamp light with gentle page shadow",
+                            "Even north-facing studio window light preserving paper white ceiling",
+                            "Unstaged everyday room daylight with realistic tonal contrast",
+                            "Soft angled morning light revealing cold-press paper grain",
+                        ],
+                        "atmospheres": [
+                            "Open heavyweight sketchbook resting on a lived-in wooden desk",
+                            "Textured cotton drawing pad beside a worn graphite pencil and kneaded eraser",
+                            "Matte off-white drawing sheet taped lightly to a wooden drawing board",
+                            "Spiral-bound sketchpad page with subtle graphite smudge traces",
+                            "Raw cold-press rag paper surface in natural studio daylight",
+                            "Everyday artist worktable with honest paper fiber texture",
+                        ],
+                        "custom_axis": [
+                            "Layered HB contour lines with smooth 6B tortillon shadow blending",
+                            "Directional cross-hatched graphite shadow anchored flat inside the page",
+                            "Lifted kneaded-eraser paper-white highlights paired with deep matte 8B darks",
+                            "Visible preliminary pencil construction lines around refined focal shading",
+                            "Fine stippled and hatched tonal gradient confined strictly to paper grain",
+                            "Crisp tapered pencil edges transitioning into soft blended paper shadow",
+                        ],
+                    },
+                }
+            pa_preset = next((p for p in STUDIO_PRESETS if p["id"] == "fine_art_painting"), None)
+            if pa_preset:
+                fe = dict(pa_preset["fixed_elements"])
+                fe["subject"] = f"Hand-crafted physical {clean_theme} on real textured paper or canvas"
+                return {"fixed_elements": fe, "variation_axes": dict(pa_preset["variation_axes"])}
+
+        # 0C. Grounded Nail Salon Craft
+        if cat_low == "nail" or any(kw in combined for kw in ("nail", "manicure", "pedicure", "móng")):
+            return {
+                "fixed_elements": {
+                    "subject": f"Wearable real-salon manicure for {clean_theme} on natural five-finger hand",
+                    "style": "Candid natural daylight hand photo, real knuckle and cuticle skin texture, practical gel thickness",
+                    "color_palette": "True salon gel pigments paired with natural unretouched human skin tones",
+                    "brand_mood": "Fresh authentic salon manicure",
+                },
+                "variation_axes": {
+                    "enabled_axes": {
+                        "camera_angles": True,
+                        "compositions": True,
+                        "lighting": True,
+                        "atmospheres": True,
+                        "custom_axis": True,
+                    },
+                    "custom_axis_label": "Nail Shape & Salon Finish",
+                    "camera_angles": [
+                        "Natural close-up hand photo in soft window daylight",
+                        "Relaxed three-quarter finger pose against casual knit sleeve",
+                        "Top-down salon desk hand view showing clean cuticle work",
+                        "Candid outdoor cafe daylight shot holding an everyday cup",
+                        "Gentle side-angle highlighting realistic gel topcoat thickness",
+                        "Relaxed single-hand pose with natural finger spacing",
+                    ],
+                    "compositions": [
+                        "Close four-finger diagonal framing with natural skin detail",
+                        "Relaxed hand resting on linen or denim sleeve",
+                        "Centered manicure focus with uncluttered soft indoor background",
+                        "Asymmetrical casual hand gesture showing thumb and index accent nails",
+                        "Balanced close crop emphasizing wearable nail length and clean edges",
+                        "Candid lifestyle hand framing in natural everyday context",
+                    ],
+                    "lighting": [
+                        "Soft window daylight with clean natural gel catchlights",
+                        "Overcast outdoor daylight preserving true polish color",
+                        "Bright salon desk daylight without harsh artificial glare",
+                        "Warm afternoon indoor window light across natural skin",
+                        "Even diffused ambient room light with soft finger shadows",
+                        "Clean morning sunlight showing fine brush-painted nail detail",
+                    ],
+                    "atmospheres": [
+                        "Everyday sunlit salon table with neutral surface",
+                        "Casual cotton or knitwear cuff in soft indoor light",
+                        "Natural wooden cafe table in ordinary afternoon light",
+                        "Clean minimalist indoor backdrop with honest skin texture",
+                        "Relaxed home window-side light with zero studio staging",
+                        "Soft neutral stone counter in diffused daylight",
+                    ],
+                    "custom_axis": [
+                        "Short wearable almond gel shape with fine hand-painted accent nails",
+                        "Natural squoval salon length with clean sheer base and micro-detail",
+                        "Medium oval manicure mixing solid tone and subtle French tip",
+                        "Practical low-profile salon charm accent on ring finger only",
+                        "Glossy salon topcoat paired with delicate fine-liner brushwork",
+                        "Subtle magnetic cat-eye or sheer jelly glaze in realistic salon layers",
+                    ],
+                },
+            }
 
     # 1. Anime / Illustration / 2D / Fantasy / Concept Art
-    if any(
+    if cat_low == "anime" or any(
         kw in combined
         for kw in (
             "anime",
             "manga",
-            "illustration",
-            "2d",
-            "vector",
-            "watercolor",
-            "sketch",
             "comic",
             "chibi",
             "ghibli",
             "cel-shaded",
-            "painting",
             "fantasy",
             "dragon",
             "magic",
@@ -1742,16 +2246,23 @@ def suggest_axes_for_theme(
     model: str = "chrome-cdp/gemini",
     reference_ids: Optional[List[int]] = None,
     use_browser_turn: bool = True,
+    category: str = "",
+    realism_mode: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     3-Tier AI Suggestion Engine for Locked Continuity & Variation Axes:
     1. Official Vision/Text API (Gemini 2.0 Flash or OpenAI GPT-4o-mini) if configured in Settings.
     2. Browser CDP Session (:9222 — Gemini / ChatGPT / Grok) if connected and `use_browser_turn=True`.
-    3. Smart Domain-Aware Contextual Synthesizer fallback (instant, zero studio-linen bias).
+    3. Smart Domain-Aware Contextual Synthesizer fallback (instant, grounded Craft Physics).
     """
     clean_theme = (theme or "").strip()
     if not clean_theme:
         raise ValueError("Please enter a Theme / Subject first so AI can suggest matching axes.")
+
+    eff_rm = normalize_realism_mode(
+        realism_mode,
+        default=get_recommended_realism_mode_for_category(category),
+    )
 
     from config import split_api_keys
 
@@ -1783,6 +2294,8 @@ def suggest_axes_for_theme(
                 theme=clean_theme,
                 base_prompt=base_prompt,
                 image_path=ref_image_path,
+                category=category,
+                realism_mode=eff_rm,
             )
             if res:
                 return {
@@ -1801,6 +2314,8 @@ def suggest_axes_for_theme(
                 theme=clean_theme,
                 base_prompt=base_prompt,
                 image_path=ref_image_path,
+                category=category,
+                realism_mode=eff_rm,
             )
             if res:
                 return {
@@ -1821,6 +2336,8 @@ def suggest_axes_for_theme(
                 engine=engine,
                 theme=clean_theme,
                 base_prompt=base_prompt,
+                category=category,
+                realism_mode=eff_rm,
             )
             if res:
                 return {
@@ -1832,7 +2349,12 @@ def suggest_axes_for_theme(
             logger.debug("Browser CDP axes suggestion fallback: %s", exc)
 
     # Tier 3: Smart Domain-Aware Contextual Synthesizer
-    synth = _synthesize_contextual_axes(theme=clean_theme, base_prompt=base_prompt)
+    synth = _synthesize_contextual_axes(
+        theme=clean_theme,
+        base_prompt=base_prompt,
+        category=category,
+        realism_mode=eff_rm,
+    )
     return {
         **synth,
         "source": "smart_synthesizer",

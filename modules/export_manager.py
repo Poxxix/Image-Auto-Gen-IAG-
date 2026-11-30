@@ -17,11 +17,14 @@ from config import (
     format_picassy_keyword,
     format_picassy_keyword_prose,
     format_picassy_sentence_case,
+    get_recommended_realism_mode_for_category,
     normalize_export_image_format,
     normalize_filename_style,
     normalize_metadata_export_mode,
+    normalize_realism_mode,
 )
 from database.db_manager import db, slugify_theme
+from modules.realism_finisher import apply_natural_realism_finish_bytes
 from modules.reference_sources.image_utils import inspect_image_bytes
 
 CSV_FILENAME = "pin-import.csv"
@@ -108,10 +111,13 @@ def save_generated_image_atomically(
     raw_bytes: bytes,
     preferred_format: str = "original",
     precomputed_info: Optional[Dict[str, Any]] = None,
+    apply_realism_finish: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """
     Saves a generated image atomically inside `job['export_dir']` using the active filename style
     (`picassy_slug` -> `<keyword-slug>-<1,2,3...>.<ext>` or `studio_seq` -> `<001>_<slug>.<ext>`).
+    When `realism_mode == 'real_world'` and `natural_sensor_grain` is enabled in Settings,
+    applies subtle optical micro-grain & highlight roll-off to break waxy AI smoothness.
     """
     export_dir = Path(job["export_dir"])
     export_dir.mkdir(parents=True, exist_ok=True)
@@ -119,22 +125,49 @@ def save_generated_image_atomically(
     idx = int(index_num)
     prefix = build_generation_file_prefix(job, idx)
 
+    should_finish = apply_realism_finish
+    if should_finish is None:
+        eff_rm = normalize_realism_mode(
+            job.get("realism_mode"),
+            default=get_recommended_realism_mode_for_category(job.get("category")),
+        )
+        try:
+            grain_enabled = bool(
+                db.get_settings(include_secrets=False).get("natural_sensor_grain", True)
+            )
+        except Exception:
+            grain_enabled = True
+        should_finish = grain_enabled and (eff_rm == "real_world")
+
+    working_bytes = raw_bytes
+    working_info = precomputed_info
+    if should_finish:
+        try:
+            working_bytes = apply_natural_realism_finish_bytes(
+                raw_bytes,
+                strength=1.0,
+                seed=int(job.get("id") or 1) * 997 + idx,
+            )
+            working_info = None
+        except Exception:
+            working_bytes = raw_bytes
+
     orig_info = (
-        precomputed_info
-        if precomputed_info
-        and precomputed_info.get("width")
-        and precomputed_info.get("ext")
-        and precomputed_info.get("md5")
-        else inspect_image_bytes(raw_bytes)
+        working_info
+        if working_info
+        and working_info.get("width")
+        and working_info.get("ext")
+        and working_info.get("md5")
+        else inspect_image_bytes(working_bytes)
     )
     target_fmt = normalize_export_image_format(preferred_format)
 
     if target_fmt in ("original", "", orig_info["ext"]):
-        final_bytes = raw_bytes
+        final_bytes = working_bytes
         ext = orig_info["ext"]
         final_info = orig_info
     else:
-        with Image.open(BytesIO(raw_bytes)) as im:
+        with Image.open(BytesIO(working_bytes)) as im:
             exif_bytes = im.info.get("exif")
             out_buf = BytesIO()
             if target_fmt == "jpg":

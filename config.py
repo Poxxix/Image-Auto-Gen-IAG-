@@ -113,6 +113,48 @@ CARRIER_OVERRIDE_MODES: List[str] = [
     "in_situ",
 ]
 
+REALISM_MODES: List[str] = [
+    "real_world",
+    "studio_clean",
+    "creative_fantasy",
+]
+
+
+def normalize_realism_mode(
+    value: Optional[str],
+    default: str = "real_world",
+    strict: bool = False,
+) -> str:
+    raw = (value or "").strip().lower()
+    if not raw:
+        return default
+    aliases = {
+        "grounded": "real_world",
+        "realistic": "real_world",
+        "natural": "real_world",
+        "editorial": "studio_clean",
+        "studio": "studio_clean",
+        "fantasy": "creative_fantasy",
+        "creative": "creative_fantasy",
+    }
+    raw = aliases.get(raw, raw)
+    if raw in REALISM_MODES:
+        return raw
+    if strict:
+        raise ValueError(
+            f"Unsupported realism_mode '{value}'. Expected one of: {', '.join(REALISM_MODES)}."
+        )
+    return default
+
+
+def get_recommended_realism_mode_for_category(category: Optional[str]) -> str:
+    low = (category or "").strip().lower()
+    if low == "anime" or "anime" in low:
+        return "creative_fantasy"
+    if low in ("posters & visuals", "wallpaper") or "wallpaper" in low or "poster" in low:
+        return "studio_clean"
+    return "real_world"
+
 
 def normalize_reference_strength(
     value: Optional[str],
@@ -1321,9 +1363,9 @@ STUDIO_PRESETS: List[Dict[str, Any]] = [
         "description": "Commercial hero angles, top-down flatlays & clean product surfaces with customizable prop styling.",
         "fixed_elements": {
             "subject": "Clean commercial hero product centered cleanly for effortless visual merchandising",
-            "style": "Ultra-sharp commercial catalog & studio product photography, 90mm macro prime, color-accurate",
+            "style": "Clean commercial catalog & studio product photography, 90mm prime lens, true-to-life material texture",
             "color_palette": "Crisp neutral limestone, pure porcelain white, subtle warm oak and soft slate shadows",
-            "brand_mood": "Trustworthy, crisp, high-conversion modern retail",
+            "brand_mood": "Trustworthy, crisp, modern retail clarity",
         },
         "variation_axes": {
             "camera_angles": [
@@ -1398,6 +1440,8 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "picassy_categories": list(DEFAULT_PICASSY_CATEGORIES),
     "cdp_slots": [dict(slot) for slot in DEFAULT_CDP_SLOTS],
     "optimize_prompt_english": True,
+    "default_realism_mode": "real_world",
+    "natural_sensor_grain": True,
     "remove_watermark": True,
     "fresh_chat_per_turn": True,
     "max_turn_retries": 2,

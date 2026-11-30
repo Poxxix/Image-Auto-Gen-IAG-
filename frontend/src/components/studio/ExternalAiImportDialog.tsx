@@ -18,6 +18,7 @@ import { StudioButton } from "@/components/shared/StudioPrimitives"
 import {
   fetchSampleMasterPrompt,
   importExternalAxes,
+  type RealismMode,
   type SuggestAxesResponse,
 } from "@/services/studioApi"
 import { cn } from "@/lib/utils"
@@ -29,6 +30,8 @@ export interface ExternalAiImportDialogProps {
   basePrompt: string
   targetCount: number
   metadataLanguage: string
+  category?: string
+  realismMode?: RealismMode
   onApplyImported: (
     data: SuggestAxesResponse,
     options: { applyMetaFields: boolean }
@@ -50,6 +53,8 @@ export function ExternalAiImportDialog({
   basePrompt,
   targetCount,
   metadataLanguage,
+  category = "",
+  realismMode = "real_world",
   onApplyImported,
 }: ExternalAiImportDialogProps) {
   const [templateKind, setTemplateKind] = React.useState<string>("adaptive")
@@ -74,6 +79,8 @@ export function ExternalAiImportDialog({
           template_kind: kind,
           target_count: targetCount,
           metadata_language: metadataLanguage,
+          category,
+          realism_mode: realismMode,
         })
         setSamplePrompt(res.prompt)
       } catch {
@@ -82,7 +89,7 @@ export function ExternalAiImportDialog({
         setLoadingPrompt(false)
       }
     },
-    [theme, basePrompt, targetCount, metadataLanguage]
+    [theme, basePrompt, targetCount, metadataLanguage, category, realismMode]
   )
 
   React.useEffect(() => {
