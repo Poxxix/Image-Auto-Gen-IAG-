@@ -64,11 +64,19 @@ export function ReferenceProfileEditorDialog({
     []
   )
 
+  const hydratedKeyRef = React.useRef<string>("")
+
   React.useEffect(() => {
-    if (open && activeProfile) {
+    if (!open) {
+      hydratedKeyRef.current = ""
+      return
+    }
+    const nextKey = String(modeId || "")
+    if (nextKey && activeProfile && hydratedKeyRef.current !== nextKey) {
+      hydratedKeyRef.current = nextKey
       hydrateFromProfile(activeProfile)
     }
-  }, [open, activeProfile, hydrateFromProfile])
+  }, [open, modeId, activeProfile, hydrateFromProfile])
 
   if (!modeId || !activeProfile) return null
 
@@ -77,7 +85,7 @@ export function ReferenceProfileEditorDialog({
     try {
       await onSaveModeOverride(modeId, {
         label: label.trim() || activeProfile.label,
-        description: description.trim() || activeProfile.description,
+        description: description.trim(),
         instruction_template:
           instructionTemplate.trim() || activeProfile.instruction_template,
         custom_axis_label:

@@ -119,6 +119,83 @@ REALISM_MODES: List[str] = [
     "creative_fantasy",
 ]
 
+SUBJECT_FOCUS_MODES: List[str] = [
+    "balanced",
+    "hero_spotlight",
+    "detail_flatlay",
+    "weighted_mix",
+]
+
+DEFAULT_SUBJECT_FOCUS_WEIGHTS: Dict[str, int] = {
+    "hero_spotlight": 65,
+    "balanced": 25,
+    "detail_flatlay": 10,
+}
+
+
+def normalize_subject_focus(
+    value: Optional[str],
+    default: str = "balanced",
+    strict: bool = False,
+) -> str:
+    raw = (value or "").strip().lower()
+    if not raw:
+        return default
+    aliases = {
+        "hero": "hero_spotlight",
+        "spotlight": "hero_spotlight",
+        "item_focus": "hero_spotlight",
+        "detail": "detail_flatlay",
+        "flatlay": "detail_flatlay",
+        "mix": "weighted_mix",
+    }
+    raw = aliases.get(raw, raw)
+    if raw in SUBJECT_FOCUS_MODES:
+        return raw
+    if strict:
+        raise ValueError(
+            f"Unsupported subject_focus '{value}'. Expected one of: {', '.join(SUBJECT_FOCUS_MODES)}."
+        )
+    return default
+
+
+def normalize_subject_focus_weights(raw_weights: Any) -> Dict[str, int]:
+    """
+    Normalizes percentage weights for `weighted_mix` across (`hero_spotlight`, `balanced`, `detail_flatlay`)
+    so each value is an integer in `0..100` and their sum is strictly `100`.
+    """
+    keys = ("hero_spotlight", "balanced", "detail_flatlay")
+    if isinstance(raw_weights, str):
+        try:
+            import json as _json
+            raw_weights = _json.loads(raw_weights)
+        except Exception:
+            raw_weights = None
+
+    vals: Dict[str, float] = {}
+    if isinstance(raw_weights, dict):
+        for k in keys:
+            try:
+                v = float(raw_weights.get(k, 0.0))
+            except Exception:
+                v = 0.0
+            vals[k] = max(0.0, v)
+    else:
+        return dict(DEFAULT_SUBJECT_FOCUS_WEIGHTS)
+
+    total = sum(vals.values())
+    if total <= 0.0:
+        return dict(DEFAULT_SUBJECT_FOCUS_WEIGHTS)
+
+    exact = {k: (vals[k] * 100.0) / total for k in keys}
+    floored = {k: int(exact[k]) for k in keys}
+    remainder = 100 - sum(floored.values())
+    if remainder > 0:
+        ranked = sorted(keys, key=lambda k: (exact[k] - floored[k], exact[k]), reverse=True)
+        for i in range(remainder):
+            floored[ranked[i % len(ranked)]] += 1
+    return floored
+
 
 def normalize_realism_mode(
     value: Optional[str],
@@ -426,9 +503,10 @@ def normalize_reference_mode_profiles(raw_profiles: Any) -> Dict[str, Dict[str, 
             continue
         item: Dict[str, Any] = {}
         for str_key in ("label", "description", "instruction_template", "custom_axis_label"):
-            val = str(entry.get(str_key) or "").strip()
-            if val:
-                item[str_key] = val[:600]
+            if str_key in entry and entry[str_key] is not None:
+                val = str(entry.get(str_key) or "").strip()
+                if val or str_key in ("description", "custom_axis_label"):
+                    item[str_key] = val[:600]
         for list_key in ("compositions", "lighting", "custom_axis"):
             raw_list = entry.get(list_key)
             if isinstance(raw_list, list):
@@ -454,9 +532,17 @@ def get_effective_reference_profiles(
             "lighting": list(override.get("lighting") or factory["lighting"]),
             "custom_axis": list(override.get("custom_axis") or factory["custom_axis"]),
             "label": override.get("label") or factory["label"],
-            "description": override.get("description") or factory["description"],
+            "description": (
+                override["description"]
+                if "description" in override
+                else factory["description"]
+            ),
             "instruction_template": override.get("instruction_template") or factory["instruction_template"],
-            "custom_axis_label": override.get("custom_axis_label") or factory["custom_axis_label"],
+            "custom_axis_label": (
+                override["custom_axis_label"]
+                if "custom_axis_label" in override and override["custom_axis_label"]
+                else factory["custom_axis_label"]
+            ),
             "is_customized": bool(override),
         }
         merged[mode_id] = combined
@@ -714,6 +800,99 @@ METADATA_EXPORT_MODES: List[str] = [
     "none",
 ]
 
+INCLUDE_PROMPT_CSV_POLICIES: List[str] = [
+    "auto_ai_prompts",
+    "always_off",
+    "always_on",
+]
+
+DEFAULT_PROMPT_CSV_CATEGORIES: List[str] = [
+    "AI Prompts",
+]
+
+METADATA_MODEL_PRESETS: List[Dict[str, str]] = [
+    {
+        "id": "gemini-3.1-flash-lite-preview",
+        "label": "Gemini 3.1 Flash-Lite (Rẻ nhất · Chống lặp nhanh)",
+        "provider": "gemini",
+    },
+    {
+        "id": "gemini-3-flash-preview",
+        "label": "Gemini 3 Flash (Sáng tạo cao)",
+        "provider": "gemini",
+    },
+    {
+        "id": "gemini-2.5-flash-lite",
+        "label": "Gemini 2.5 Flash-Lite (Ổn định · Siêu tiết kiệm)",
+        "provider": "gemini",
+    },
+    {
+        "id": "gpt-4o-mini",
+        "label": "OpenAI GPT-4o mini",
+        "provider": "openai",
+    },
+]
+
+
+def normalize_prompt_csv_categories(raw_categories: Any) -> List[str]:
+    """
+    Normalizes the list of categories where exporting the `prompt` column in `pin-import.csv`
+    is enabled by default. Unlike `picassy_categories`, an explicit empty list `[]` is preserved
+    when the user unchecks every category.
+    """
+    if raw_categories is None:
+        return list(DEFAULT_PROMPT_CSV_CATEGORIES)
+    if isinstance(raw_categories, str):
+        items = [line.strip() for line in raw_categories.replace(",", "\n").splitlines()]
+    elif isinstance(raw_categories, list):
+        items = [str(item).strip() for item in raw_categories]
+    else:
+        return list(DEFAULT_PROMPT_CSV_CATEGORIES)
+    out: List[str] = []
+    seen: set[str] = set()
+    for item in items:
+        if not item:
+            continue
+        low = item.lower()
+        if low not in seen:
+            seen.add(low)
+            out.append(item)
+    return out
+
+
+def normalize_include_prompt_policy(
+    value: Optional[str],
+    default: str = "auto_ai_prompts",
+    strict: bool = False,
+) -> str:
+    raw = (value or "").strip().lower()
+    if not raw:
+        return default
+    if raw in INCLUDE_PROMPT_CSV_POLICIES:
+        return raw
+    if strict:
+        raise ValueError(
+            f"Unsupported default_include_prompt_policy '{value}'. Expected one of: {', '.join(INCLUDE_PROMPT_CSV_POLICIES)}."
+        )
+    return default
+
+
+def resolve_default_include_prompt_csv(
+    category: Optional[str],
+    policy: Optional[str] = "auto_ai_prompts",
+    prompt_csv_categories: Optional[List[str]] = None,
+) -> bool:
+    pol = normalize_include_prompt_policy(policy, default="auto_ai_prompts")
+    if pol == "always_on":
+        return True
+    if pol == "always_off":
+        return False
+    cat_low = (category or "").strip().lower()
+    if not cat_low:
+        return False
+    allowed = normalize_prompt_csv_categories(prompt_csv_categories)
+    return any(c.strip().lower() == cat_low for c in allowed)
+
 
 def normalize_metadata_export_mode(
     value: Optional[str],
@@ -956,9 +1135,54 @@ STUDIO_PRESETS: List[Dict[str, Any]] = [
         },
     },
     {
+        "id": "apparel_lookbook",
+        "label": "Apparel & Outfit Lookbook",
+        "description": "Sweaters, pants, dresses, and street/studio outfit framing with true fabric drape and clean background.",
+        "fixed_elements": {
+            "subject": "Wearable garment silhouette and natural outfit styling",
+            "style": "Candid 35mm and natural lookbook fashion photography, honest fabric weave and skin texture",
+            "color_palette": "True garment dye fidelity paired with understated neutral companion tones",
+            "brand_mood": "Effortless everyday style, clear garment readability",
+        },
+        "variation_axes": {
+            "camera_angles": [
+                "Standing eye-level three-quarter fashion framing",
+                "Waist-up medium portrait highlighting upper garment fit and neckline",
+                "Full-length standing street or indoor mirror angle showing full silhouette",
+                "Relaxed mid-stride walking perspective capturing natural fabric movement",
+                "Clean straight-on lookbook framing with uncluttered margin",
+                "Slightly angled side-three-quarter view showing garment cut and drape",
+            ],
+            "lighting": [
+                "Soft natural window daylight revealing knit weave and seam construction",
+                "Even overcast outdoor street daylight with accurate fabric colors",
+                "Warm indoor afternoon light with gentle natural shadow falloff",
+                "Clean diffused studio daylight without harsh plastic specular glare",
+                "Candid indoor ambient glow with soft tonal contrast",
+                "Morning directional daylight accentuating textile fold and drape",
+            ],
+            "compositions": [
+                "Centered hero garment framing occupying primary visual weight",
+                "Rule-of-thirds standing lookbook placement against calm wall",
+                "Clean vertical full-silhouette framing with breathing room",
+                "Medium torso-to-hip crop emphasizing weave, collar, and waist fit",
+                "Waist-to-ankle lower-body framing showcasing trouser/skirt drape",
+                "Tactile garment detail crop highlighting fabric pattern and tailoring",
+            ],
+            "atmospheres": [
+                "Clean matte plaster apartment wall in natural window light",
+                "Uncluttered minimalist dressing mirror corner",
+                "Quiet sunlit sidewalk against muted stone facade",
+                "Calm neutral studio cyclorama with soft floor contact shadow",
+                "Warm timber and linen home interior softly out of focus",
+                "Simple architectural doorway in diffused daylight",
+            ],
+        },
+    },
+    {
         "id": "beauty_fashion",
-        "label": "Beauty, Nails & Fashion",
-        "description": "Close-up beauty, manicure, jewelry, and fashion lookbook variations with flattering skin & gloss lighting.",
+        "label": "Beauty & Nails Macro",
+        "description": "Close-up manicure, hand poses, cosmetics, and fine jewelry with natural skin & gloss lighting.",
         "fixed_elements": {
             "subject": "Close-up beauty / manicure / styling detail",
             "style": "High-end beauty editorial photography, 100mm macro lens, luminous skin and gloss finish",
@@ -1429,11 +1653,13 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "default_aspect_ratio": "1:1",
     "default_metadata_language": "English",
     "default_metadata_export_mode": "csv",  # csv | none
+    "default_include_prompt_policy": "auto_ai_prompts",  # auto_ai_prompts | always_off | always_on
+    "prompt_csv_categories": list(DEFAULT_PROMPT_CSV_CATEGORIES),
     "default_filename_style": "picassy_slug",  # picassy_slug | studio_seq
     "default_caption_prompt": DEFAULT_CAPTION_PROMPT,
     "use_ai_caption_prompt": True,
     "metadata_provider": "auto",  # auto | gemini | openai | openai_compatible | browser_cdp | template
-    "metadata_model": "gemini-2.0-flash",
+    "metadata_model": "gemini-3.1-flash-lite-preview",
     "metadata_api_base_url": "",
     "metadata_api_key": "",
     "metadata_vision_mode": "thumbnail_512",  # thumbnail_512 | text_only

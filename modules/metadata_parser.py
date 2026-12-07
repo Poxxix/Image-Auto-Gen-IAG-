@@ -28,6 +28,22 @@ def _slugify_plain(text: str, max_len: int = 42) -> str:
     return (slug[:max_len].strip("-")) or "image-set"
 
 
+_EDITORIAL_COPY_ANGLES: List[str] = [
+    "Focus on tactile material, medium, or fabric/surface texture; open description with a concrete visual noun phrase.",
+    "Focus on real-world styling, wearability, or placement inspiration; open description with an inviting action verb.",
+    "Focus on color harmony, pigment richness, and tonal contrast; open with the interplay of shades.",
+    "Focus on silhouette geometry, linework flow, or cut proportions; keep phrasing crisp and observational.",
+    "Focus on surrounding setting, surface backdrop, and natural mood; anchor the reader in the physical space.",
+    "Focus on close-up craftsmanship, edge precision, and subtle detail; highlight fine artisanal finish.",
+    "Focus on clean negative space, framing balance, and uncluttered visual calm.",
+    "Focus on everyday versatility, seasonal mood, or effortless personal expression.",
+    "Focus on camera perspective, viewing scale, and focal clarity without technical jargon.",
+    "Focus on organic movement, drape, curvature, or rhythmic arrangement across the frame.",
+    "Focus on natural daylight, shadow roll-off, and gentle highlight warmth.",
+    "Focus on complementary accents, companion elements, and cohesive visual styling.",
+]
+
+
 def build_metadata_prompt(
     theme: str,
     prompt_final: str,
@@ -38,6 +54,7 @@ def build_metadata_prompt(
     category: str = "",
     available_categories: Optional[List[str]] = None,
     include_visual_context: bool = True,
+    recent_examples: Optional[List[Dict[str, str]]] = None,
 ) -> str:
     keyword = format_picassy_keyword(primary_tag or theme) or (primary_tag or theme).strip()
     kw_prose = format_picassy_keyword_prose(keyword) or keyword.lower()
@@ -48,24 +65,129 @@ def build_metadata_prompt(
         cats_joined = ", ".join(available_categories)
         cat_line = f'  "category": "Pick exact 1 item from: {cats_joined}",\n'
 
+    angle_directive = _EDITORIAL_COPY_ANGLES[(max(1, int(index_num)) - 1) % len(_EDITORIAL_COPY_ANGLES)]
+
+    anti_repeat_block = ""
+    if recent_examples:
+        seen_lines: List[str] = []
+        for ex in recent_examples[-8:]:
+            ex_t = str(ex.get("title") or "").strip()
+            ex_d = " ".join(str(ex.get("description") or "").split()[:6]).strip()
+            ex_a = " ".join(str(ex.get("alt_text") or "").split()[:6]).strip()
+            if ex_t or ex_d:
+                seen_lines.append(f'- Title: "{ex_t}" | Desc start: "{ex_d}..." | Alt start: "{ex_a}..."')
+        if seen_lines:
+            anti_repeat_block = (
+                "\nANTI-REPETITION MEMORY (already used in earlier shots of this CSV — DO NOT reuse these title tails, opening words, or sentence skeletons):\n"
+                + "\n".join(seen_lines)
+                + "\n"
+            )
+
     return (
-        f"Write natural, grammatically sound SEO image metadata in {metadata_language} for the attached/generated image. "
-        f'Core primary keyword: "{keyword}" (use "{kw_prose}" inside sentences). '
-        f"{custom_instruction}{context_note} "
-        "STRICT RULES (never keyword-stuff; prioritize natural grammar):\n"
-        f'1. "title": MAX 60 characters total. MUST start directly with exact Title-Case keyword "{keyword}". Complete meaningful phrase or sentence.\n'
-        f'2. "description": MAX 160 characters total. Sentence case ONLY (capitalize ONLY the first letter of each sentence — do NOT Title-Case "{kw_prose}" mid-sentence). Complete, engaging sentence(s) naturally including "{kw_prose}". NO hashtags (#).\n'
-        f'3. "alt_text": STRICTLY 100 to 125 characters (count carefully!). Sentence case ONLY (capitalize ONLY the first letter of the sentence — do NOT Title-Case "{kw_prose}" mid-sentence). Screen-reader & SEO narrative faithfully describing what is visible, naturally containing "{kw_prose}". No hashtags.\n'
-        "IMPORTANT: Reply with text ONLY (do NOT generate or edit any image) as a single JSON object:\n"
-        "```json\n"
+        f"Write fresh, human-sounding SEO image metadata in {metadata_language} for item #{index_num}. "
+        f'Core primary keyword: "{keyword}" (write as "{kw_prose}" inside sentences). '
+        f"Editorial angle for this specific shot (#{index_num}): {angle_directive} "
+        f"{custom_instruction}{context_note}\n"
+        f"{anti_repeat_block}"
+        "STRICT PICASSY SCHEMA RULES (never keyword-stuff; vary sentence structure naturally):\n"
+        f'1. "title": MAX 60 characters total. MUST start directly with exact Title-Case keyword "{keyword}", followed by a specific, non-generic descriptor unique to this shot.\n'
+        f'2. "description": MAX 160 characters total. Sentence case ONLY (capitalize ONLY the first letter of each sentence — do NOT Title-Case "{kw_prose}" mid-sentence). Vary where "{kw_prose}" appears (early, middle, or end of sentence). NO hashtags (#).\n'
+        f'3. "alt_text": STRICTLY 100 to 125 characters (count characters carefully!). Sentence case ONLY (capitalize ONLY the first letter of the sentence). Concrete visual description for screen readers naturally containing "{kw_prose}" with a different opening from description. NO hashtags.\n'
+        "Reply with a single valid JSON object ONLY:\n"
         "{\n"
         f'  "title": "{keyword} ...",\n'
-        f'  "description": "Sentence-case 1-2 sentence visual description including {kw_prose} (<=160 chars, no #tags).",\n'
-        f'{cat_line}'
-        f'  "alt_text": "Sentence-case 100-125 character visual description naturally including {kw_prose}."\n'
-        "}\n"
-        "```"
+        f'  "description": "Sentence-case visual description naturally containing {kw_prose} (<=160 chars, no #).",\n'
+        f"{cat_line}"
+        f'  "alt_text": "Sentence-case 100-125 character literal visual description naturally containing {kw_prose}."\n'
+        "}"
     )
+
+
+def build_batch_metadata_prompt(
+    *,
+    theme: str,
+    primary_tag: str,
+    category: str = "",
+    metadata_language: str = "English",
+    caption_prompt: str = "",
+    items: List[Dict[str, Any]],
+) -> str:
+    keyword = format_picassy_keyword(primary_tag or theme) or (primary_tag or theme).strip()
+    kw_prose = format_picassy_keyword_prose(keyword) or keyword.lower()
+    custom_instruction = (caption_prompt or DEFAULT_CAPTION_PROMPT).strip()
+
+    shot_lines: List[str] = []
+    for pos, it in enumerate(items):
+        gid = it.get("id")
+        idx = int(it.get("index_num") or (pos + 1))
+        angle_hint = _EDITORIAL_COPY_ANGLES[(idx - 1) % len(_EDITORIAL_COPY_ANGLES)]
+        p_short = " ".join(str(it.get("prompt_final") or "").split())[:260]
+        shot_lines.append(
+            f'- id={gid} (shot #{idx}): {p_short} | Copy angle: {angle_hint}'
+        )
+
+    return (
+        f"You are writing a diverse, non-repetitive Picassy SEO CSV batch in {metadata_language} for {len(items)} distinct images.\n"
+        f'Primary keyword: "{keyword}" (inside sentences write lowercase "{kw_prose}").\n'
+        f'Category: "{category or "Visual Art"}". Guidance: {custom_instruction}\n\n'
+        "CRITICAL DIVERSITY REQUIREMENT:\n"
+        "- Every item MUST use a DIFFERENT sentence structure, DIFFERENT opening 3 words, DIFFERENT main verb, and a DIFFERENT specific title suffix.\n"
+        "- NEVER repeat stock templates like 'showcased through', 'Explore ... framed in', 'Thoughtfully composed', or 'View of ... framed from'.\n"
+        f'- Vary the position of "{kw_prose}" across items (beginning, middle clause, or closing clause) so the CSV reads like curated human copywriting.\n\n'
+        "STRICT PICASSY CHARACTER & CASE RULES FOR EVERY ITEM:\n"
+        f'1. "title": <= 60 chars. MUST start with exact Title-Case "{keyword}" + unique visual detail.\n'
+        f'2. "description": <= 160 chars. Sentence case ONLY (only first letter of sentence capitalized). Natural complete sentence including "{kw_prose}". Zero hashtags.\n'
+        f'3. "alt_text": STRICTLY 100 to 125 chars inclusive. Sentence case ONLY. Literal screen-reader visual description including "{kw_prose}", phrased differently from description. Zero hashtags.\n\n'
+        "ITEMS TO WRITE:\n"
+        + "\n".join(shot_lines)
+        + "\n\nReply ONLY with a valid JSON array of objects, preserving each exact `id`:\n"
+        '[{"id": 1, "title": "...", "description": "...", "alt_text": "..."}]'
+    )
+
+
+def parse_batch_metadata_json(text: str) -> Dict[int, Dict[str, str]]:
+    if not text or not text.strip():
+        return {}
+    cleaned = text.strip()
+    candidates: List[str] = []
+    fenced = re.findall(r"```(?:json)?\s*(\[.*?\])\s*```", cleaned, flags=re.DOTALL)
+    candidates.extend(fenced)
+    first_arr = cleaned.find("[")
+    last_arr = cleaned.rfind("]")
+    if first_arr != -1 and last_arr > first_arr:
+        candidates.append(cleaned[first_arr : last_arr + 1])
+
+    out: Dict[int, Dict[str, str]] = {}
+    for cand in reversed(candidates):
+        try:
+            arr = json.loads(cand)
+            if isinstance(arr, dict) and isinstance(arr.get("items"), list):
+                arr = arr["items"]
+            if not isinstance(arr, list):
+                continue
+            for row in arr:
+                if not isinstance(row, dict):
+                    continue
+                try:
+                    rid = int(row.get("id"))
+                except Exception:
+                    continue
+                t = str(row.get("title") or "").strip()
+                d = _strip_hashtags(str(row.get("description") or "").strip())
+                a = _strip_hashtags(str(row.get("alt_text") or row.get("alt") or "").strip())
+                if t and d:
+                    out[rid] = {
+                        "title": t[:160],
+                        "caption": t[:160],
+                        "description": d[:600],
+                        "alt_text": a[:220],
+                        "hashtags": "",
+                    }
+            if out:
+                return out
+        except Exception:
+            continue
+    return out
 
 
 def build_picassy_repair_prompt(
@@ -123,7 +245,8 @@ def _trim_grammatical_phrase(text: str, max_len: int, keep_terminal_punct: bool 
         cut = cut[:sp].rstrip(" ,;:-")
     dangling = {
         "with", "and", "or", "in", "on", "at", "by", "for", "of", "to", "from",
-        "the", "a", "an", "that", "which", "featuring", "showing", "while",
+        "the", "a", "an", "that", "which", "featuring", "showing", "while", "into",
+        "against", "under", "across", "warm", "soft", "clean", "dark", "subtle", "completely",
         "và", "với", "của", "trong", "trên", "cho", "tại", "từ", "những", "các",
     }
     words = cut.split()

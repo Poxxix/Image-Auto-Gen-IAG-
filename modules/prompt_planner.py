@@ -10,6 +10,7 @@ from config import (
     AI_ENGINES,
     CDP_ENDPOINT,
     DEFAULT_REFERENCE_PROFILES,
+    DEFAULT_SUBJECT_FOCUS_WEIGHTS,
     PROVIDER_MODELS,
     STUDIO_PRESETS,
     get_effective_reference_profiles,
@@ -17,6 +18,8 @@ from config import (
     normalize_carrier_override,
     normalize_realism_mode,
     normalize_reference_strength,
+    normalize_subject_focus,
+    normalize_subject_focus_weights,
 )
 from database.db_manager import db
 from modules.app_logging import logger
@@ -208,13 +211,13 @@ def resolve_axes_and_fixed(
         if isinstance(fixed_elements, dict):
             raw_ef = fixed_elements.get("enabled_fixed")
             for k in ("subject", "style", "color_palette", "brand_mood"):
-                val = str(fixed_elements.get(k) or "").strip()
-                if val:
+                if k in fixed_elements and fixed_elements[k] is not None:
+                    val = str(fixed_elements.get(k) or "").strip()
                     base_fixed[k] = val
                     if isinstance(raw_ef, dict) and k in raw_ef:
                         base_fixed["enabled_fixed"][k] = bool(raw_ef[k])
                     else:
-                        base_fixed["enabled_fixed"][k] = True
+                        base_fixed["enabled_fixed"][k] = bool(val)
                 elif isinstance(raw_ef, dict) and k in raw_ef:
                     base_fixed["enabled_fixed"][k] = bool(raw_ef[k])
 
@@ -269,11 +272,11 @@ def resolve_axes_and_fixed(
         "color_palette": "Balanced natural neutrals, warm highlights, deep graphite shadows",
         "brand_mood": "Refined, calm, authentic visual storytelling",
     }
-    if fixed_elements:
+    if isinstance(fixed_elements, dict):
         for k, v in fixed_elements.items():
             if k == "enabled_fixed" and isinstance(v, dict):
                 base_fixed["enabled_fixed"] = normalize_enabled_fixed({"enabled_fixed": v})
-            elif v is not None and str(v).strip():
+            elif k in ("subject", "style", "color_palette", "brand_mood") and v is not None:
                 base_fixed[k] = str(v).strip()
     if "enabled_fixed" not in base_fixed:
         base_fixed["enabled_fixed"] = normalize_enabled_fixed(fixed_elements)
@@ -297,23 +300,18 @@ def resolve_axes_and_fixed(
         has_custom_pool=bool(custom_pool),
     )
 
+    def _resolve_axis_pool(axis_key: str, fallback_pool: List[str]) -> List[str]:
+        if axis_key in raw_axes and isinstance(raw_axes.get(axis_key), list):
+            explicit_items = [str(x).strip() for x in raw_axes[axis_key] if str(x).strip()]
+            if explicit_items or not enabled_axes.get(axis_key, True):
+                return explicit_items
+        return _clean_list(preset_axes.get(axis_key), fallback_pool)
+
     resolved_axes: Dict[str, Any] = {
-        "camera_angles": _clean_list(
-            raw_axes.get("camera_angles") if raw_axes.get("camera_angles") is not None else preset_axes.get("camera_angles"),
-            DEFAULT_CAMERA_ANGLES,
-        ),
-        "lighting": _clean_list(
-            raw_axes.get("lighting") if raw_axes.get("lighting") is not None else preset_axes.get("lighting"),
-            DEFAULT_LIGHTING,
-        ),
-        "compositions": _clean_list(
-            raw_axes.get("compositions") if raw_axes.get("compositions") is not None else preset_axes.get("compositions"),
-            DEFAULT_COMPOSITIONS,
-        ),
-        "atmospheres": _clean_list(
-            raw_axes.get("atmospheres") if raw_axes.get("atmospheres") is not None else preset_axes.get("atmospheres"),
-            DEFAULT_ATMOSPHERES,
-        ),
+        "camera_angles": _resolve_axis_pool("camera_angles", DEFAULT_CAMERA_ANGLES),
+        "lighting": _resolve_axis_pool("lighting", DEFAULT_LIGHTING),
+        "compositions": _resolve_axis_pool("compositions", DEFAULT_COMPOSITIONS),
+        "atmospheres": _resolve_axis_pool("atmospheres", DEFAULT_ATMOSPHERES),
         "custom_axis": custom_pool,
         "custom_axis_label": custom_label,
         "enabled_axes": enabled_axes,
@@ -624,6 +622,287 @@ def _build_craft_physics_clause(
     )
 
 
+# =============================================================================
+# English Hero Item Body-Zone Detector & Weighted-Mix (%) Focus Scheduler
+# =============================================================================
+_RE_LOWER_GARMENT = re.compile(
+    r"\b(?:pants|trousers|jeans|denim|slacks|chinos|joggers|sweatpants|leggings|cargos?|culottes|palazzo|wide[- ]leg|flares?|shorts|bermudas?|skirts?|skorts?)\b",
+    re.IGNORECASE,
+)
+_RE_FULL_GARMENT = re.compile(
+    r"\b(?:dress|dresses|gowns?|sundress|maxi\s+dress|midi\s+dress|mini\s+dress|a[- ]line\s+dress|shift\s+dress|wrap\s+dress|slip\s+dress|bodycon|jumpsuits?|rompers?|overalls|playsuits?|pantsuits?|co[- ]?ords?)\b",
+    re.IGNORECASE,
+)
+_RE_UPPER_GARMENT = re.compile(
+    r"\b(?:sweaters?|cardigans?|pullovers?|knitwear|jumpers?|turtlenecks?|vests?|waistcoats?|hoodies?|sweatshirts?|blouses?|shirts?|t[- ]?shirts?|tees?|tank\s+tops?|crop\s+tops?|halter\s+tops?|tube\s+tops?|camisoles?|corsets?|bodysuits?|blazers?|jackets?|coats?|trench\s+coats?|puffers?|shackets?|parkas?|polos?|tunics?|jerseys?)\b",
+    re.IGNORECASE,
+)
+_RE_FOOTWEAR_ACCESSORY = re.compile(
+    r"\b(?:shoes?|boots?|sneakers?|heels?|stilettos?|loafers?|sandals?|mules?|flats?|pumps?|oxfords?|clogs?|slippers?|bags?|handbags?|totes?|purses?|backpacks?|clutches?|crossbody|necklaces?|chokers?|pendants?|earrings?|bracelets?|bangles?|rings?|watches?|sunglasses|eyeglasses|belts?|scarves|scarf|hats?|beanies?|caps?|berets?|headbands?|hair\s+clips?)\b",
+    re.IGNORECASE,
+)
+
+
+def detect_english_subject_zone(theme: str, category: str = "") -> str:
+    """
+    Pure-English subject taxonomy detector for item-centric framing:
+    Returns one of: `lower_garment`, `full_garment`, `upper_garment`, `footwear_accessory`, `generic_hero`.
+    """
+    txt = str(theme or "").strip()
+    cat_low = str(category or "").strip().lower()
+    if _RE_FULL_GARMENT.search(txt):
+        return "full_garment"
+    if _RE_LOWER_GARMENT.search(txt):
+        return "lower_garment"
+    if _RE_UPPER_GARMENT.search(txt) or (
+        cat_low == "fashions" and re.search(r"\btops?\b", txt, flags=re.IGNORECASE)
+    ):
+        return "upper_garment"
+    if _RE_FOOTWEAR_ACCESSORY.search(txt):
+        return "footwear_accessory"
+    return "generic_hero"
+
+
+_HERO_ZONE_POOLS: Dict[str, Dict[str, Any]] = {
+    "upper_garment": {
+        "angles": [
+            "Waist-up medium eye-level portrait centered on the upper torso",
+            "Hip-length standing three-quarter angle showing full sleeve and collar cut",
+            "Relaxed straight-on medium shot with unobstructed front torso",
+            "Gentle side-three-quarter medium crop highlighting knit/fabric drape",
+        ],
+        "compositions": [
+            "Waist-up medium framing with the hero upper garment filling 75% of frame",
+            "Hip-length standing crop showcasing collar, shoulder seam, sleeves, and hem",
+            "Three-quarter torso framing highlighting weave texture and neckline fit",
+            "Centered waist-up lookbook balance against an uncluttered calm backdrop",
+            "Relaxed standing medium framing with arms clear of the front garment",
+            "Balanced torso-dominant crop isolating garment silhouette and drape",
+        ],
+        "custom_label": "Hero Garment Variation",
+        "custom_axis": [
+            "Vary knit/weave pattern, neckline cut, and rich seasonal colorway",
+            "Explore an alternate collar/button finish and sleeve texture",
+            "Shift textile weight, yarn grain, and garment hue",
+            "Showcase a fresh stitch or pattern nuance on the hero top",
+        ],
+    },
+    "lower_garment": {
+        "angles": [
+            "Standing eye-level waist-to-ankle lower-body framing",
+            "Mid-stride walking lower-body angle showing natural trouser/skirt movement",
+            "Three-quarter standing angle highlighting waistband, hip fit, and leg cut",
+            "Straight-on standing waist-down lookbook perspective",
+        ],
+        "compositions": [
+            "Standing waist-to-ankle framing with the hero bottoms filling 75% of frame",
+            "Relaxed walking stride highlighting leg drape, pattern alignment, and waist fit",
+            "Three-quarter standing lower-body crop showing waistband, pocket cut, and hem",
+            "Centered standing full-leg composition against an uncluttered plain backdrop",
+            "Balanced waist-down stance emphasizing pleat/tailoring and straight hem fall",
+            "Angled standing view showcasing full silhouette from high waist down to ankle",
+        ],
+        "custom_label": "Hero Bottoms Variation",
+        "custom_axis": [
+            "Vary plaid/pattern check scale, colorway, and waist tailoring",
+            "Explore an alternate leg drape, pleat cut, and weave colorway",
+            "Shift check/textile contrast and pocket/waistband finish",
+            "Showcase a fresh colorway and crisp hem fall",
+        ],
+    },
+    "full_garment": {
+        "angles": [
+            "Standing three-quarter-to-full-length eye-level fashion framing",
+            "Gentle standing turn perspective showing full bodice-to-hem silhouette",
+            "Straight-on standing full-garment lookbook view",
+            "Relaxed mid-step standing angle capturing natural skirt/hem drape",
+        ],
+        "compositions": [
+            "Standing three-quarter-to-full-length framing with the garment filling 75% of frame",
+            "Gentle standing turn showcasing bodice fit, defined waist seam, and skirt flare",
+            "Centered full-silhouette standing crop from neckline down to hem",
+            "Mid-step standing composition highlighting natural hem movement and tailoring",
+            "Three-quarter standing balance emphasizing neckline, waist cut, and A-line drape",
+            "Clean vertical full-garment framing against an uncluttered neutral wall",
+        ],
+        "custom_label": "Hero Dress Variation",
+        "custom_axis": [
+            "Vary neckline cut, sleeve style, and seasonal colorway",
+            "Explore an alternate fabric drape and subtle pattern or solid tone",
+            "Shift waist seam detail and skirt flare proportion",
+            "Showcase a fresh garment hue and clean hem finish",
+        ],
+    },
+    "footwear_accessory": {
+        "angles": [
+            "Tight subject-centered medium-close angle focused directly on the hero item",
+            "Clean three-quarter close product-in-context view",
+            "Low eye-level close crop highlighting profile, hardware, and material grain",
+            " Crisp angled close-up isolating form and stitching",
+        ],
+        "compositions": [
+            "Tight focal crop with the hero footwear/accessory filling 70% of the frame",
+            "Centered close-medium framing paired with plain muted attire",
+            "Angled three-quarter hero placement against a calm uncluttered surface",
+            "Focused close composition with generous clean negative space and zero extra props",
+        ],
+        "custom_label": "Hero Accessory Variation",
+        "custom_axis": [
+            "Vary leather/material grain, hardware finish, and colorway with zero competing items",
+            "Explore an alternate silhouette contour and stitch detail against plain neutral attire",
+            "Shift colorway and clasp/sole craftsmanship while keeping background completely calm",
+            "Showcase a fresh tactile finish and clean structural proportion",
+        ],
+    },
+    "generic_hero": {
+        "angles": [
+            "Tight subject-centered close-medium eye-level view",
+            "Clean three-quarter hero angle isolating the primary subject",
+            "Straight-on close framing with calm uncluttered margin",
+            "Focused medium-close perspective highlighting primary form",
+        ],
+        "compositions": [
+            "Subject-dominant framing with the primary motif filling 75% of the frame",
+            "Centered close-medium crop isolating the core subject on a calm clean ground",
+            "Balanced three-quarter hero placement with zero distracting background props",
+            "Focused tight framing emphasizing primary contour and surface craft",
+        ],
+        "custom_label": "Hero Subject Variation",
+        "custom_axis": [
+            "Vary primary pattern, surface texture, and colorway on the hero subject",
+            "Explore fresh internal detail and structural proportion with zero background clutter",
+            "Shift tonal contrast and fine craftsmanship directly on the focal subject",
+            "Showcase a distinct sibling variation keeping 100% focus on the core subject",
+        ],
+    },
+}
+
+_DETAIL_FLATLAY_POOL: Dict[str, Any] = {
+    "angles": [
+        "Top-down 90-degree overhead flatlay perspective",
+        "Intimate 45-degree tactile close-up on fabric weave and stitching",
+    ],
+    "compositions": [
+        "Clean overhead flatlay neatly arranged on a plain matte neutral surface",
+        "Tight tactile close-up crop isolating fabric weave, pattern alignment, and seams",
+        "Minimalist folded/draped garment flatlay with generous clean breathing room",
+        "Close craftsmanship crop highlighting collar, waistband, or button/hem finish",
+    ],
+    "custom_label": "Texture & Flatlay Detail",
+    "custom_axis": [
+        "Highlight authentic yarn/weave texture, crisp seam tailoring, and true pigment",
+        "Present a clean minimalist flatlay fold on matte linen/stone with zero clutter",
+        "Focus tightly on pattern weave alignment and tactile material grain",
+        "Showcase close-up construction details in soft natural side-window daylight",
+    ],
+}
+
+
+def compute_focus_tier_quotas(
+    count: int,
+    subject_focus: str = "balanced",
+    weights: Any = None,
+) -> Dict[str, int]:
+    """Computes exact integer shot counts for (`hero_spotlight`, `balanced`, `detail_flatlay`) summing to `count`."""
+    n = max(0, int(count))
+    mode = normalize_subject_focus(subject_focus, default="balanced")
+    tiers = ("hero_spotlight", "balanced", "detail_flatlay")
+    if mode != "weighted_mix":
+        return {k: (n if k == mode else 0) for k in tiers}
+
+    norm_w = normalize_subject_focus_weights(weights)
+    exact = {k: (norm_w[k] * n) / 100.0 for k in tiers}
+    floored = {k: int(exact[k]) for k in tiers}
+    rem = n - sum(floored.values())
+    if rem > 0:
+        ranked = sorted(tiers, key=lambda k: (exact[k] - floored[k], norm_w[k]), reverse=True)
+        for i in range(rem):
+            floored[ranked[i % len(ranked)]] += 1
+    return floored
+
+
+def build_focus_tier_schedule(
+    count: int,
+    subject_focus: str = "balanced",
+    weights: Any = None,
+    start_index: int = 1,
+) -> List[str]:
+    """
+    Produces an interleaved per-turn schedule of focus tiers (`hero_spotlight` | `balanced` | `detail_flatlay`)
+    using proportional Bresenham error-diffusion so:
+    1. Exact percentage quotas are met for any batch size `count`.
+    2. Shot #1 always starts with the highest-percentage mode.
+    3. Modes are smoothly interleaved instead of clumped together.
+    """
+    n = max(0, int(count))
+    if n == 0:
+        return []
+    mode = normalize_subject_focus(subject_focus, default="balanced")
+    if mode != "weighted_mix":
+        return [mode] * n
+
+    norm_w = normalize_subject_focus_weights(weights)
+    if n == 1:
+        # For single-turn additions (`Add shot`), sample deterministically from a 20-turn cycle
+        cycle20 = build_focus_tier_schedule(20, "weighted_mix", norm_w, start_index=1)
+        return [cycle20[(max(1, int(start_index)) - 1) % len(cycle20)]]
+
+    quotas = compute_focus_tier_quotas(n, "weighted_mix", norm_w)
+    active = [k for k in ("hero_spotlight", "balanced", "detail_flatlay") if quotas[k] > 0]
+    active.sort(key=lambda k: (-quotas[k], -norm_w[k]))
+
+    placed = {k: 0 for k in active}
+    schedule: List[str] = []
+    for i in range(n):
+        best_k = max(
+            active,
+            key=lambda k: (
+                ((quotas[k] * (i + 1)) / float(n)) - placed[k],
+                quotas[k] - placed[k],
+                norm_w[k],
+            ),
+        )
+        schedule.append(best_k)
+        placed[best_k] += 1
+    return schedule
+
+
+def _build_subject_focus_clause(
+    theme: str,
+    category: str = "",
+    focus_tier: str = "balanced",
+) -> str:
+    tier = normalize_subject_focus(focus_tier, default="balanced")
+    if tier == "balanced":
+        return ""
+    clean_t = theme.strip()
+    if tier == "detail_flatlay":
+        return (
+            f'Detail focus: isolate "{clean_t}" weave, tailoring, or clean overhead flatlay '
+            "on a plain neutral surface with zero clutter."
+        )
+    zone = detect_english_subject_zone(clean_t, category)
+    if zone == "upper_garment":
+        return (
+            f'Hero spotlight: "{clean_t}" fills 75% waist-up frame; pair only with plain solid '
+            "neutral bottoms—no outer coat, scarf, or bag covering torso."
+        )
+    if zone == "lower_garment":
+        return (
+            f'Hero spotlight: "{clean_t}" fills 75% standing waist-to-ankle frame (never seated); '
+            "pair with tucked plain solid top—no long coat or bag covering hips."
+        )
+    if zone == "full_garment":
+        return (
+            f'Hero spotlight: "{clean_t}" fills 75% standing full-silhouette frame (never seated); '
+            "no outer jacket or bag obscuring waist or hem."
+        )
+    return (
+        f'Hero spotlight: "{clean_t}" fills 70% tight focal frame; muted neutral surroundings '
+        "and zero competing props."
+    )
+
+
 def compose_prompt_from_axes(
     theme: str,
     base_prompt: str,
@@ -641,6 +920,7 @@ def compose_prompt_from_axes(
     nuance_tag: str = "",
     category: str = "",
     realism_mode: Optional[str] = None,
+    subject_focus: str = "balanced",
 ) -> str:
     """
     Constructs a focused, natural 75-135 word `prompt_final` combining:
@@ -664,6 +944,13 @@ def compose_prompt_from_axes(
         realism_mode,
         default=get_recommended_realism_mode_for_category(category),
     )
+    raw_turn_tier = str(turn_axes.get("focus_tier") or "").strip()
+    eff_focus = normalize_subject_focus(
+        raw_turn_tier if raw_turn_tier in ("balanced", "hero_spotlight", "detail_flatlay") else subject_focus,
+        default="balanced",
+    )
+    if eff_focus == "weighted_mix":
+        eff_focus = "hero_spotlight"
     clean_theme = theme.strip()
 
     def _clean_clause(raw_txt: Any, max_w: int) -> str:
@@ -750,7 +1037,16 @@ def compose_prompt_from_axes(
                 else ""
             )
 
-        if tmpl:
+        if eff_focus == "hero_spotlight":
+            segments.append(
+                f'Create a "{clean_theme}" hero shot matching the reference vibe ({carrier_clause}): '
+                f'feature a DIFFERENT model face and keep "{clean_theme}" unobstructed.{extra_distinct}'
+            )
+        elif eff_focus == "detail_flatlay":
+            segments.append(
+                f'Create a "{clean_theme}" close material detail or neatly styled flatlay matching the attached reference\'s color and texture DNA.{extra_distinct}'
+            )
+        elif tmpl:
             rendered_lead = (
                 tmpl.replace("{theme}", clean_theme)
                 .replace("{carrier_clause}", carrier_clause)
@@ -824,6 +1120,14 @@ def compose_prompt_from_axes(
             prose_sent = ", ".join(fixed_prose_parts)
             segments.append(prose_sent[0].upper() + prose_sent[1:] + ".")
 
+    focus_clause = _build_subject_focus_clause(
+        theme=clean_theme,
+        category=category,
+        focus_tier=eff_focus,
+    )
+    if focus_clause:
+        segments.append(focus_clause)
+
     physics_clause = _build_craft_physics_clause(
         theme=clean_theme,
         category=category,
@@ -845,6 +1149,43 @@ def compose_prompt_from_axes(
     return " ".join(segments)
 
 
+def _apply_focus_tier_axes_override(
+    turn_axes: Dict[str, Any],
+    enabled_axes: Dict[str, bool],
+    focus_tier: str,
+    theme: str,
+    category: str,
+    step: int,
+) -> tuple[Dict[str, Any], Dict[str, bool], str]:
+    """
+    When a turn's `focus_tier` is `hero_spotlight` or `detail_flatlay`, replaces generic/contradictory
+    framing axes (like seated poses or hand-nail macro crops) with English zone-matched hero framing!
+    """
+    tier = normalize_subject_focus(focus_tier, default="balanced")
+    updated = dict(turn_axes)
+    updated["focus_tier"] = tier
+    eff_enabled = dict(enabled_axes)
+    if tier == "balanced":
+        return updated, eff_enabled, str(turn_axes.get("custom_axis_label") or "Custom Variation")
+
+    zone = detect_english_subject_zone(theme, category)
+    pool = _DETAIL_FLATLAY_POOL if tier == "detail_flatlay" else _HERO_ZONE_POOLS[zone]
+    p_angles = pool["angles"]
+    p_comps = pool["compositions"]
+    p_custom = pool["custom_axis"]
+    p_label = str(pool["custom_label"])
+
+    eff_enabled["compositions"] = True
+    eff_enabled["custom_axis"] = True
+    updated["composition"] = p_comps[step % len(p_comps)]
+    if eff_enabled.get("camera_angles", False) or tier == "detail_flatlay":
+        eff_enabled["camera_angles"] = True
+        updated["camera_angle"] = p_angles[step % len(p_angles)]
+    updated["custom_axis"] = p_custom[(step * 3 + 1) % len(p_custom)]
+    updated["custom_axis_label"] = p_label
+    return updated, eff_enabled, p_label
+
+
 def plan_job_variations(
     theme: str,
     count: int = 6,
@@ -863,6 +1204,8 @@ def plan_job_variations(
     existing_prompts: Optional[List[str]] = None,
     category: str = "",
     realism_mode: Optional[str] = None,
+    subject_focus: str = "balanced",
+    subject_focus_weights: Optional[Dict[str, Any]] = None,
 ) -> List[Dict[str, Any]]:
     """
     Plans `count` distinct turns starting at `start_index` (scales cleanly from 1 to 1000+):
@@ -912,10 +1255,17 @@ def plan_job_variations(
     used_prompts: set[str] = {p.strip().lower() for p in (existing_prompts or []) if p}
     ref_use_counts: Dict[int, int] = {}
     planned_turns: List[Dict[str, Any]] = []
+    tier_schedule = build_focus_tier_schedule(
+        count=count,
+        subject_focus=subject_focus,
+        weights=subject_focus_weights,
+        start_index=start_index,
+    )
 
     for offset in range(count):
         idx = start_index + offset  # 1-based index in the job
         zero_idx = idx - 1
+        turn_focus_tier = tier_schedule[offset] if offset < len(tier_schedule) else "balanced"
 
         # Determine reference_id for this turn
         ref_id: Optional[int] = None
@@ -955,6 +1305,17 @@ def plan_job_variations(
                 turn_axes["custom_axis"] = custom_pool[x_idx]
                 turn_axes["custom_axis_label"] = custom_label
 
+            turn_axes, turn_enabled_axes, turn_custom_label = _apply_focus_tier_axes_override(
+                turn_axes=turn_axes,
+                enabled_axes=enabled_axes,
+                focus_tier=turn_focus_tier,
+                theme=theme,
+                category=category,
+                step=step,
+            )
+            if turn_focus_tier == "balanced":
+                turn_custom_label = custom_label
+
             nuance = ""
             if cycle_tier > 0 or attempt > 0:
                 nuance = MICRO_VARIATION_NUANCES[(cycle_tier + attempt + step) % len(MICRO_VARIATION_NUANCES)]
@@ -970,11 +1331,12 @@ def plan_job_variations(
                 reference_strength=reference_strength,
                 carrier_override=carrier_override,
                 variation_number=idx,
-                enabled_axes=enabled_axes,
-                custom_axis_label=custom_label,
+                enabled_axes=turn_enabled_axes,
+                custom_axis_label=turn_custom_label,
                 nuance_tag=nuance,
                 category=category,
                 realism_mode=realism_mode,
+                subject_focus=turn_focus_tier,
             )
             norm = prompt_final.strip().lower()
             if norm not in used_prompts or attempt >= 24:
@@ -1041,6 +1403,20 @@ def mutate_generation_variation(
             new_axes["custom_axis"] = custom_pool[(step + shift * 11) % len(custom_pool)]
             new_axes["custom_axis_label"] = custom_label
 
+        saved_tier = str(current_axes.get("focus_tier") or job.get("subject_focus") or "balanced")
+        if saved_tier == "weighted_mix":
+            saved_tier = "hero_spotlight"
+        new_axes, mut_enabled_axes, mut_custom_label = _apply_focus_tier_axes_override(
+            turn_axes=new_axes,
+            enabled_axes=enabled_axes,
+            focus_tier=saved_tier,
+            theme=job["theme"],
+            category=str(job.get("category") or ""),
+            step=step + shift,
+        )
+        if saved_tier == "balanced":
+            mut_custom_label = custom_label
+
         if new_axes == current_axes and shift < 12:
             continue
         nuance = MICRO_VARIATION_NUANCES[shift % len(MICRO_VARIATION_NUANCES)] if shift >= 6 else ""
@@ -1056,11 +1432,12 @@ def mutate_generation_variation(
             carrier_override=str(job.get("carrier_override") or "auto"),
             variation_number=idx,
             strong_variation=True,
-            enabled_axes=enabled_axes,
-            custom_axis_label=custom_label,
+            enabled_axes=mut_enabled_axes,
+            custom_axis_label=mut_custom_label,
             nuance_tag=nuance,
             category=str(job.get("category") or ""),
             realism_mode=job.get("realism_mode"),
+            subject_focus=saved_tier,
         )
         if new_prompt.strip().lower() not in used:
             return {
@@ -1843,6 +2220,48 @@ def _synthesize_contextual_axes(
                         "Glossy salon topcoat paired with delicate fine-liner brushwork",
                         "Subtle magnetic cat-eye or sheer jelly glaze in realistic salon layers",
                     ],
+                },
+            }
+
+        # 0D. Grounded English Apparel, Dress & Footwear/Accessory Craft
+        zone_det = detect_english_subject_zone(clean_theme, category)
+        if cat_low == "fashions" or zone_det != "generic_hero":
+            z_pool = _HERO_ZONE_POOLS.get(zone_det) or _HERO_ZONE_POOLS["upper_garment"]
+            return {
+                "fixed_elements": {
+                    "subject": f"Wearable real-life {clean_theme} as the clear primary centerpiece",
+                    "style": "Candid 35mm and natural lookbook fashion photo, honest fabric weave, seam tailoring, and unretouched skin",
+                    "color_palette": f"True textile dye tones for {clean_theme} paired with plain solid neutral companion pieces",
+                    "brand_mood": "Effortless everyday style, clear garment readability",
+                },
+                "variation_axes": {
+                    "enabled_axes": {
+                        "camera_angles": True,
+                        "compositions": True,
+                        "lighting": True,
+                        "atmospheres": True,
+                        "custom_axis": True,
+                    },
+                    "custom_axis_label": z_pool["custom_label"],
+                    "camera_angles": list(z_pool["angles"]),
+                    "compositions": list(z_pool["compositions"]),
+                    "lighting": [
+                        "Soft natural side-window daylight revealing fabric weave and seams",
+                        "Even overcast street daylight preserving true garment colors",
+                        "Warm afternoon indoor room light with soft natural shadow falloff",
+                        "Clean diffused studio daylight without plastic specular glare",
+                        "Morning sunlit interior highlighting textile fold and drape",
+                        "Candid indoor mirror/window ambient light",
+                    ],
+                    "atmospheres": [
+                        "Clean matte plaster apartment wall in natural daylight",
+                        "Uncluttered minimalist dressing mirror corner",
+                        "Quiet sunlit sidewalk against muted stone facade",
+                        "Calm neutral indoor room with warm wooden floor",
+                        "Simple architectural doorway in soft daylight",
+                        "Minimalist neutral backdrop keeping focus on the garment",
+                    ],
+                    "custom_axis": list(z_pool["custom_axis"]),
                 },
             }
 

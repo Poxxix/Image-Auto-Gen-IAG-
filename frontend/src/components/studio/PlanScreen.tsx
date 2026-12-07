@@ -44,13 +44,19 @@ import {
 import { Switch } from "@/components/ui/switch"
 import {
   CARRIER_OVERRIDE_OPTIONS,
+  DEFAULT_SUBJECT_FOCUS_WEIGHTS,
   EXPORT_IMAGE_FORMAT_OPTIONS,
   REALISM_MODE_OPTIONS,
   REFERENCE_ADAPTIVE_PRESET_ID,
   REFERENCE_SAFE_AXES_DEFAULTS,
   REFERENCE_STRENGTH_OPTIONS,
+  SUBJECT_FOCUS_MIX_PRESETS,
+  SUBJECT_FOCUS_OPTIONS,
+  computeFocusQuotasPreview,
   getRecommendedRealismModeForCategory,
   getReferenceImageUrl,
+  rebalanceFocusWeights,
+  resolveDefaultIncludePromptCsv,
   suggestVariationAxes,
   type CarrierOverrideMode,
   type CdpSlotStatus,
@@ -67,6 +73,8 @@ import {
   type ReferenceItem,
   type ReferenceModeProfile,
   type ReferenceStrengthMode,
+  type SubjectFocusMode,
+  type SubjectFocusWeights,
   type StudioPreset,
   type StudioTab,
   type SuggestAxesResponse,
@@ -168,12 +176,18 @@ export function PlanScreen({
   const [categoryDraft, setCategoryDraft] = React.useState("Art")
   const [filenameStyleDraft, setFilenameStyleDraft] =
     React.useState<FilenameStyle>("picassy_slug")
+  const [includePromptDraft, setIncludePromptDraft] =
+    React.useState<boolean>(false)
   const [referenceStrengthDraft, setReferenceStrengthDraft] =
     React.useState<ReferenceStrengthMode>("balanced")
   const [carrierOverrideDraft, setCarrierOverrideDraft] =
     React.useState<CarrierOverrideMode>("auto")
   const [realismModeDraft, setRealismModeDraft] =
     React.useState<RealismMode>("real_world")
+  const [subjectFocusDraft, setSubjectFocusDraft] =
+    React.useState<SubjectFocusMode>("balanced")
+  const [subjectFocusWeightsDraft, setSubjectFocusWeightsDraft] =
+    React.useState<SubjectFocusWeights>({ ...DEFAULT_SUBJECT_FOCUS_WEIGHTS })
   const [quickCountDraft, setQuickCountDraft] = React.useState<number>(6)
   const [preferredSlotDraft, setPreferredSlotDraft] = React.useState<number>(0)
   const [basePromptDraft, setBasePromptDraft] = React.useState("")
@@ -209,6 +223,8 @@ export function PlanScreen({
     custom_axis: false,
   })
   const [savingJob, setSavingJob] = React.useState(false)
+  const savingJobDoneRef = React.useRef(false)
+  const [briefTick, setBriefTick] = React.useState(0)
   const [suggestingAxes, setSuggestingAxes] = React.useState(false)
   const [aiSuggestLabel, setAiSuggestLabel] = React.useState<string | null>(null)
   const [suggestError, setSuggestError] = React.useState<string | null>(null)
@@ -217,20 +233,61 @@ export function PlanScreen({
     setPageIndex(1)
   }, [job?.id, shotFilter, searchQuery])
 
+  const hydratedJobIdRef = React.useRef<number | null>(null)
+  const serverPromptsRef = React.useRef<Record<number, string>>({})
+  const serverAxesRef = React.useRef<Record<number, string>>({})
+
+  // Per-shot drafts: merge server data but NEVER overwrite shots the operator has unsaved edits in
   React.useEffect(() => {
     if (!job) return
-    const nextPrompts: Record<number, string> = {}
-    const nextAxes: Record<number, TurnVariationAxes> = {}
+    const sameJob = hydratedJobIdRef.current === job.id
+    const prevServerPrompts = serverPromptsRef.current
+    const prevServerAxes = serverAxesRef.current
+    const nextServerPrompts: Record<number, string> = {}
+    const nextServerAxes: Record<number, string> = {}
     for (const g of job.generations) {
-      nextPrompts[g.id] = g.prompt_final
-      nextAxes[g.id] = { ...(g.variation_axes || {}) }
+      nextServerPrompts[g.id] = g.prompt_final
+      nextServerAxes[g.id] = JSON.stringify(g.variation_axes || {})
     }
-    setEditingPrompts(nextPrompts)
-    setEditingAxes(nextAxes)
+    setEditingPrompts((cur) => {
+      const out: Record<number, string> = {}
+      for (const g of job.generations) {
+        const dirty =
+          sameJob &&
+          cur[g.id] !== undefined &&
+          cur[g.id] !== prevServerPrompts[g.id]
+        out[g.id] = dirty ? cur[g.id] : g.prompt_final
+      }
+      return out
+    })
+    setEditingAxes((cur) => {
+      const out: Record<number, TurnVariationAxes> = {}
+      for (const g of job.generations) {
+        const dirty =
+          sameJob &&
+          cur[g.id] !== undefined &&
+          JSON.stringify(cur[g.id]) !== prevServerAxes[g.id]
+        out[g.id] = dirty ? cur[g.id] : { ...(g.variation_axes || {}) }
+      }
+      return out
+    })
+    serverPromptsRef.current = nextServerPrompts
+    serverAxesRef.current = nextServerAxes
+  }, [job])
+
+  // Brief editor drafts: hydrate only when switching to another job (or right after Save)
+  React.useEffect(() => {
+    if (!job) return
+    if (hydratedJobIdRef.current === job.id && !savingJobDoneRef.current) return
+    hydratedJobIdRef.current = job.id
+    savingJobDoneRef.current = false
     setThemeDraft(job.theme || "")
     setPrimaryTagDraft(job.primary_tag || job.theme || "")
     setCategoryDraft(job.category || categoryOptions[0] || "Art")
     setFilenameStyleDraft((job.filename_style as FilenameStyle) || "picassy_slug")
+    setIncludePromptDraft(
+      job.include_prompt_csv ?? resolveDefaultIncludePromptCsv(job.category || "")
+    )
     setReferenceStrengthDraft(
       (job.reference_strength as ReferenceStrengthMode) || "balanced"
     )
@@ -240,6 +297,12 @@ export function PlanScreen({
     setRealismModeDraft(
       (job.realism_mode as RealismMode) ||
         getRecommendedRealismModeForCategory(job.category || "")
+    )
+    setSubjectFocusDraft(
+      (job.subject_focus as SubjectFocusMode) || "balanced"
+    )
+    setSubjectFocusWeightsDraft(
+      job.subject_focus_weights || { ...DEFAULT_SUBJECT_FOCUS_WEIGHTS }
     )
     setQuickCountDraft(Number(job.target_count || job.generations.length || 6))
     setPreferredSlotDraft(Number(job.preferred_cdp_slot || 0))
@@ -277,7 +340,7 @@ export function PlanScreen({
         job.variation_axes?.enabled_axes?.custom_axis ??
         Boolean(job.variation_axes?.custom_axis?.length),
     })
-  }, [job])
+  }, [job?.id, briefTick]) // eslint-disable-line react-hooks/exhaustive-deps
 
   if (!job) {
     return (
@@ -580,9 +643,14 @@ export function PlanScreen({
         primary_tag: primaryTagDraft.trim() || themeDraft.trim(),
         category: categoryDraft.trim(),
         filename_style: filenameStyleDraft,
+        ...(includePromptDraft !== currentIncludePromptCsv
+          ? { include_prompt_csv: includePromptDraft }
+          : {}),
         reference_strength: referenceStrengthDraft,
         carrier_override: carrierOverrideDraft,
         realism_mode: realismModeDraft,
+        subject_focus: subjectFocusDraft,
+        subject_focus_weights: subjectFocusWeightsDraft,
         preferred_cdp_slot: preferredSlotDraft,
         base_prompt: basePromptDraft.trim(),
         caption_prompt: captionPromptDraft.trim(),
@@ -604,6 +672,8 @@ export function PlanScreen({
       if (andReplan) {
         await onReplanJob(job.id)
       }
+      savingJobDoneRef.current = true
+      setBriefTick((t) => t + 1)
       setShowJobEditor(false)
     } finally {
       setSavingJob(false)
@@ -705,6 +775,8 @@ export function PlanScreen({
   })
 
   const currentExportMode: MetadataExportMode = job.metadata_export_mode || "csv"
+  const currentIncludePromptCsv: boolean =
+    job.include_prompt_csv ?? resolveDefaultIncludePromptCsv(job.category || "")
 
   return (
     <div className="flex flex-col gap-5">
@@ -749,11 +821,40 @@ export function PlanScreen({
               {suggestingAxes ? "Analyzing…" : "AI suggest"}
             </button>
           </div>
-          <p className="mt-1 text-xs text-[#A3A3A3]">
-            Tag: <strong className="font-medium text-[#F5F5F5]">{job.primary_tag || job.theme}</strong>{" "}
-            · Category: <strong className="font-medium text-[#F5F5F5]">{job.category || "Art"}</strong>{" "}
-            · {job.aspect_ratio} · {(job.export_image_format || "original").toUpperCase()} ·{" "}
-            {currentExportMode === "none" ? "Images only" : "pin-import.csv"}
+          <p className="mt-1 flex flex-wrap items-center gap-1.5 text-xs text-[#A3A3A3]">
+            <span>
+              Tag:{" "}
+              <strong className="font-medium text-[#F5F5F5]">
+                {job.primary_tag || job.theme}
+              </strong>{" "}
+              · Category:{" "}
+              <strong className="font-medium text-[#F5F5F5]">
+                {job.category || "Art"}
+              </strong>{" "}
+              · {job.aspect_ratio} ·{" "}
+              {(job.export_image_format || "original").toUpperCase()} ·
+            </span>
+            {currentExportMode === "none" ? (
+              <span>Images only</span>
+            ) : (
+              <button
+                type="button"
+                onClick={() =>
+                  onUpdateJob(job.id, {
+                    include_prompt_csv: !currentIncludePromptCsv,
+                  })
+                }
+                title="Click to toggle exporting the prompt column in pin-import.csv (8 columns vs 7 columns)"
+                className={cn(
+                  "inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-mono-tech text-[11px] transition-colors cursor-pointer",
+                  currentIncludePromptCsv
+                    ? "border-[#FAFAFA]/35 bg-[#262626] text-[#FAFAFA] hover:border-[#FAFAFA]"
+                    : "border-[#2E2E2E] bg-[#1C1C1C] text-[#A3A3A3] hover:border-[#404040] hover:text-[#F5F5F5]"
+                )}
+              >
+                pin-import.csv ({currentIncludePromptCsv ? "8-col +prompt" : "7-col no prompt"})
+              </button>
+            )}
           </p>
         </div>
 
@@ -805,13 +906,23 @@ export function PlanScreen({
       </div>
 
       {/* Interactive Post-Create Config Audit Strip (Catch & Fix Mistakes in 1 Click) */}
-      <div className="grid grid-cols-2 gap-2.5 rounded-lg border border-[#2E2E2E] bg-[#171717] p-3 sm:grid-cols-4 lg:grid-cols-7">
+      <div className="grid grid-cols-2 gap-2.5 rounded-lg border border-[#2E2E2E] bg-[#171717] p-3 sm:grid-cols-4 lg:grid-cols-8">
         {/* 1. Category */}
         <div className="flex flex-col gap-1 rounded border border-[#262626] bg-[#1C1C1C] px-2.5 py-2">
           <span className="text-[10px] font-medium text-[#8A8A8A]">Category</span>
           <select
             value={job.category || categoryOptions[0]}
-            onChange={(e) => onUpdateJob(job.id, { category: e.target.value })}
+            onChange={(e) => {
+              const nextCat = e.target.value
+              const prevDefault = resolveDefaultIncludePromptCsv(job.category || "")
+              const curInc = job.include_prompt_csv ?? prevDefault
+              onUpdateJob(job.id, {
+                category: nextCat,
+                ...(curInc === prevDefault
+                  ? { include_prompt_csv: resolveDefaultIncludePromptCsv(nextCat) }
+                  : {}),
+              })
+            }}
             className="h-7 rounded border border-[#2E2E2E] bg-[#262626] px-1.5 text-xs font-semibold text-[#F5F5F5] outline-none"
           >
             {categoryOptions.map((cat) => (
@@ -845,7 +956,43 @@ export function PlanScreen({
           </select>
         </div>
 
-        {/* 3. Aspect Ratio */}
+        {/* 3. Subject Focus & Mix % */}
+        <div className="flex flex-col gap-1 rounded border border-[#262626] bg-[#1C1C1C] px-2.5 py-2">
+          <span className="text-[10px] font-medium text-[#8A8A8A]">
+            {job.subject_focus === "weighted_mix"
+              ? `Mix ${job.subject_focus_weights?.hero_spotlight ?? 65}/${job.subject_focus_weights?.balanced ?? 25}/${job.subject_focus_weights?.detail_flatlay ?? 10}%`
+              : "Subject focus"}
+          </span>
+          <div className="flex items-center gap-1">
+            <select
+              value={job.subject_focus || "balanced"}
+              onChange={(e) => {
+                const nextFocus = e.target.value as SubjectFocusMode
+                onUpdateJob(job.id, {
+                  subject_focus: nextFocus,
+                  ...(nextFocus === "weighted_mix"
+                    ? {
+                        subject_focus_weights:
+                          job.subject_focus_weights || DEFAULT_SUBJECT_FOCUS_WEIGHTS,
+                      }
+                    : {}),
+                })
+                if (nextFocus === "weighted_mix") {
+                  setShowJobEditor(true)
+                }
+              }}
+              className="h-7 w-full rounded border border-[#2E2E2E] bg-[#262626] px-1.5 text-xs font-semibold text-[#F5F5F5] outline-none"
+            >
+              {SUBJECT_FOCUS_OPTIONS.map((sf) => (
+                <option key={sf.id} value={sf.id}>
+                  {sf.shortLabel}
+                </option>
+              ))}
+            </select>
+          </div>
+        </div>
+
+        {/* 4. Aspect Ratio */}
         <div className="flex flex-col gap-1 rounded border border-[#262626] bg-[#1C1C1C] px-2.5 py-2">
           <span className="text-[10px] font-medium text-[#8A8A8A]">Aspect ratio</span>
           <select
@@ -1105,6 +1252,23 @@ export function PlanScreen({
               </div>
             </div>
 
+            <div className="flex items-center justify-between gap-3 rounded-md border border-[#2E2E2E] bg-[#171717] px-3.5 py-2.5">
+              <div className="min-w-0">
+                <p className="text-xs font-medium text-[#F5F5F5]">
+                  Xuất cột Prompt trong CSV ({includePromptDraft ? "8 cột" : "7 cột"})
+                </p>
+                <p className="text-[11px] text-[#737373]">
+                  {includePromptDraft
+                    ? "Có xuất cột prompt vào pin-import.csv (mặc định bật cho AI Prompts)"
+                    : "Bỏ hẳn cột prompt khỏi pin-import.csv (vẫn giữ prompt nội bộ để tạo ảnh)"}
+                </p>
+              </div>
+              <Switch
+                checked={includePromptDraft}
+                onCheckedChange={setIncludePromptDraft}
+              />
+            </div>
+
             <div className="flex flex-col gap-2">
               <span className="text-xs font-medium text-[#F5F5F5]">
                 Độ chân thực &amp; Vật lý nghề (Anti-AI &amp; Craft physics)
@@ -1134,6 +1298,110 @@ export function PlanScreen({
                   )
                 })}
               </div>
+            </div>
+
+            {/* Subject Focus & Weighted Mix (%) Editor inside Plan Brief Drawer */}
+            <div className="flex flex-col gap-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs font-medium text-[#F5F5F5]">
+                  Tập trung chủ thể &amp; Mix tỷ lệ % (Subject focus)
+                </span>
+              </div>
+              <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                {SUBJECT_FOCUS_OPTIONS.map((sf) => {
+                  const activeSf = subjectFocusDraft === sf.id
+                  return (
+                    <button
+                      key={sf.id}
+                      type="button"
+                      onClick={() => setSubjectFocusDraft(sf.id)}
+                      className={cn(
+                        "flex flex-col items-start gap-0.5 rounded-md border p-2.5 text-left transition-colors duration-150 cursor-pointer",
+                        activeSf
+                          ? "border-[#FAFAFA] bg-[#262626] text-[#F5F5F5]"
+                          : "border-[#2E2E2E] bg-[#171717] text-[#A3A3A3] hover:border-[#404040]"
+                      )}
+                    >
+                      <span className="text-xs font-semibold text-[#F5F5F5]">
+                        {sf.label}
+                      </span>
+                      <span className="text-[11px] text-[#A3A3A3]">
+                        {sf.description}
+                      </span>
+                    </button>
+                  )
+                })}
+              </div>
+
+              {subjectFocusDraft === "weighted_mix" && (() => {
+                const planQuotas = computeFocusQuotasPreview(
+                  job.counts.planned || job.target_count || 6,
+                  subjectFocusWeightsDraft
+                )
+                return (
+                  <div className="flex flex-col gap-2.5 rounded-md border border-[#2E2E2E] bg-[#121212] p-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-[11px] text-[#A3A3A3]">
+                        Chọn nhanh tỷ lệ (Hero / Balanced / Detail):
+                      </span>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {SUBJECT_FOCUS_MIX_PRESETS.map((pr) => (
+                          <button
+                            key={pr.label}
+                            type="button"
+                            onClick={() =>
+                              setSubjectFocusWeightsDraft({ ...pr.weights })
+                            }
+                            className="rounded border border-[#2E2E2E] bg-[#1C1C1C] px-2 py-0.5 font-mono-tech text-[10px] text-[#D4D4D4] hover:border-[#525252] cursor-pointer"
+                          >
+                            {pr.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    {(
+                      [
+                        ["hero_spotlight", "Hero Spotlight (75% crop)", planQuotas.hero_spotlight],
+                        ["balanced", "Balanced Scene", planQuotas.balanced],
+                        ["detail_flatlay", "Detail & Flatlay", planQuotas.detail_flatlay],
+                      ] as const
+                    ).map(([wKey, wLabel, qCnt]) => (
+                      <div
+                        key={wKey}
+                        className="grid grid-cols-12 items-center gap-2 text-xs"
+                      >
+                        <span className="col-span-5 truncate text-[11px] text-[#D4D4D4]">
+                          {wLabel}
+                        </span>
+                        <input
+                          type="range"
+                          min={0}
+                          max={100}
+                          step={5}
+                          value={subjectFocusWeightsDraft[wKey]}
+                          onChange={(e) =>
+                            setSubjectFocusWeightsDraft((prev) =>
+                              rebalanceFocusWeights(
+                                prev,
+                                wKey,
+                                Number(e.target.value)
+                              )
+                            )
+                          }
+                          className="col-span-4 accent-[#FAFAFA] cursor-pointer"
+                        />
+                        <div className="col-span-3 flex items-center justify-end gap-1 font-mono-tech text-[11px] text-[#FAFAFA]">
+                          <span>{subjectFocusWeightsDraft[wKey]}%</span>
+                          <span className="text-[10px] text-[#8A8A8A]">
+                            ({qCnt})
+                          </span>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )
+              })()}
             </div>
 
             {job.reference_mode !== "prompt_only" && (
@@ -1784,6 +2052,16 @@ export function PlanScreen({
                               tone={gen.status === "failed" ? "rose" : "neutral"}
                               label={gen.status}
                             />
+                            {(job.subject_focus &&
+                              job.subject_focus !== "balanced") && (
+                              <span className="rounded border border-[#383838] bg-[#171717] px-1.5 py-0.5 font-mono-tech text-[9px] text-[#D4D4D4]">
+                                {gen.variation_axes?.focus_tier === "hero_spotlight"
+                                  ? "HERO"
+                                  : gen.variation_axes?.focus_tier === "detail_flatlay"
+                                    ? "DETAIL"
+                                    : "SCENE"}
+                              </span>
+                            )}
                           </div>
 
                           <div className="flex items-center gap-1">

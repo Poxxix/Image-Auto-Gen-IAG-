@@ -16,10 +16,14 @@ import {
 } from "@phosphor-icons/react"
 import { Switch } from "@/components/ui/switch"
 import {
+  computeDhashSimilarityPct,
   editGenerationImage,
   getGenerationImageUrl,
+  getReferenceImageUrl,
   type GenerationItem,
   type ImageSetJob,
+  type ReferenceItem,
+  type RetryShotOptions,
 } from "@/services/studioApi"
 import { cn } from "@/lib/utils"
 
@@ -32,6 +36,8 @@ export interface ReviewDeckModalProps {
   onTogglePeak: (gen: GenerationItem) => Promise<void>
   onDeleteGeneration: (genId: number) => Promise<void>
   onJobSynced?: (job: ImageSetJob) => void
+  allReferences?: ReferenceItem[]
+  onRetryShot?: (genId: number, opts: RetryShotOptions) => Promise<void>
 }
 
 type EraserMode = "brush" | "box"
@@ -45,6 +51,8 @@ export function ReviewDeckModal({
   onTogglePeak,
   onDeleteGeneration,
   onJobSynced,
+  allReferences = [],
+  onRetryShot,
 }: ReviewDeckModalProps) {
   const [currentIndex, setCurrentIndex] = React.useState(0)
   const [toolMode, setToolMode] = React.useState<EraserMode>("brush")
@@ -58,6 +66,12 @@ export function ReviewDeckModal({
   const [deleting, setDeleting] = React.useState(false)
   const [comparingOriginal, setComparingOriginal] = React.useState(false)
   const [statusNote, setStatusNote] = React.useState<string>("")
+  const [splitView, setSplitView] = React.useState(true)
+  const [fixBusy, setFixBusy] = React.useState(false)
+  const [showRefPicker, setShowRefPicker] = React.useState(false)
+  const [showPromptEdit, setShowPromptEdit] = React.useState(false)
+  const [promptDraft, setPromptDraft] = React.useState("")
+  const anchorGenIdRef = React.useRef<number | null>(null)
 
   const imgRef = React.useRef<HTMLImageElement | null>(null)
   const overlayCanvasRef = React.useRef<HTMLCanvasElement | null>(null)
@@ -81,6 +95,14 @@ export function ReviewDeckModal({
     setComparingOriginal(false)
   }, [open, initialGenId]) // eslint-disable-line react-hooks/exhaustive-deps
 
+  // Keep the same image on screen when background runs append/reorder items
+  React.useEffect(() => {
+    const anchorId = anchorGenIdRef.current
+    if (!open || anchorId === null) return
+    const idx = items.findIndex((g) => g.id === anchorId)
+    if (idx >= 0 && idx !== currentIndex) setCurrentIndex(idx)
+  }, [items]) // eslint-disable-line react-hooks/exhaustive-deps
+
   // Clamp index if items shrink after deletion
   React.useEffect(() => {
     if (items.length === 0 && open) {
@@ -93,14 +115,19 @@ export function ReviewDeckModal({
   }, [items.length, currentIndex, open, onClose])
 
   const currentGen = items[currentIndex] || null
+  anchorGenIdRef.current = currentGen?.id ?? null
 
   // Reset edit stack when switching to a different generation
   const currentGenId = currentGen?.id ?? null
   React.useEffect(() => {
     setPreviewStack([])
     setComparingOriginal(false)
+    setShowRefPicker(false)
+    setShowPromptEdit(false)
+    const active = items.find((g) => g.id === currentGenId)
+    setPromptDraft(active?.prompt_final || "")
     clearOverlayCanvas()
-  }, [currentGenId])
+  }, [currentGenId]) // eslint-disable-line react-hooks/exhaustive-deps
 
   // Preload adjacent full-size images (-1, +1, +2) for instant 0ms navigation
   React.useEffect(() => {
@@ -320,6 +347,28 @@ export function ReviewDeckModal({
     }
   }
 
+  const handleCloseSafe = async () => {
+    if (hasUnsavedEdits && autoSaveOnNext) {
+      const ok = await commitEditsToDisk()
+      if (!ok) return
+    } else if (hasUnsavedEdits) {
+      if (!window.confirm("Ảnh đang có chỉnh sửa chưa lưu. Đóng và bỏ chỉnh sửa?")) return
+    }
+    onClose()
+  }
+
+  const runFix = async (opts: RetryShotOptions, note: string) => {
+    if (!currentGen || !onRetryShot || fixBusy) return
+    setFixBusy(true)
+    try {
+      await onRetryShot(currentGen.id, opts)
+      setStatusNote(note)
+      setShowRefPicker(false)
+    } finally {
+      setFixBusy(false)
+    }
+  }
+
   const handleAdvance = async (delta: number) => {
     if (processing || savingDisk || deleting) return
     if (hasUnsavedEdits && autoSaveOnNext) {
@@ -369,7 +418,12 @@ export function ReviewDeckModal({
 
       if (e.key === "Escape") {
         e.preventDefault()
-        onClose()
+        void handleCloseSafe()
+        return
+      }
+      if (e.key.toLowerCase() === "v" && currentGen?.reference) {
+        e.preventDefault()
+        setSplitView((v) => !v)
         return
       }
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "z") {
@@ -495,7 +549,7 @@ export function ReviewDeckModal({
 
           <button
             type="button"
-            onClick={onClose}
+            onClick={() => void handleCloseSafe()}
             className="inline-flex h-8 items-center gap-1 rounded-md border border-[#2E2E2E] bg-[#262626] px-2.5 text-xs font-medium text-[#D4D4D4] hover:bg-[#303030] hover:text-[#FAFAFA] cursor-pointer"
             title="Close Review Deck (Esc)"
           >
@@ -518,6 +572,45 @@ export function ReviewDeckModal({
           <ArrowLeft size={18} />
         </button>
 
+        {/* Reference pane (split view) */}
+        {splitView && currentGen.reference && (
+          <div className="relative mr-3 flex max-h-full min-w-0 flex-1 flex-col items-center justify-center gap-1.5">
+            <div className="flex items-center gap-2 text-[11px] text-[#A3A3A3]">
+              <span className="rounded border border-[#383838] bg-[#262626] px-1.5 py-0.5 font-semibold text-[#F5F5F5]">
+                REF #{currentGen.reference.id}
+              </span>
+              {(() => {
+                const sim = computeDhashSimilarityPct(
+                  currentGen.dhash,
+                  currentGen.reference?.dhash
+                )
+                if (sim === null) return null
+                return (
+                  <span
+                    className={cn(
+                      "rounded border px-1.5 py-0.5 font-mono-tech font-semibold",
+                      sim >= 85
+                        ? "border-[#EF4444]/50 bg-[#EF4444]/15 text-[#FCA5A5]"
+                        : sim >= 72
+                          ? "border-[#F59E0B]/50 bg-[#F59E0B]/10 text-[#FCD34D]"
+                          : "border-[#2E2E2E] bg-[#1C1C1C] text-[#A3A3A3]"
+                    )}
+                    title="Độ giống bố cục giữa Output và Ref (dHash)"
+                  >
+                    Giống Ref {sim}%
+                  </span>
+                )
+              })()}
+            </div>
+            <img
+              src={getReferenceImageUrl(currentGen.reference.id)}
+              alt={currentGen.reference.title}
+              draggable={false}
+              className="max-h-[calc(100vh-190px)] max-w-full rounded border border-[#262626] bg-[#121212] object-contain shadow-2xl"
+            />
+          </div>
+        )}
+
         {/* Artwork + Interactive Eraser Canvas */}
         <div className="relative inline-flex max-h-full max-w-full items-center justify-center">
           <img
@@ -526,7 +619,12 @@ export function ReviewDeckModal({
             alt={currentGen.title || currentGen.image_file}
             onLoad={syncCanvasGeometry}
             draggable={false}
-            className="max-h-[calc(100vh-148px)] max-w-[calc(100vw-120px)] rounded border border-[#262626] bg-[#121212] object-contain shadow-2xl"
+            className={cn(
+              "rounded border border-[#262626] bg-[#121212] object-contain shadow-2xl",
+              splitView && currentGen.reference
+                ? "max-h-[calc(100vh-190px)] max-w-[calc(50vw-70px)]"
+                : "max-h-[calc(100vh-148px)] max-w-[calc(100vw-120px)]"
+            )}
           />
 
           <canvas
@@ -569,6 +667,167 @@ export function ReviewDeckModal({
           <ArrowRight size={18} />
         </button>
       </div>
+
+      {/* Anti-clone / Redo quick-fix bar */}
+      {onRetryShot && (
+        <div className="flex flex-wrap items-center gap-2 border-t border-[#262626] bg-[#141414] px-4 py-2">
+          <span className="text-[11px] font-medium text-[#8A8A8A]">Sửa & vẽ lại ưu tiên:</span>
+          <button
+            type="button"
+            disabled={fixBusy}
+            onClick={() => runFix({}, "Đã xếp hàng vẽ lại y nguyên (ưu tiên lượt kế).")}
+            className="rounded-md border border-[#383838] bg-[#262626] px-2.5 py-1 text-xs text-[#F5F5F5] hover:border-[#525252] disabled:opacity-40 cursor-pointer"
+          >
+            Redo
+          </button>
+          <button
+            type="button"
+            disabled={fixBusy}
+            onClick={() => runFix({ mutate_axes: true }, "Đã xoay trục mới & xếp hàng vẽ lại.")}
+            className="rounded-md border border-[#383838] bg-[#262626] px-2.5 py-1 text-xs text-[#F5F5F5] hover:border-[#525252] disabled:opacity-40 cursor-pointer"
+          >
+            Đổi góc/bố cục & Redo
+          </button>
+          {currentGen.reference && (
+            <>
+              <button
+                type="button"
+                disabled={fixBusy}
+                onClick={() =>
+                  runFix(
+                    { strong_anti_clone: true },
+                    "Strong Redesign: ép đổi hình khối mới & xếp hàng vẽ lại."
+                  )
+                }
+                className="rounded-md border border-[#FAFAFA]/40 bg-[#262626] px-2.5 py-1 text-xs font-semibold text-[#FAFAFA] hover:border-[#FAFAFA] disabled:opacity-40 cursor-pointer"
+              >
+                Chống giống Ref (Strong Redesign)
+              </button>
+              <button
+                type="button"
+                disabled={fixBusy}
+                onClick={() =>
+                  runFix(
+                    { reference_strength_override: "style_only", strong_anti_clone: true },
+                    "Đã hạ về Pure Style DNA & vẽ lại."
+                  )
+                }
+                className="rounded-md border border-[#383838] bg-[#262626] px-2.5 py-1 text-xs text-[#F5F5F5] hover:border-[#525252] disabled:opacity-40 cursor-pointer"
+              >
+                Hạ mức bám → Style-only
+              </button>
+              <button
+                type="button"
+                disabled={fixBusy}
+                onClick={() =>
+                  runFix({ drop_reference: true }, "Đã gỡ Ref khỏi tấm này & vẽ lại bằng prompt.")
+                }
+                className="rounded-md border border-[#383838] bg-[#262626] px-2.5 py-1 text-xs text-[#F5F5F5] hover:border-[#525252] disabled:opacity-40 cursor-pointer"
+              >
+                Gỡ Ref
+              </button>
+            </>
+          )}
+          {allReferences.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setShowRefPicker((v) => !v)}
+              className="rounded-md border border-[#383838] bg-[#262626] px-2.5 py-1 text-xs text-[#F5F5F5] hover:border-[#525252] cursor-pointer"
+            >
+              Đổi Ref khác…
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => {
+              setShowPromptEdit((v) => {
+                const next = !v
+                if (next && !promptDraft.trim() && currentGen) {
+                  setPromptDraft(currentGen.prompt_final || "")
+                }
+                return next
+              })
+            }}
+            className="rounded-md border border-[#383838] bg-[#262626] px-2.5 py-1 text-xs text-[#F5F5F5] hover:border-[#525252] cursor-pointer"
+          >
+            Sửa Prompt…
+          </button>
+          {currentGen.reference && (
+            <button
+              type="button"
+              onClick={() => setSplitView((v) => !v)}
+              className="ml-auto rounded-md border border-[#2E2E2E] bg-[#1C1C1C] px-2.5 py-1 text-xs text-[#A3A3A3] hover:text-[#FAFAFA] cursor-pointer"
+              title="Phím V"
+            >
+              {splitView ? "Ẩn Ref (V)" : "Hiện Ref song song (V)"}
+            </button>
+          )}
+          {showPromptEdit && (
+            <div className="flex w-full flex-col gap-1.5 pt-1.5">
+              <textarea
+                rows={3}
+                value={promptDraft}
+                onChange={(e) => setPromptDraft(e.target.value)}
+                placeholder="Nhập Final Prompt để vẽ lại tấm này..."
+                className="w-full rounded-md border border-[#2E2E2E] bg-[#121212] p-2 font-mono-tech text-xs text-[#F5F5F5] focus:border-[#525252] focus:outline-none select-text"
+              />
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={fixBusy || !promptDraft.trim()}
+                  onClick={() => {
+                    void runFix(
+                      { prompt_final: promptDraft.trim() },
+                      "Đã cập nhật Prompt & xếp hàng vẽ lại."
+                    )
+                    setShowPromptEdit(false)
+                  }}
+                  className="rounded-md bg-[#FAFAFA] px-3 py-1 text-xs font-semibold text-[#121212] hover:bg-[#E5E5E5] disabled:opacity-40 cursor-pointer"
+                >
+                  Lưu Prompt & Vẽ lại
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowPromptEdit(false)}
+                  className="rounded-md border border-[#2E2E2E] bg-[#1C1C1C] px-2.5 py-1 text-xs text-[#A3A3A3] hover:text-[#FAFAFA] cursor-pointer"
+                >
+                  Đóng
+                </button>
+              </div>
+            </div>
+          )}
+          {showRefPicker && (
+            <div className="flex w-full flex-wrap gap-1.5 pt-1">
+              {allReferences.slice(0, 24).map((r) => (
+                <button
+                  key={r.id}
+                  type="button"
+                  disabled={fixBusy}
+                  onClick={() =>
+                    runFix(
+                      { reference_id: r.id, strong_anti_clone: true },
+                      `Đã đổi sang Ref #${r.id} & vẽ lại.`
+                    )
+                  }
+                  title={`Ref #${r.id} · ${r.title}`}
+                  className={cn(
+                    "overflow-hidden rounded border bg-[#121212] cursor-pointer",
+                    currentGen.reference?.id === r.id
+                      ? "border-[#FAFAFA]"
+                      : "border-[#2E2E2E] hover:border-[#737373]"
+                  )}
+                >
+                  <img
+                    src={getReferenceImageUrl(r.id)}
+                    alt=""
+                    className="size-12 object-cover"
+                  />
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Bottom Action & Logo Eraser Dock */}
       <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[#262626] bg-[#171717] px-4 py-2.5">

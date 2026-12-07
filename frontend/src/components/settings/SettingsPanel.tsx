@@ -19,15 +19,20 @@ import {
   SelectValue,
 } from "@/components/ui/select"
 import { Switch } from "@/components/ui/switch"
-import type {
-  CdpSlotStatus,
-  CdpStatus,
-  FilenameStyle,
-  MetadataProviderType,
-  MetadataVisionMode,
-  ProviderModel,
-  StudioSettings,
+import {
+  syncAllJobsPromptCsv,
+  testMetadataWriter,
+  type CdpSlotStatus,
+  type CdpStatus,
+  type FilenameStyle,
+  type IncludePromptPolicy,
+  type MetadataProviderType,
+  type MetadataSampleRow,
+  type MetadataVisionMode,
+  type ProviderModel,
+  type StudioSettings,
 } from "@/services/studioApi"
+import { cn } from "@/lib/utils"
 
 type CdpSlotConfig = {
   slot_id: number
@@ -85,7 +90,7 @@ export function SettingsPanel({
   onLaunchCdp,
   onResetWorkspace,
 }: SettingsPanelProps) {
-  const [form, setForm] = React.useState<StudioSettings>({
+  const [form, setRawForm] = React.useState<StudioSettings>({
     default_model: settings?.default_model || "chrome-cdp/gemini",
     default_target_count: settings?.default_target_count || 6,
     default_batch_size: settings?.default_batch_size || 4,
@@ -94,13 +99,16 @@ export function SettingsPanel({
     default_metadata_language: settings?.default_metadata_language || "English",
     default_metadata_export_mode:
       settings?.default_metadata_export_mode || "csv",
+    default_include_prompt_policy:
+      settings?.default_include_prompt_policy || "auto_ai_prompts",
+    prompt_csv_categories: settings?.prompt_csv_categories || ["AI Prompts"],
     default_filename_style: settings?.default_filename_style || "picassy_slug",
     default_caption_prompt: settings?.default_caption_prompt || "",
     use_ai_caption_prompt: settings?.use_ai_caption_prompt ?? true,
     metadata_provider: settings?.metadata_provider || "auto",
-    metadata_model: settings?.metadata_model || "gemini-2.0-flash",
+    metadata_model: settings?.metadata_model || "gemini-3.1-flash-lite-preview",
     metadata_api_base_url: settings?.metadata_api_base_url || "",
-    metadata_api_key: settings?.metadata_api_key || "",
+    metadata_api_key: "",
     metadata_vision_mode: settings?.metadata_vision_mode || "thumbnail_512",
     picassy_categories:
       settings?.picassy_categories ||
@@ -113,44 +121,163 @@ export function SettingsPanel({
     remove_watermark: settings?.remove_watermark ?? true,
     fresh_chat_per_turn: settings?.fresh_chat_per_turn ?? true,
     max_turn_retries: settings?.max_turn_retries ?? 2,
+    cdp_recycle_tab_interval: settings?.cdp_recycle_tab_interval ?? 20,
     reference_similarity_check: settings?.reference_similarity_check ?? true,
-    drop_ref_on_similarity_retry: settings?.drop_ref_on_similarity_retry ?? true,
+    drop_ref_on_similarity_retry: settings?.drop_ref_on_similarity_retry ?? false,
     export_root_dir: settings?.export_root_dir || "",
     export_image_format: settings?.export_image_format || "original",
     max_concurrency: settings?.max_concurrency || 1,
     dhash_warning_threshold: settings?.dhash_warning_threshold || 6,
-    gemini_api_key: settings?.gemini_api_key || "",
-    openai_api_key: settings?.openai_api_key || "",
-    pinterest_access_token: settings?.pinterest_access_token || "",
+    gemini_api_key: "",
+    openai_api_key: "",
+    pinterest_access_token: "",
   })
 
+  const isDirtyRef = React.useRef(false)
+  const hasHydratedOnceRef = React.useRef(Boolean(settings))
+  const setForm: React.Dispatch<React.SetStateAction<StudioSettings>> =
+    React.useCallback((action) => {
+      isDirtyRef.current = true
+      setRawForm(action)
+    }, [])
+  const updateForm = setForm
+
   const [saving, setSaving] = React.useState(false)
+  const [syncingPromptCsv, setSyncingPromptCsv] = React.useState(false)
+  const [syncPromptNote, setSyncPromptNote] = React.useState<string | null>(null)
+  const [testingMeta, setTestingMeta] = React.useState(false)
+  const [metaTestResult, setMetaTestResult] = React.useState<{
+    source_label: string
+    used_ai_api: boolean
+    samples: MetadataSampleRow[]
+  } | null>(null)
+  const [metaTestError, setMetaTestError] = React.useState<string | null>(null)
   const [launchingSlotId, setLaunchingSlotId] = React.useState<number | null>(null)
   const [newCategoryInput, setNewCategoryInput] = React.useState("")
   const [clearRefs, setClearRefs] = React.useState(false)
   const [deleteExports, setDeleteExports] = React.useState(false)
   const [resetting, setResetting] = React.useState(false)
 
+  // Hydrate only when form has no unsaved edits — background 1.8s/10s polls NEVER wipe user typing!
   React.useEffect(() => {
-    if (settings) {
-      setForm((prev) => ({
+    if (!settings) return
+    if (!hasHydratedOnceRef.current || !isDirtyRef.current) {
+      hasHydratedOnceRef.current = true
+      setRawForm((prev) => ({
         ...prev,
         ...settings,
+        prompt_csv_categories:
+          settings.prompt_csv_categories ?? prev.prompt_csv_categories ?? ["AI Prompts"],
         cdp_slots: settings.cdp_slots || prev.cdp_slots || DEFAULT_SLOTS,
         picassy_categories:
           settings.picassy_categories ||
           prev.picassy_categories ||
           DEFAULT_PICASSY_CATEGORIES,
+        // Keep secret inputs empty unless user is actively typing a replacement key
+        gemini_api_key: "",
+        openai_api_key: "",
+        pinterest_access_token: "",
+        metadata_api_key: "",
       }))
     }
   }, [settings])
 
+  const clampNum = (val: unknown, min: number, max: number, fallback: number) => {
+    const n = Number(val)
+    if (!Number.isFinite(n) || String(val).trim() === "") return fallback
+    return Math.max(min, Math.min(max, Math.round(n)))
+  }
+
   const handleSave = async () => {
     setSaving(true)
+    const normalizedForm: StudioSettings = {
+      ...form,
+      default_target_count: clampNum(form.default_target_count, 1, 1000, 6),
+      default_batch_size: clampNum(form.default_batch_size, 1, 50, 4),
+      default_session_cap: clampNum(form.default_session_cap, 2, 1000, 20),
+      max_turn_retries: clampNum(form.max_turn_retries, 0, 4, 2),
+      cdp_recycle_tab_interval: clampNum(form.cdp_recycle_tab_interval, 5, 100, 20),
+      dhash_warning_threshold: clampNum(form.dhash_warning_threshold, 1, 16, 6),
+    }
     try {
-      await onSaveSettings(form)
+      await onSaveSettings(normalizedForm)
+      isDirtyRef.current = false
+      setRawForm((prev) => ({
+        ...prev,
+        ...normalizedForm,
+        gemini_api_key: "",
+        openai_api_key: "",
+        pinterest_access_token: "",
+        metadata_api_key: "",
+      }))
     } finally {
       setSaving(false)
+    }
+  }
+
+  const handleClearSecretKey = async (
+    keyName:
+      | "gemini_api_key"
+      | "openai_api_key"
+      | "pinterest_access_token"
+      | "metadata_api_key"
+  ) => {
+    setSaving(true)
+    try {
+      await onSaveSettings({ [keyName]: "__CLEAR__" } as Partial<StudioSettings>)
+      setRawForm((prev) => ({ ...prev, [keyName]: "" }))
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  const handleTogglePromptCategory = (cat: string) => {
+    const cur = form.prompt_csv_categories || ["AI Prompts"]
+    const exists = cur.some((c) => c.toLowerCase() === cat.toLowerCase())
+    const next = exists
+      ? cur.filter((c) => c.toLowerCase() !== cat.toLowerCase())
+      : [...cur, cat]
+    updateForm((f) => ({ ...f, prompt_csv_categories: next }))
+  }
+
+  const handleSyncDiskPromptCsv = async () => {
+    setSyncingPromptCsv(true)
+    setSyncPromptNote(null)
+    try {
+      await onSaveSettings({
+        default_include_prompt_policy: form.default_include_prompt_policy,
+        prompt_csv_categories: form.prompt_csv_categories || ["AI Prompts"],
+      })
+      const res = await syncAllJobsPromptCsv(true)
+      setSyncPromptNote(
+        `Đã đồng bộ ${res.scanned_jobs} bộ ảnh (ghi lại ${res.rewritten_csvs} file pin-import.csv trên ổ cứng theo đúng quy tắc Category).`
+      )
+    } catch (err) {
+      setSyncPromptNote(
+        err instanceof Error ? err.message : "Không thể đồng bộ CSV."
+      )
+    } finally {
+      setSyncingPromptCsv(false)
+    }
+  }
+
+  const handleTestMetadataWriter = async () => {
+    setTestingMeta(true)
+    setMetaTestError(null)
+    try {
+      const res = await testMetadataWriter({
+        primary_tag: "Chunky Knit Sweater",
+        category: "Fashions",
+        metadata_language: form.default_metadata_language || "English",
+        settings_override: form,
+      })
+      setMetaTestResult(res)
+    } catch (err) {
+      setMetaTestError(
+        err instanceof Error ? err.message : "Test metadata writer failed."
+      )
+    } finally {
+      setTestingMeta(false)
     }
   }
 
@@ -188,14 +315,14 @@ export function SettingsPanel({
       setNewCategoryInput("")
       return
     }
-    setForm((f) => ({ ...f, picassy_categories: [...existing, cleaned] }))
+    updateForm((f) => ({ ...f, picassy_categories: [...existing, cleaned] }))
     setNewCategoryInput("")
   }
 
   const handleRemoveCategory = (cat: string) => {
     const existing = form.picassy_categories || DEFAULT_PICASSY_CATEGORIES
     if (existing.length <= 1) return
-    setForm((f) => ({
+    updateForm((f) => ({
       ...f,
       picassy_categories: existing.filter((c) => c !== cat),
     }))
@@ -518,13 +645,44 @@ export function SettingsPanel({
 
                 <div className="flex flex-col gap-1">
                   <label className="text-xs font-medium text-[#A3A3A3]">
+                    Default CSV prompt column
+                  </label>
+                  <Select
+                    value={form.default_include_prompt_policy || "auto_ai_prompts"}
+                    onValueChange={(v) =>
+                      v &&
+                      setForm((f) => ({
+                        ...f,
+                        default_include_prompt_policy: v as IncludePromptPolicy,
+                      }))
+                    }
+                  >
+                    <SelectTrigger className="h-9 text-xs">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="auto_ai_prompts">
+                        Auto (ON cho AI Prompts, TẮT còn lại)
+                      </SelectItem>
+                      <SelectItem value="always_off">
+                        Always OFF (7 cột — bỏ cột prompt)
+                      </SelectItem>
+                      <SelectItem value="always_on">
+                        Always ON (8 cột — có cột prompt)
+                      </SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
+
+                <div className="flex flex-col gap-1">
+                  <label className="text-xs font-medium text-[#A3A3A3]">
                     Default filename style
                   </label>
                   <Select
                     value={form.default_filename_style || "picassy_slug"}
                     onValueChange={(v) =>
                       v &&
-                      setForm((f) => ({
+                      updateForm((f) => ({
                         ...f,
                         default_filename_style: v as FilenameStyle,
                       }))
@@ -543,6 +701,79 @@ export function SettingsPanel({
                 </div>
               </div>
 
+              {/* Standalone Per-Category Prompt CSV Export Control (Task 3) */}
+              <div className="rounded-md border border-[#383838] bg-[#171717] p-3.5 flex flex-col gap-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <p className="text-xs font-semibold text-[#FAFAFA]">
+                      Xuất cột Prompt trong CSV (Tách riêng theo Category)
+                    </p>
+                    <p className="text-[11px] text-[#8A8A8A]">
+                      Category được chọn sẽ mặc định xuất 8 cột (có prompt); các Category không chọn sẽ bỏ hẳn cột prompt (7 cột). Bạn vẫn có thể bật/tắt riêng trên từng bộ ảnh khi cần.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={syncingPromptCsv}
+                    onClick={handleSyncDiskPromptCsv}
+                    className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-md border border-[#404040] bg-[#262626] px-3 text-xs font-medium text-[#FAFAFA] hover:border-[#737373] disabled:opacity-50 cursor-pointer"
+                  >
+                    <ArrowsClockwise
+                      size={13}
+                      className={syncingPromptCsv ? "animate-spin" : ""}
+                    />
+                    {syncingPromptCsv
+                      ? "Đang đồng bộ CSV…"
+                      : "Áp dụng & Sửa lại toàn bộ CSV trên đĩa"}
+                  </button>
+                </div>
+
+                {form.default_include_prompt_policy === "auto_ai_prompts" ||
+                !form.default_include_prompt_policy ? (
+                  <div className="flex flex-wrap gap-1.5">
+                    {(form.picassy_categories || DEFAULT_PICASSY_CATEGORIES).map(
+                      (cat) => {
+                        const enabled = (
+                          form.prompt_csv_categories || ["AI Prompts"]
+                        ).some((c) => c.toLowerCase() === cat.toLowerCase())
+                        return (
+                          <button
+                            key={cat}
+                            type="button"
+                            onClick={() => handleTogglePromptCategory(cat)}
+                            className={cn(
+                              "inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs transition-colors cursor-pointer",
+                              enabled
+                                ? "border-[#FAFAFA] bg-[#FAFAFA] text-[#121212] font-semibold"
+                                : "border-[#2E2E2E] bg-[#1C1C1C] text-[#737373] hover:border-[#404040] hover:text-[#D4D4D4]"
+                            )}
+                          >
+                            <span>{cat}</span>
+                            <span className="font-mono-tech text-[10px]">
+                              {enabled ? "ON (8-col)" : "OFF (7-col)"}
+                            </span>
+                          </button>
+                        )
+                      }
+                    )}
+                  </div>
+                ) : (
+                  <p className="text-[11px] text-[#A3A3A3]">
+                    Đang khóa toàn cục ở chế độ{" "}
+                    <strong className="text-[#FAFAFA]">
+                      {form.default_include_prompt_policy === "always_off"
+                        ? "Always OFF (7 cột — bỏ cột prompt cho mọi Category)"
+                        : "Always ON (8 cột — có cột prompt cho mọi Category)"}
+                    </strong>
+                    . Chuyển &ldquo;Default CSV prompt column&rdquo; ở trên về Auto để bật/tắt theo từng Category.
+                  </p>
+                )}
+
+                {syncPromptNote && (
+                  <p className="text-[11px] text-[#D4D4D4]">{syncPromptNote}</p>
+                )}
+              </div>
+
               <div className="grid grid-cols-3 gap-3">
                 <div className="flex flex-col gap-1">
                   <label className="text-xs font-medium text-[#A3A3A3]">
@@ -554,11 +785,22 @@ export function SettingsPanel({
                     max={1000}
                     value={form.default_target_count}
                     onChange={(e) =>
+                      updateForm((f) => ({
+                        ...f,
+                        default_target_count:
+                          e.target.value === ""
+                            ? ("" as unknown as number)
+                            : Number(e.target.value),
+                      }))
+                    }
+                    onBlur={() =>
                       setForm((f) => ({
                         ...f,
-                        default_target_count: Math.max(
+                        default_target_count: clampNum(
+                          f.default_target_count,
                           1,
-                          Math.min(1000, Number(e.target.value) || 6)
+                          1000,
+                          6
                         ),
                       }))
                     }
@@ -575,11 +817,22 @@ export function SettingsPanel({
                     max={50}
                     value={form.default_batch_size}
                     onChange={(e) =>
+                      updateForm((f) => ({
+                        ...f,
+                        default_batch_size:
+                          e.target.value === ""
+                            ? ("" as unknown as number)
+                            : Number(e.target.value),
+                      }))
+                    }
+                    onBlur={() =>
                       setForm((f) => ({
                         ...f,
-                        default_batch_size: Math.max(
+                        default_batch_size: clampNum(
+                          f.default_batch_size,
                           1,
-                          Math.min(50, Number(e.target.value) || 4)
+                          50,
+                          4
                         ),
                       }))
                     }
@@ -596,11 +849,22 @@ export function SettingsPanel({
                     max={1000}
                     value={form.default_session_cap}
                     onChange={(e) =>
+                      updateForm((f) => ({
+                        ...f,
+                        default_session_cap:
+                          e.target.value === ""
+                            ? ("" as unknown as number)
+                            : Number(e.target.value),
+                      }))
+                    }
+                    onBlur={() =>
                       setForm((f) => ({
                         ...f,
-                        default_session_cap: Math.max(
+                        default_session_cap: clampNum(
+                          f.default_session_cap,
                           2,
-                          Math.min(1000, Number(e.target.value) || 20)
+                          1000,
+                          20
                         ),
                       }))
                     }
@@ -729,17 +993,41 @@ export function SettingsPanel({
 
                 <div className="flex flex-col gap-1">
                   <label className="text-xs font-medium text-[#A3A3A3]">
-                    Small model ID
+                    Small model ID (Gemini 3.1 / OpenAI / Custom)
                   </label>
                   <input
                     type="text"
                     value={form.metadata_model || ""}
                     onChange={(e) =>
-                      setForm((f) => ({ ...f, metadata_model: e.target.value }))
+                      updateForm((f) => ({ ...f, metadata_model: e.target.value }))
                     }
-                    placeholder="gemini-2.0-flash / gpt-4o-mini"
+                    placeholder="gemini-3.1-flash-lite-preview"
                     className="h-9 rounded-md border border-[#2E2E2E] bg-[#262626] px-3 font-mono-tech text-xs text-[#F5F5F5]"
                   />
+                  <div className="mt-1 flex flex-wrap gap-1">
+                    {[
+                      ["gemini-3.1-flash-lite-preview", "Gemini 3.1 Flash-Lite"],
+                      ["gemini-3-flash-preview", "Gemini 3 Flash"],
+                      ["gemini-2.5-flash-lite", "2.5 Flash-Lite"],
+                      ["gpt-4o-mini", "GPT-4o mini"],
+                    ].map(([mId, mShort]) => (
+                      <button
+                        key={mId}
+                        type="button"
+                        onClick={() =>
+                          updateForm((f) => ({ ...f, metadata_model: mId }))
+                        }
+                        className={cn(
+                          "rounded border px-1.5 py-0.5 font-mono-tech text-[10px] cursor-pointer",
+                          form.metadata_model === mId
+                            ? "border-[#FAFAFA] bg-[#262626] text-[#FAFAFA]"
+                            : "border-[#2E2E2E] bg-[#171717] text-[#8A8A8A] hover:text-[#F5F5F5]"
+                        )}
+                      >
+                        {mShort}
+                      </button>
+                    ))}
+                  </div>
                 </div>
 
                 <div className="flex flex-col gap-1">
@@ -791,19 +1079,88 @@ export function SettingsPanel({
                 </div>
 
                 <div className="flex flex-col gap-1">
-                  <label className="text-xs font-medium text-[#A3A3A3]">
-                    Metadata API key pool (optional, 1 per line)
-                  </label>
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="text-xs font-medium text-[#A3A3A3]">
+                      Metadata API key pool (1 key/dòng — hỗ trợ xoay vòng Free Tier)
+                    </label>
+                    {settings?.metadata_api_key_configured && (
+                      <span className="inline-flex items-center gap-1.5 text-[11px]">
+                        <span className="text-[#FAFAFA]">✓ Đã lưu</span>
+                        <button
+                          type="button"
+                          onClick={() => handleClearSecretKey("metadata_api_key")}
+                          className="text-[#FCA5A5] hover:underline cursor-pointer"
+                        >
+                          Xóa
+                        </button>
+                      </span>
+                    )}
+                  </div>
                   <textarea
                     rows={2}
                     value={form.metadata_api_key || ""}
                     onChange={(e) =>
-                      setForm((f) => ({ ...f, metadata_api_key: e.target.value }))
+                      updateForm((f) => ({ ...f, metadata_api_key: e.target.value }))
                     }
-                    placeholder="Leave blank to reuse Gemini/OpenAI keys below, or paste multiple keys for rotation…"
+                    placeholder={
+                      settings?.metadata_api_key_configured
+                        ? "Đã lưu key pool — dán key mới vào đây nếu muốn thay thế…"
+                        : "Dán 1 hoặc nhiều AIzaSy… key từ Google AI Studio (mỗi dòng 1 key) hoặc để trống dùng key bên dưới…"
+                    }
                     className="rounded-md border border-[#2E2E2E] bg-[#262626] p-2 font-mono-tech text-[11px] text-[#F5F5F5]"
                   />
                 </div>
+              </div>
+
+              {/* Live 3-Row Anti-Repeat CSV Writer Test */}
+              <div className="rounded-md border border-[#2E2E2E] bg-[#171717] p-3 flex flex-col gap-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <p className="text-xs font-semibold text-[#F5F5F5]">
+                      Kiểm tra viết CSV chống lặp câu ({form.metadata_model || "gemini-3.1-flash-lite-preview"})
+                    </p>
+                    <p className="text-[11px] text-[#737373]">
+                      Viết thử 3 dòng liên tiếp để kiểm tra kết nối API key và độ đa dạng cấu trúc câu Picassy
+                    </p>
+                  </div>
+                  <StudioButton
+                    variant="secondary"
+                    loading={testingMeta}
+                    onClick={handleTestMetadataWriter}
+                  >
+                    {testingMeta ? "Đang viết thử…" : "Test viết thử 3 dòng CSV"}
+                  </StudioButton>
+                </div>
+
+                {metaTestError && (
+                  <p className="text-xs text-[#FCA5A5]">{metaTestError}</p>
+                )}
+
+                {metaTestResult && (
+                  <div className="space-y-2 rounded border border-[#262626] bg-[#121212] p-2.5 text-[11px]">
+                    <div className="flex items-center justify-between text-[#A3A3A3]">
+                      <span>Nguồn thực thi:</span>
+                      <span className="font-mono-tech font-semibold text-[#FAFAFA]">
+                        {metaTestResult.source_label}
+                      </span>
+                    </div>
+                    <div className="divide-y divide-[#222222]">
+                      {metaTestResult.samples.map((row) => (
+                        <div key={row.index_num} className="py-1.5 first:pt-0 last:pb-0 space-y-0.5">
+                          <p className="font-semibold text-[#F5F5F5]">
+                            #{row.index_num} Title ({row.title.length}/60): {row.title}
+                          </p>
+                          <p className="text-[#D4D4D4]">
+                            Desc ({row.description.length}/160): {row.description}
+                          </p>
+                          <p className="text-[#8A8A8A]">
+                            Alt ({row.alt_text.length}/100–125): {row.alt_text}
+                          </p>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
               </div>
 
               <div className="flex flex-col gap-1">
@@ -833,49 +1190,105 @@ export function SettingsPanel({
 
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
                   <div className="flex flex-col gap-1">
-                    <label className="flex items-center gap-1 text-xs font-medium text-[#A3A3A3]">
-                      <Key size={12} /> Gemini / Imagen key
-                    </label>
+                    <div className="flex items-center justify-between">
+                      <label className="flex items-center gap-1 text-xs font-medium text-[#A3A3A3]">
+                        <Key size={12} /> Gemini / AI Studio key
+                      </label>
+                      {settings?.gemini_api_key_configured && (
+                        <span className="inline-flex items-center gap-1 text-[10px]">
+                          <span className="text-[#FAFAFA]">✓ Đã lưu</span>
+                          <button
+                            type="button"
+                            onClick={() => handleClearSecretKey("gemini_api_key")}
+                            className="text-[#FCA5A5] hover:underline cursor-pointer"
+                          >
+                            Xóa
+                          </button>
+                        </span>
+                      )}
+                    </div>
                     <input
                       type="password"
                       value={form.gemini_api_key}
                       onChange={(e) =>
-                        setForm((f) => ({ ...f, gemini_api_key: e.target.value }))
+                        updateForm((f) => ({ ...f, gemini_api_key: e.target.value }))
                       }
-                      placeholder="AIzaSy…"
+                      placeholder={
+                        settings?.gemini_api_key_configured
+                          ? "Đã lưu — dán key mới để thay…"
+                          : "AIzaSy…"
+                      }
                       className="h-9 rounded-md border border-[#2E2E2E] bg-[#262626] px-3 font-mono-tech text-xs text-[#F5F5F5]"
                     />
                   </div>
 
                   <div className="flex flex-col gap-1">
-                    <label className="flex items-center gap-1 text-xs font-medium text-[#A3A3A3]">
-                      <Key size={12} /> OpenAI key
-                    </label>
+                    <div className="flex items-center justify-between">
+                      <label className="flex items-center gap-1 text-xs font-medium text-[#A3A3A3]">
+                        <Key size={12} /> OpenAI key
+                      </label>
+                      {settings?.openai_api_key_configured && (
+                        <span className="inline-flex items-center gap-1 text-[10px]">
+                          <span className="text-[#FAFAFA]">✓ Đã lưu</span>
+                          <button
+                            type="button"
+                            onClick={() => handleClearSecretKey("openai_api_key")}
+                            className="text-[#FCA5A5] hover:underline cursor-pointer"
+                          >
+                            Xóa
+                          </button>
+                        </span>
+                      )}
+                    </div>
                     <input
                       type="password"
                       value={form.openai_api_key}
                       onChange={(e) =>
-                        setForm((f) => ({ ...f, openai_api_key: e.target.value }))
+                        updateForm((f) => ({ ...f, openai_api_key: e.target.value }))
                       }
-                      placeholder="sk-…"
+                      placeholder={
+                        settings?.openai_api_key_configured
+                          ? "Đã lưu — dán key mới để thay…"
+                          : "sk-…"
+                      }
                       className="h-9 rounded-md border border-[#2E2E2E] bg-[#262626] px-3 font-mono-tech text-xs text-[#F5F5F5]"
                     />
                   </div>
 
                   <div className="flex flex-col gap-1">
-                    <label className="flex items-center gap-1 text-xs font-medium text-[#A3A3A3]">
-                      <Key size={12} /> Pinterest v5 token
-                    </label>
+                    <div className="flex items-center justify-between">
+                      <label className="flex items-center gap-1 text-xs font-medium text-[#A3A3A3]">
+                        <Key size={12} /> Pinterest v5 token
+                      </label>
+                      {settings?.pinterest_access_token_configured && (
+                        <span className="inline-flex items-center gap-1 text-[10px]">
+                          <span className="text-[#FAFAFA]">✓ Đã lưu</span>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              handleClearSecretKey("pinterest_access_token")
+                            }
+                            className="text-[#FCA5A5] hover:underline cursor-pointer"
+                          >
+                            Xóa
+                          </button>
+                        </span>
+                      )}
+                    </div>
                     <input
                       type="password"
                       value={form.pinterest_access_token}
                       onChange={(e) =>
-                        setForm((f) => ({
+                        updateForm((f) => ({
                           ...f,
                           pinterest_access_token: e.target.value,
                         }))
                       }
-                      placeholder="pina_…"
+                      placeholder={
+                        settings?.pinterest_access_token_configured
+                          ? "Đã lưu — dán token mới để thay…"
+                          : "pina_…"
+                      }
                       className="h-9 rounded-md border border-[#2E2E2E] bg-[#262626] px-3 font-mono-tech text-xs text-[#F5F5F5]"
                     />
                   </div>
@@ -998,12 +1411,18 @@ export function SettingsPanel({
                     max={4}
                     value={form.max_turn_retries ?? 2}
                     onChange={(e) =>
+                      updateForm((f) => ({
+                        ...f,
+                        max_turn_retries:
+                          e.target.value === ""
+                            ? ("" as unknown as number)
+                            : Number(e.target.value),
+                      }))
+                    }
+                    onBlur={() =>
                       setForm((f) => ({
                         ...f,
-                        max_turn_retries: Math.max(
-                          0,
-                          Math.min(4, Number(e.target.value) || 0)
-                        ),
+                        max_turn_retries: clampNum(f.max_turn_retries, 0, 4, 2),
                       }))
                     }
                     className="h-8 w-16 rounded border border-[#2E2E2E] bg-[#262626] text-center font-mono-tech text-xs text-[#F5F5F5]"
@@ -1025,11 +1444,22 @@ export function SettingsPanel({
                     max={100}
                     value={form.cdp_recycle_tab_interval ?? 20}
                     onChange={(e) =>
+                      updateForm((f) => ({
+                        ...f,
+                        cdp_recycle_tab_interval:
+                          e.target.value === ""
+                            ? ("" as unknown as number)
+                            : Number(e.target.value),
+                      }))
+                    }
+                    onBlur={() =>
                       setForm((f) => ({
                         ...f,
-                        cdp_recycle_tab_interval: Math.max(
+                        cdp_recycle_tab_interval: clampNum(
+                          f.cdp_recycle_tab_interval,
                           5,
-                          Math.min(100, Number(e.target.value) || 20)
+                          100,
+                          20
                         ),
                       }))
                     }
@@ -1047,9 +1477,23 @@ export function SettingsPanel({
                     max={16}
                     value={form.dhash_warning_threshold}
                     onChange={(e) =>
+                      updateForm((f) => ({
+                        ...f,
+                        dhash_warning_threshold:
+                          e.target.value === ""
+                            ? ("" as unknown as number)
+                            : Number(e.target.value),
+                      }))
+                    }
+                    onBlur={() =>
                       setForm((f) => ({
                         ...f,
-                        dhash_warning_threshold: Number(e.target.value) || 6,
+                        dhash_warning_threshold: clampNum(
+                          f.dhash_warning_threshold,
+                          1,
+                          16,
+                          6
+                        ),
                       }))
                     }
                     className="h-8 w-16 rounded border border-[#2E2E2E] bg-[#262626] text-center font-mono-tech text-xs text-[#F5F5F5]"

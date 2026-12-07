@@ -161,7 +161,7 @@ def test_module_3() -> None:
 def test_module_4() -> None:
     import csv
     from io import StringIO
-    from modules.export_manager import CSV_FILENAME, CSV_HEADERS
+    from modules.export_manager import CSV_FILENAME, CSV_HEADERS, CSV_HEADERS_NO_PROMPT
 
     print("\n=== MODULE 4: PICASSY CSV EXPORT (pin-import.csv), PEAK FLAG, TITLE CASE & RESEQUENCE ===")
     job = db.create_job(
@@ -228,8 +228,10 @@ def test_module_4() -> None:
         raw_csv_bytes = csv_file.read_bytes()
         assert not raw_csv_bytes.startswith(b"\xef\xbb\xbf"), "CSV must not contain UTF-8 BOM"
         rows = list(csv.reader(StringIO(raw_csv_bytes.decode("utf-8"))))
-        assert rows[0] == CSV_HEADERS, f"Unexpected CSV headers: {rows[0]}"
+        # Default for non-'AI Prompts' category ('Photography Topics') drops the prompt column (7 columns)
+        assert rows[0] == CSV_HEADERS_NO_PROMPT and len(rows[0]) == 7, f"Unexpected 7-col CSV headers: {rows[0]}"
         assert len(rows) == 3, f"Expected header + 2 rows, got {len(rows)}"
+        assert len(rows[1]) == 7 and len(rows[2]) == 7
         assert rows[1][0] == "beautiful-girl-with-bikini-1.png"
         assert rows[1][1].startswith("Beautiful Girl With Bikini")
         assert rows[1][2][0].isupper() and "Beautiful Girl With Bikini" not in rows[1][2][1:], (
@@ -243,9 +245,15 @@ def test_module_4() -> None:
         assert rows[1][4] == "Photography Topics"
         assert rows[1][5] == "Beautiful Girl With Bikini"
         assert rows[1][6] == "TRUE"
-        assert "Coastal sunset portrait #1" in rows[1][7]
         assert rows[2][6] == "FALSE"
-        print("[PASS] Picassy slug naming & 8-column `pin-import.csv` (Title Case title/tags + Sentence case desc/alt + Peak + Prompt) verified.")
+
+        # Toggle include_prompt_csv=True -> rewrites 8-column CSV with 'prompt' column restored
+        job_with_prompt = db.update_job(job_id, include_prompt_csv=True)
+        sync_job_manifest(job_id, job=job_with_prompt)
+        rows_8 = list(csv.reader(StringIO(csv_file.read_text(encoding="utf-8"))))
+        assert rows_8[0] == CSV_HEADERS and len(rows_8[0]) == 8
+        assert "Coastal sunset portrait #1" in rows_8[1][7]
+        print("[PASS] Picassy slug naming, 7-column (no prompt default) & 8-column (+prompt) `pin-import.csv` verified.")
 
         # 2. Switch to 'none' mode and verify pure image-only directory (no .csv/.json/.txt)
         job = db.update_job(job_id, metadata_export_mode="none")

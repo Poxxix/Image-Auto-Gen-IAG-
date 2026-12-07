@@ -10,8 +10,55 @@ export type ReferenceStrengthMode =
   | "style_only"
 export type CarrierOverrideMode = "auto" | "flat_2d" | "in_situ"
 export type RealismMode = "real_world" | "studio_clean" | "creative_fantasy"
+export type SubjectFocusMode =
+  | "balanced"
+  | "hero_spotlight"
+  | "detail_flatlay"
+  | "weighted_mix"
+
+export interface SubjectFocusWeights {
+  hero_spotlight: number
+  balanced: number
+  detail_flatlay: number
+}
+
 export type RunMode = "fixed" | "continuous"
 export type MetadataExportMode = "csv" | "none"
+export type IncludePromptPolicy = "auto_ai_prompts" | "always_off" | "always_on"
+
+export function resolveDefaultIncludePromptCsv(
+  category: string,
+  policy: IncludePromptPolicy = "auto_ai_prompts",
+  promptCategories?: string[]
+): boolean {
+  if (policy === "always_on") return true
+  if (policy === "always_off") return false
+  const catLow = (category || "").trim().toLowerCase()
+  if (!catLow) return false
+  const allowed = Array.isArray(promptCategories)
+    ? promptCategories
+    : ["AI Prompts"]
+  return allowed.some((c) => (c || "").trim().toLowerCase() === catLow)
+}
+
+export function computeDhashSimilarityPct(
+  hashA?: string | null,
+  hashB?: string | null
+): number | null {
+  const a = (hashA || "").trim().toLowerCase()
+  const b = (hashB || "").trim().toLowerCase()
+  if (a.length !== 16 || b.length !== 16) return null
+  if (!/^[0-9a-f]{16}$/.test(a) || !/^[0-9a-f]{16}$/.test(b)) return null
+  let diffBits = 0
+  for (let i = 0; i < 16; i++) {
+    let xor = parseInt(a[i], 16) ^ parseInt(b[i], 16)
+    while (xor > 0) {
+      diffBits += xor & 1
+      xor >>= 1
+    }
+  }
+  return Math.round(((64 - diffBits) / 64) * 100)
+}
 
 export const REFERENCE_ADAPTIVE_PRESET_ID = "reference_adaptive"
 
@@ -145,6 +192,197 @@ export const REFERENCE_STRENGTH_OPTIONS: ReadonlyArray<{
     recommendedCategories: [],
   },
 ]
+
+export const DEFAULT_SUBJECT_FOCUS_WEIGHTS: SubjectFocusWeights = {
+  hero_spotlight: 65,
+  balanced: 25,
+  detail_flatlay: 10,
+}
+
+export const SUBJECT_FOCUS_OPTIONS: ReadonlyArray<{
+  id: SubjectFocusMode
+  label: string
+  shortLabel: string
+  badge: string
+  description: string
+}> = [
+  {
+    id: "balanced",
+    label: "Balanced Scene",
+    shortLabel: "Balanced",
+    badge: "100% SCENE",
+    description:
+      "Cân bằng tự nhiên giữa tổng thể phối đồ / bối cảnh và chủ thể",
+  },
+  {
+    id: "hero_spotlight",
+    label: "Hero Spotlight",
+    shortLabel: "Hero 75%",
+    badge: "HERO FOCUS",
+    description:
+      "Tập trung món đồ chính (70–75% khung, làm dịu đồ phụ trơn màu, cấm vật cản)",
+  },
+  {
+    id: "detail_flatlay",
+    label: "Detail & Flatlay",
+    shortLabel: "Detail/Flatlay",
+    badge: "TEXTURE",
+    description:
+      "Cận cảnh sớ vải/đường may hoặc trải phẳng sản phẩm gọn sạch",
+  },
+  {
+    id: "weighted_mix",
+    label: "Weighted Mix (%)",
+    shortLabel: "Mix %",
+    badge: "CUSTOM %",
+    description:
+      "Trộn tỷ lệ % tùy chọn giữa Hero Spotlight, Balanced và Detail trong cùng 1 bộ",
+  },
+]
+
+export const SUBJECT_FOCUS_MIX_PRESETS: ReadonlyArray<{
+  label: string
+  note: string
+  weights: SubjectFocusWeights
+}> = [
+  {
+    label: "70 / 20 / 10",
+    note: "Ưu tiên Hero mạnh",
+    weights: { hero_spotlight: 70, balanced: 20, detail_flatlay: 10 },
+  },
+  {
+    label: "65 / 25 / 10",
+    note: "Chuẩn Lookbook",
+    weights: { hero_spotlight: 65, balanced: 25, detail_flatlay: 10 },
+  },
+  {
+    label: "60 / 40 / 0",
+    note: "Hero + Toàn cảnh",
+    weights: { hero_spotlight: 60, balanced: 40, detail_flatlay: 0 },
+  },
+  {
+    label: "50 / 20 / 30",
+    note: "Hero + Chất vải",
+    weights: { hero_spotlight: 50, balanced: 20, detail_flatlay: 30 },
+  },
+]
+
+export function rebalanceFocusWeights(
+  current: SubjectFocusWeights,
+  changedKey: keyof SubjectFocusWeights,
+  rawNextVal: number
+): SubjectFocusWeights {
+  const clamped = Math.max(0, Math.min(100, Math.round(Number(rawNextVal) || 0)))
+  const remaining = 100 - clamped
+  const otherKeys = (
+    ["hero_spotlight", "balanced", "detail_flatlay"] as const
+  ).filter((k) => k !== changedKey)
+  const [k1, k2] = otherKeys
+  const otherSum = Math.max(0, (current[k1] || 0) + (current[k2] || 0))
+
+  let v1 = 0
+  let v2 = 0
+  if (remaining > 0) {
+    if (otherSum > 0) {
+      v1 = Math.round((remaining * (current[k1] || 0)) / otherSum)
+      v2 = remaining - v1
+    } else {
+      v1 = remaining
+      v2 = 0
+    }
+  }
+  return {
+    ...current,
+    [changedKey]: clamped,
+    [k1]: v1,
+    [k2]: v2,
+  }
+}
+
+export function computeFocusQuotasPreview(
+  totalShots: number,
+  weights: SubjectFocusWeights
+): SubjectFocusWeights {
+  const n = Math.max(1, Math.round(totalShots || 1))
+  const keys = ["hero_spotlight", "balanced", "detail_flatlay"] as const
+  const sumW =
+    Math.max(0, weights.hero_spotlight) +
+      Math.max(0, weights.balanced) +
+      Math.max(0, weights.detail_flatlay) || 100
+  const exact = {
+    hero_spotlight: (Math.max(0, weights.hero_spotlight) * n) / sumW,
+    balanced: (Math.max(0, weights.balanced) * n) / sumW,
+    detail_flatlay: (Math.max(0, weights.detail_flatlay) * n) / sumW,
+  }
+  const out: SubjectFocusWeights = {
+    hero_spotlight: Math.floor(exact.hero_spotlight),
+    balanced: Math.floor(exact.balanced),
+    detail_flatlay: Math.floor(exact.detail_flatlay),
+  }
+  const rem = n - (out.hero_spotlight + out.balanced + out.detail_flatlay)
+  if (rem > 0) {
+    const ranked = [...keys].sort(
+      (a, b) => exact[b] - out[b] - (exact[a] - out[a]) || weights[b] - weights[a]
+    )
+    for (let i = 0; i < rem; i++) {
+      out[ranked[i % ranked.length]] += 1
+    }
+  }
+  return out
+}
+
+export function detectEnglishSubjectZoneLabel(
+  theme: string,
+  category = ""
+): { zone: string; summary: string } {
+  const txt = (theme || "").trim()
+  const catLow = (category || "").trim().toLowerCase()
+  if (
+    /\b(?:dress|dresses|gowns?|sundress|maxi\s+dress|midi\s+dress|mini\s+dress|a[- ]line\s+dress|shift\s+dress|wrap\s+dress|slip\s+dress|bodycon|jumpsuits?|rompers?|overalls|playsuits?|pantsuits?|co[- ]?ords?)\b/i.test(
+      txt
+    )
+  ) {
+    return {
+      zone: "full_garment",
+      summary: "Dress / Full garment · Standing 3/4–full silhouette, unobstructed waist",
+    }
+  }
+  if (
+    /\b(?:pants|trousers|jeans|denim|slacks|chinos|joggers|sweatpants|leggings|cargos?|culottes|palazzo|wide[- ]leg|flares?|shorts|bermudas?|skirts?|skorts?)\b/i.test(
+      txt
+    )
+  ) {
+    return {
+      zone: "lower_garment",
+      summary: "Lower garment · Standing waist-to-ankle (no seated), tucked plain top",
+    }
+  }
+  if (
+    /\b(?:sweaters?|cardigans?|pullovers?|knitwear|jumpers?|turtlenecks?|vests?|waistcoats?|hoodies?|sweatshirts?|blouses?|shirts?|t[- ]?shirts?|tees?|tank\s+tops?|crop\s+tops?|halter\s+tops?|tube\s+tops?|camisoles?|corsets?|bodysuits?|blazers?|jackets?|coats?|trench\s+coats?|puffers?|shackets?|parkas?|polos?|tunics?|jerseys?)\b/i.test(
+      txt
+    ) ||
+    (catLow === "fashions" && /\btops?\b/i.test(txt))
+  ) {
+    return {
+      zone: "upper_garment",
+      summary: "Upper garment · Waist-up 75% crop, plain neutral bottoms, no outer coat",
+    }
+  }
+  if (
+    /\b(?:shoes?|boots?|sneakers?|heels?|stilettos?|loafers?|sandals?|mules?|flats?|pumps?|oxfords?|clogs?|slippers?|bags?|handbags?|totes?|purses?|backpacks?|clutches?|crossbody|necklaces?|chokers?|pendants?|earrings?|bracelets?|bangles?|rings?|watches?|sunglasses|eyeglasses|belts?|scarves|scarf|hats?|beanies?|caps?|berets?|headbands?|hair\s+clips?)\b/i.test(
+      txt
+    )
+  ) {
+    return {
+      zone: "footwear_accessory",
+      summary: "Footwear / Accessory · Tight 70% focal crop, muted attire",
+    }
+  }
+  return {
+    zone: "generic_hero",
+    summary: "Primary subject · 70–75% focal framing, uncluttered ground",
+  }
+}
 
 export const REALISM_MODE_OPTIONS: ReadonlyArray<{
   id: RealismMode
@@ -412,6 +650,7 @@ export interface TurnVariationAxes {
   atmosphere?: string
   custom_axis?: string
   custom_axis_label?: string
+  focus_tier?: "balanced" | "hero_spotlight" | "detail_flatlay"
 }
 
 export interface JobVariationAxesPool {
@@ -484,6 +723,8 @@ export interface ImageSetJob {
   reference_strength?: ReferenceStrengthMode
   carrier_override?: CarrierOverrideMode
   realism_mode?: RealismMode
+  subject_focus?: SubjectFocusMode
+  subject_focus_weights?: SubjectFocusWeights
   run_mode: RunMode
   target_count: number
   batch_size: number
@@ -492,6 +733,7 @@ export interface ImageSetJob {
   aspect_ratio: string
   metadata_language: string
   metadata_export_mode: MetadataExportMode
+  include_prompt_csv?: boolean
   export_image_format?: ExportImageFormat
   caption_prompt: string
   use_ai_caption_prompt: boolean
@@ -553,6 +795,8 @@ export interface StudioSettings {
   default_aspect_ratio: string
   default_metadata_language: string
   default_metadata_export_mode?: MetadataExportMode
+  default_include_prompt_policy?: IncludePromptPolicy
+  prompt_csv_categories?: string[]
   default_filename_style?: FilenameStyle
   default_caption_prompt?: string
   use_ai_caption_prompt?: boolean
@@ -607,14 +851,22 @@ export interface SystemStatusResponse {
   aspect_ratios: string[]
   metadata_languages: string[]
   metadata_export_modes?: MetadataExportMode[]
+  include_prompt_policies?: IncludePromptPolicy[]
   export_image_formats?: ExportImageFormat[]
   filename_styles?: FilenameStyle[]
   reference_strength_modes?: ReferenceStrengthMode[]
   carrier_override_modes?: CarrierOverrideMode[]
   realism_modes?: RealismMode[]
+  subject_focus_modes?: SubjectFocusMode[]
+  default_subject_focus_weights?: SubjectFocusWeights
   reference_profiles?: Record<ReferenceStrengthMode, ReferenceModeProfile>
   factory_reference_profiles?: Record<ReferenceStrengthMode, ReferenceModeProfile>
   metadata_providers?: MetadataProviderType[]
+  metadata_model_presets?: Array<{
+    id: string
+    label: string
+    provider: string
+  }>
   metadata_vision_modes?: MetadataVisionMode[]
   picassy_categories?: string[]
   settings: StudioSettings
@@ -646,6 +898,8 @@ export interface CreateJobPayload {
   reference_strength?: ReferenceStrengthMode
   carrier_override?: CarrierOverrideMode
   realism_mode?: RealismMode
+  subject_focus?: SubjectFocusMode
+  subject_focus_weights?: SubjectFocusWeights
   run_mode: RunMode
   target_count: number
   batch_size: number
@@ -654,6 +908,7 @@ export interface CreateJobPayload {
   aspect_ratio: string
   metadata_language: string
   metadata_export_mode?: MetadataExportMode
+  include_prompt_csv?: boolean
   export_image_format?: ExportImageFormat
   caption_prompt?: string
   use_ai_caption_prompt?: boolean
@@ -912,17 +1167,69 @@ export async function skipGeneration(
   )
 }
 
+export interface RetryShotOptions {
+  mutate_axes?: boolean
+  strong_anti_clone?: boolean
+  reference_strength_override?: ReferenceStrengthMode
+  drop_reference?: boolean
+  reference_id?: number | null
+  prompt_final?: string
+}
+
 export async function retryGeneration(
   genId: number,
-  mutateAxes = false
+  mutateOrOptions: boolean | RetryShotOptions = false
 ): Promise<{ generation: GenerationItem; job: ImageSetJob }> {
+  const bodyPayload: RetryShotOptions =
+    typeof mutateOrOptions === "boolean"
+      ? { mutate_axes: mutateOrOptions }
+      : mutateOrOptions
   return apiJson<{ generation: GenerationItem; job: ImageSetJob }>(
     `/api/generations/${genId}/retry`,
     {
       method: "POST",
-      body: JSON.stringify({ mutate_axes: mutateAxes }),
+      body: JSON.stringify(bodyPayload),
     }
   )
+}
+
+export async function syncAllJobsPromptCsv(
+  applyCategoryDefaults = true
+): Promise<{
+  ok: boolean
+  scanned_jobs: number
+  updated_jobs: number
+  rewritten_csvs: number
+}> {
+  return apiJson(`/api/jobs/sync-prompt-csv`, {
+    method: "POST",
+    body: JSON.stringify({ apply_category_defaults: applyCategoryDefaults }),
+  })
+}
+
+export interface MetadataSampleRow {
+  index_num: number
+  title: string
+  description: string
+  alt_text: string
+}
+
+export async function testMetadataWriter(payload: {
+  primary_tag?: string
+  category?: string
+  metadata_language?: string
+  settings_override?: Partial<StudioSettings>
+}): Promise<{
+  used_ai_api: boolean
+  active_model: string
+  provider: string
+  source_label: string
+  samples: MetadataSampleRow[]
+}> {
+  return apiJson(`/api/metadata/test`, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  })
 }
 
 export async function retryGenerationMetadata(

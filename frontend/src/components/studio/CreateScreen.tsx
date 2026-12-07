@@ -43,15 +43,22 @@ import {
 import { Switch } from "@/components/ui/switch"
 import {
   CARRIER_OVERRIDE_OPTIONS,
+  DEFAULT_SUBJECT_FOCUS_WEIGHTS,
   EXPORT_IMAGE_FORMAT_OPTIONS,
   REALISM_MODE_OPTIONS,
   REFERENCE_ADAPTIVE_PRESET_ID,
   REFERENCE_SAFE_AXES_DEFAULTS,
   REFERENCE_STRENGTH_OPTIONS,
+  SUBJECT_FOCUS_MIX_PRESETS,
+  SUBJECT_FOCUS_OPTIONS,
+  computeFocusQuotasPreview,
+  detectEnglishSubjectZoneLabel,
   formatPicassyKeyword,
   getRecommendedRealismModeForCategory,
   getRecommendedRefModeForCategory,
   getReferenceImageUrl,
+  rebalanceFocusWeights,
+  resolveDefaultIncludePromptCsv,
   suggestVariationAxes,
   type CaptionStylePreset,
   type CarrierOverrideMode,
@@ -65,6 +72,8 @@ import {
   type RealismMode,
   type ReferenceModeProfile,
   type ReferenceStrengthMode,
+  type SubjectFocusMode,
+  type SubjectFocusWeights,
   type JobVariationAxesPool,
   type MetadataExportMode,
   type ExportImageFormat,
@@ -206,15 +215,34 @@ export function CreateScreen({
 }: CreateScreenProps) {
   const categoryOptions =
     picassyCategories.length > 0 ? picassyCategories : DEFAULT_CREATE_CATEGORIES
+  const initialBlankCategory =
+    categoryOptions.find((c) => c.toLowerCase() === "art") ||
+    categoryOptions.find((c) => c.toLowerCase() !== "ai prompts") ||
+    categoryOptions[0] ||
+    "Art"
   const [theme, setTheme] = React.useState("")
   const [primaryTag, setPrimaryTag] = React.useState("")
   const primaryTagManualRef = React.useRef(false)
   const refModeManualRef = React.useRef(false)
   const realismManualRef = React.useRef(false)
-  const [category, setCategory] = React.useState<string>(categoryOptions[0] || "Art")
-  const [realismMode, setRealismMode] = React.useState<RealismMode>(
-    getRecommendedRealismModeForCategory(categoryOptions[0] || "Art")
+  const restoredIncludePromptRef = React.useRef(false)
+  const [category, setCategory] = React.useState<string>(initialBlankCategory)
+  const categoryRef = React.useRef<string>(initialBlankCategory)
+  categoryRef.current = category
+  const [includePromptCsv, setIncludePromptCsv] = React.useState<boolean>(() =>
+    resolveDefaultIncludePromptCsv(
+      initialBlankCategory,
+      settings?.default_include_prompt_policy,
+      settings?.prompt_csv_categories
+    )
   )
+  const [realismMode, setRealismMode] = React.useState<RealismMode>(
+    getRecommendedRealismModeForCategory(initialBlankCategory)
+  )
+  const [subjectFocus, setSubjectFocus] =
+    React.useState<SubjectFocusMode>("balanced")
+  const [subjectFocusWeights, setSubjectFocusWeights] =
+    React.useState<SubjectFocusWeights>({ ...DEFAULT_SUBJECT_FOCUS_WEIGHTS })
   const [filenameStyle, setFilenameStyle] = React.useState<FilenameStyle>(
     settings?.default_filename_style || "picassy_slug"
   )
@@ -285,6 +313,15 @@ export function CreateScreen({
       }
       if (settings.default_metadata_export_mode) {
         setMetadataExportMode(settings.default_metadata_export_mode)
+      }
+      if (!restoredIncludePromptRef.current && !editingJob) {
+        setIncludePromptCsv(
+          resolveDefaultIncludePromptCsv(
+            categoryRef.current,
+            settings.default_include_prompt_policy,
+            settings.prompt_csv_categories
+          )
+        )
       }
       if (settings.default_filename_style) {
         setFilenameStyle(settings.default_filename_style)
@@ -450,6 +487,12 @@ export function CreateScreen({
       (editingJob.realism_mode as RealismMode) ||
         getRecommendedRealismModeForCategory(nextCat)
     )
+    setSubjectFocus(
+      (editingJob.subject_focus as SubjectFocusMode) || "balanced"
+    )
+    setSubjectFocusWeights(
+      editingJob.subject_focus_weights || { ...DEFAULT_SUBJECT_FOCUS_WEIGHTS }
+    )
     setFilenameStyle((editingJob.filename_style as FilenameStyle) || "picassy_slug")
     setPreferredCdpSlot(Number(editingJob.preferred_cdp_slot || 0))
     setBasePrompt(editingJob.base_prompt || "")
@@ -469,6 +512,15 @@ export function CreateScreen({
     setAspectRatio(editingJob.aspect_ratio || "1:1")
     setMetadataLanguage(editingJob.metadata_language || "English")
     setMetadataExportMode(editingJob.metadata_export_mode || "csv")
+    restoredIncludePromptRef.current = true
+    setIncludePromptCsv(
+      editingJob.include_prompt_csv ??
+        resolveDefaultIncludePromptCsv(
+          nextCat,
+          settings?.default_include_prompt_policy,
+          settings?.prompt_csv_categories
+        )
+    )
     setExportImageFormat(
       (editingJob.export_image_format as ExportImageFormat) || "original"
     )
@@ -536,7 +588,21 @@ export function CreateScreen({
       } else if (d.category) {
         setRealismMode(getRecommendedRealismModeForCategory(d.category))
       }
-      if (d.basePrompt) setBasePrompt(d.basePrompt)
+      if (d.subjectFocus) setSubjectFocus(d.subjectFocus)
+      if (d.subjectFocusWeights) setSubjectFocusWeights(d.subjectFocusWeights)
+      if (typeof d.includePromptCsv === "boolean") {
+        restoredIncludePromptRef.current = true
+        setIncludePromptCsv(d.includePromptCsv)
+      } else if (d.category) {
+        setIncludePromptCsv(
+          resolveDefaultIncludePromptCsv(
+            d.category,
+            settings?.default_include_prompt_policy,
+            settings?.prompt_csv_categories
+          )
+        )
+      }
+      if (typeof d.basePrompt === "string") setBasePrompt(d.basePrompt)
       if (d.referenceMode) setReferenceMode(d.referenceMode)
       if (d.referenceStrength) {
         setReferenceStrength(d.referenceStrength)
@@ -545,14 +611,31 @@ export function CreateScreen({
       if (d.carrierOverride) setCarrierOverride(d.carrierOverride)
       if (Array.isArray(d.selectedRefIds)) setSelectedRefIds(d.selectedRefIds)
       if (d.aspectRatio) setAspectRatio(d.aspectRatio)
-      if (d.targetCount) setTargetCount(Number(d.targetCount))
-      if (typeof d.preferredCdpSlot === "number") {
-        setPreferredCdpSlot(d.preferredCdpSlot)
-      }
+      if (d.targetCount) setTargetCount(Number(d.targetCount) || 6)
+      if (d.runMode) setRunMode(d.runMode)
+      if (d.batchSize) setBatchSize(Number(d.batchSize) || 4)
+      if (d.sessionCap) setSessionCap(Number(d.sessionCap) || 20)
+      if (typeof d.cycleReferences === "boolean") setCycleReferences(d.cycleReferences)
+      if (typeof d.preferredCdpSlot === "number") setPreferredCdpSlot(d.preferredCdpSlot)
+      if (d.selectedModel) setSelectedModel(d.selectedModel)
+      if (d.metadataLanguage) setMetadataLanguage(d.metadataLanguage)
+      if (d.metadataExportMode) setMetadataExportMode(d.metadataExportMode)
+      if (d.exportImageFormat) setExportImageFormat(d.exportImageFormat)
+      if (d.filenameStyle) setFilenameStyle(d.filenameStyle)
+      if (typeof d.captionPrompt === "string" && d.captionPrompt) setCaptionPrompt(d.captionPrompt)
+      if (typeof d.useAiCaptionPrompt === "boolean") setUseAiCaptionPrompt(d.useAiCaptionPrompt)
+      if (typeof d.optimizePromptEnglish === "boolean") setOptimizePromptEnglish(d.optimizePromptEnglish)
+      if (d.selectedPresetId) setSelectedPresetId(d.selectedPresetId)
+      if (typeof d.usePresetInRef === "boolean") setUsePresetInRef(d.usePresetInRef)
+      if (d.fixedElements) setFixedElements(d.fixedElements)
+      if (d.enabledFixed) setEnabledFixed(d.enabledFixed)
+      if (d.axesText) setAxesText(d.axesText)
+      if (d.customAxisLabel) setCustomAxisLabel(d.customAxisLabel)
+      if (d.enabledAxes) setEnabledAxes(d.enabledAxes)
     } catch {
       // ignore invalid session draft
     }
-  }, [editingJob])
+  }, [editingJob]) // eslint-disable-line react-hooks/exhaustive-deps
 
   React.useEffect(() => {
     if (editingJob) return
@@ -560,37 +643,26 @@ export function CreateScreen({
       sessionStorage.setItem(
         "studio_create_draft_v2",
         JSON.stringify({
-          theme,
-          primaryTag,
-          category,
-          realismMode,
-          basePrompt,
-          referenceMode,
-          referenceStrength,
-          carrierOverride,
-          selectedRefIds,
-          aspectRatio,
-          targetCount,
-          preferredCdpSlot,
+          theme, primaryTag, category, realismMode, subjectFocus, subjectFocusWeights,
+          includePromptCsv, basePrompt, referenceMode, referenceStrength, carrierOverride,
+          selectedRefIds, aspectRatio, targetCount, runMode, batchSize, sessionCap,
+          cycleReferences, preferredCdpSlot, selectedModel, metadataLanguage,
+          metadataExportMode, exportImageFormat, filenameStyle, captionPrompt,
+          useAiCaptionPrompt, optimizePromptEnglish, selectedPresetId, usePresetInRef,
+          fixedElements, enabledFixed, axesText, customAxisLabel, enabledAxes,
         })
       )
     } catch {
       // ignore quota error
     }
   }, [
-    editingJob,
-    theme,
-    primaryTag,
-    category,
-    realismMode,
-    basePrompt,
-    referenceMode,
-    referenceStrength,
-    carrierOverride,
-    selectedRefIds,
-    aspectRatio,
-    targetCount,
-    preferredCdpSlot,
+    editingJob, theme, primaryTag, category, realismMode, subjectFocus, subjectFocusWeights,
+    includePromptCsv, basePrompt, referenceMode, referenceStrength, carrierOverride,
+    selectedRefIds, aspectRatio, targetCount, runMode, batchSize, sessionCap,
+    cycleReferences, preferredCdpSlot, selectedModel, metadataLanguage, metadataExportMode,
+    exportImageFormat, filenameStyle, captionPrompt, useAiCaptionPrompt, optimizePromptEnglish,
+    selectedPresetId, usePresetInRef, fixedElements, enabledFixed, axesText, customAxisLabel,
+    enabledAxes,
   ])
 
   const handleApplyPreset = (presetId: string) => {
@@ -824,14 +896,17 @@ export function CreateScreen({
       reference_strength: referenceStrength,
       carrier_override: carrierOverride,
       realism_mode: realismMode,
+      subject_focus: subjectFocus,
+      subject_focus_weights: subjectFocusWeights,
       run_mode: runMode,
-      target_count: targetCount,
-      batch_size: batchSize,
-      session_cap: sessionCap,
+      target_count: Math.max(1, Math.min(1000, Math.round(Number(targetCount) || 6))),
+      batch_size: Math.max(1, Math.min(50, Math.round(Number(batchSize) || 4))),
+      session_cap: Math.max(2, Math.min(1000, Math.round(Number(sessionCap) || 20))),
       cycle_references: cycleReferences,
       aspect_ratio: aspectRatio,
       metadata_language: metadataLanguage,
       metadata_export_mode: metadataExportMode,
+      include_prompt_csv: includePromptCsv,
       export_image_format: exportImageFormat,
       caption_prompt: captionPrompt.trim(),
       use_ai_caption_prompt: useAiCaptionPrompt,
@@ -1100,6 +1175,15 @@ export function CreateScreen({
                       onValueChange={(v) => {
                         if (!v) return
                         setCategory(v)
+                        // Always apply the selected Category's Prompt CSV rule on category switch;
+                        // operator can toggle the standalone Prompt CSV control anytime afterward!
+                        setIncludePromptCsv(
+                          resolveDefaultIncludePromptCsv(
+                            v,
+                            settings?.default_include_prompt_policy,
+                            settings?.prompt_csv_categories
+                          )
+                        )
                         if (!realismManualRef.current) {
                           setRealismMode(getRecommendedRealismModeForCategory(v))
                         }
@@ -1210,6 +1294,203 @@ export function CreateScreen({
                     })}
                   </div>
                 </div>
+
+                {/* Subject Focus & Weighted Mix (%) */}
+                {(() => {
+                  const zoneInfo = detectEnglishSubjectZoneLabel(theme, category)
+                  const previewTotal =
+                    runMode === "continuous" ? batchSize : targetCount
+                  const quotas = computeFocusQuotasPreview(
+                    previewTotal,
+                    subjectFocusWeights
+                  )
+                  return (
+                    <div className="flex flex-col gap-2.5 rounded-md border border-[#2E2E2E] bg-[#171717] p-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-xs font-semibold text-[#F5F5F5]">
+                          Tập trung chủ thể &amp; Mix tỷ lệ % (Subject focus)
+                        </span>
+                        {theme.trim() && subjectFocus !== "balanced" && (
+                          <span className="rounded border border-[#383838] bg-[#262626] px-2 py-0.5 font-mono-tech text-[10px] text-[#D4D4D4]">
+                            {zoneInfo.summary}
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-4">
+                        {SUBJECT_FOCUS_OPTIONS.map((sf) => {
+                          const activeSf = subjectFocus === sf.id
+                          return (
+                            <button
+                              key={sf.id}
+                              type="button"
+                              onClick={() => setSubjectFocus(sf.id)}
+                              className={cn(
+                                "flex flex-col items-start gap-0.5 rounded border p-2 text-left transition-colors duration-150 cursor-pointer",
+                                activeSf
+                                  ? "border-[#FAFAFA] bg-[#262626] text-[#F5F5F5]"
+                                  : "border-[#2E2E2E] bg-[#121212] text-[#A3A3A3] hover:border-[#404040] hover:text-[#F5F5F5]"
+                              )}
+                            >
+                              <div className="flex w-full items-center justify-between gap-1">
+                                <span
+                                  className={cn(
+                                    "truncate text-xs font-semibold",
+                                    activeSf ? "text-[#FAFAFA]" : "text-[#D4D4D4]"
+                                  )}
+                                >
+                                  {sf.label}
+                                </span>
+                              </div>
+                              <span className="line-clamp-2 text-[10px] leading-snug text-[#8A8A8A]">
+                                {sf.description}
+                              </span>
+                            </button>
+                          )
+                        })}
+                      </div>
+
+                      {subjectFocus === "weighted_mix" && (
+                        <div className="mt-1 flex flex-col gap-2.5 rounded border border-[#2E2E2E] bg-[#121212] p-3">
+                          {/* Quick Ratio Presets */}
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="text-[11px] font-medium text-[#A3A3A3]">
+                              Chọn nhanh tỷ lệ (Hero / Balanced / Detail):
+                            </span>
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              {SUBJECT_FOCUS_MIX_PRESETS.map((preset) => {
+                                const isMatch =
+                                  subjectFocusWeights.hero_spotlight ===
+                                    preset.weights.hero_spotlight &&
+                                  subjectFocusWeights.balanced ===
+                                    preset.weights.balanced &&
+                                  subjectFocusWeights.detail_flatlay ===
+                                    preset.weights.detail_flatlay
+                                return (
+                                  <button
+                                    key={preset.label}
+                                    type="button"
+                                    title={preset.note}
+                                    onClick={() =>
+                                      setSubjectFocusWeights({ ...preset.weights })
+                                    }
+                                    className={cn(
+                                      "rounded border px-2 py-0.5 font-mono-tech text-[10px] transition-colors cursor-pointer",
+                                      isMatch
+                                        ? "border-[#FAFAFA] bg-[#FAFAFA] text-[#121212] font-semibold"
+                                        : "border-[#2E2E2E] bg-[#1C1C1C] text-[#A3A3A3] hover:border-[#404040] hover:text-[#F5F5F5]"
+                                    )}
+                                  >
+                                    {preset.label}
+                                  </button>
+                                )
+                              })}
+                            </div>
+                          </div>
+
+                          {/* Proportional Visual Bar */}
+                          <div className="flex h-2 w-full overflow-hidden rounded-full bg-[#262626]">
+                            {subjectFocusWeights.hero_spotlight > 0 && (
+                              <div
+                                style={{
+                                  width: `${subjectFocusWeights.hero_spotlight}%`,
+                                }}
+                                className="bg-[#FAFAFA] transition-all duration-150"
+                                title={`Hero Spotlight: ${subjectFocusWeights.hero_spotlight}%`}
+                              />
+                            )}
+                            {subjectFocusWeights.balanced > 0 && (
+                              <div
+                                style={{ width: `${subjectFocusWeights.balanced}%` }}
+                                className="bg-[#737373] transition-all duration-150"
+                                title={`Balanced Scene: ${subjectFocusWeights.balanced}%`}
+                              />
+                            )}
+                            {subjectFocusWeights.detail_flatlay > 0 && (
+                              <div
+                                style={{
+                                  width: `${subjectFocusWeights.detail_flatlay}%`,
+                                }}
+                                className="bg-[#404040] transition-all duration-150"
+                                title={`Detail & Flatlay: ${subjectFocusWeights.detail_flatlay}%`}
+                              />
+                            )}
+                          </div>
+
+                          {/* 3 Auto-Balancing % Sliders */}
+                          <div className="flex flex-col gap-2">
+                            {(
+                              [
+                                [
+                                  "hero_spotlight",
+                                  "Hero Spotlight (Cận trung chủ thể 75%)",
+                                  quotas.hero_spotlight,
+                                ],
+                                [
+                                  "balanced",
+                                  "Balanced Scene (Toàn cảnh phối đồ)",
+                                  quotas.balanced,
+                                ],
+                                [
+                                  "detail_flatlay",
+                                  "Detail & Flatlay (Chất vải / Trải phẳng)",
+                                  quotas.detail_flatlay,
+                                ],
+                              ] as const
+                            ).map(([wKey, wLabel, shotCnt]) => (
+                              <div
+                                key={wKey}
+                                className="grid grid-cols-12 items-center gap-2 text-xs"
+                              >
+                                <span className="col-span-5 truncate text-[11px] text-[#D4D4D4]">
+                                  {wLabel}
+                                </span>
+                                <input
+                                  type="range"
+                                  min={0}
+                                  max={100}
+                                  step={5}
+                                  value={subjectFocusWeights[wKey]}
+                                  onChange={(e) =>
+                                    setSubjectFocusWeights((prev) =>
+                                      rebalanceFocusWeights(
+                                        prev,
+                                        wKey,
+                                        Number(e.target.value)
+                                      )
+                                    )
+                                  }
+                                  className="col-span-4 accent-[#FAFAFA] cursor-pointer"
+                                />
+                                <div className="col-span-3 flex items-center justify-end gap-1.5 font-mono-tech">
+                                  <input
+                                    type="number"
+                                    min={0}
+                                    max={100}
+                                    value={subjectFocusWeights[wKey]}
+                                    onChange={(e) =>
+                                      setSubjectFocusWeights((prev) =>
+                                        rebalanceFocusWeights(
+                                          prev,
+                                          wKey,
+                                          Number(e.target.value)
+                                        )
+                                      )
+                                    }
+                                    className="h-6 w-12 rounded border border-[#2E2E2E] bg-[#1C1C1C] px-1 text-right text-[11px] text-[#FAFAFA] outline-none focus:border-[#A3A3A3]"
+                                  />
+                                  <span className="text-[10px] text-[#8A8A8A]">
+                                    % ({shotCnt})
+                                  </span>
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  )
+                })()}
               </div>
 
               {/* Section 2: Inspiration Source & References */}
@@ -2298,7 +2579,14 @@ export function CreateScreen({
                           value={targetCount}
                           onChange={(e) =>
                             setTargetCount(
-                              Math.max(1, Math.min(1000, Number(e.target.value) || 6))
+                              e.target.value === ""
+                                ? ("" as unknown as number)
+                                : Number(e.target.value)
+                            )
+                          }
+                          onBlur={() =>
+                            setTargetCount((c) =>
+                              Math.max(1, Math.min(1000, Math.round(Number(c) || 6)))
                             )
                           }
                           className="h-9 flex-1 rounded-md border border-[#2E2E2E] bg-[#262626] text-center font-mono-tech text-sm font-semibold text-[#F5F5F5]"
@@ -2492,7 +2780,9 @@ export function CreateScreen({
                     </p>
                     <p className="text-[11px] text-[#737373]">
                       {metadataExportMode === "csv"
-                        ? "Writes 8-column pin-import.csv alongside images"
+                        ? includePromptCsv
+                          ? "Writes 8-column pin-import.csv (+prompt)"
+                          : "Writes 7-column pin-import.csv (no prompt)"
                         : "Images only — skips metadata generation"}
                     </p>
                   </div>
@@ -2524,54 +2814,105 @@ export function CreateScreen({
                 </div>
 
                 {metadataExportMode !== "none" && (
-                  <div className="rounded-md border border-[#2E2E2E] bg-[#171717] p-3 flex flex-col gap-2.5">
-                    <div className="flex items-center justify-between gap-3">
-                      <div className="min-w-0">
-                        <p className="text-xs font-medium text-[#F5F5F5]">
-                          AI metadata router ({settings?.metadata_provider || "auto"})
-                        </p>
-                        <p className="text-[11px] text-[#737373]">
-                          Sentence-case description &amp; alt text, Title-Case Title
-                        </p>
+                  <>
+                    {/* Standalone Prompt Column Export Control (Task 3: Separated from SEO AI Router) */}
+                    <div className="rounded-md border border-[#383838] bg-[#171717] p-3 flex flex-col gap-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="min-w-0">
+                          <p className="text-xs font-semibold text-[#FAFAFA]">
+                            Xuất cột Prompt (Tách riêng)
+                          </p>
+                          <p className="text-[11px] text-[#8A8A8A]">
+                            {includePromptCsv
+                              ? "Đang BẬT — Xuất đủ 8 cột (có cột prompt tạo ảnh)"
+                              : "Đang TẮT — Chỉ xuất 7 cột (bỏ hẳn cột prompt khỏi CSV)"}
+                          </p>
+                        </div>
                       </div>
-                      <div className="flex items-center gap-2 shrink-0">
+                      <div className="grid grid-cols-2 rounded-md border border-[#2E2E2E] bg-[#121212] p-0.5">
                         <button
                           type="button"
-                          onClick={() => setShowCaptionEditor((v) => !v)}
-                          className="text-[11px] font-medium text-[#F5F5F5] hover:underline cursor-pointer"
+                          onClick={() => {
+                            restoredIncludePromptRef.current = true
+                            setIncludePromptCsv(false)
+                          }}
+                          className={cn(
+                            "rounded py-1.5 px-2 text-xs font-medium transition-colors cursor-pointer",
+                            !includePromptCsv
+                              ? "bg-[#FAFAFA] text-[#121212] font-semibold"
+                              : "text-[#8A8A8A] hover:text-[#F5F5F5]"
+                          )}
                         >
-                          {showCaptionEditor ? "Hide prompt" : "SEO prompt"}
+                          TẮT (7 cột · Không prompt)
                         </button>
-                        <Switch
-                          checked={useAiCaptionPrompt}
-                          onCheckedChange={setUseAiCaptionPrompt}
-                        />
+                        <button
+                          type="button"
+                          onClick={() => {
+                            restoredIncludePromptRef.current = true
+                            setIncludePromptCsv(true)
+                          }}
+                          className={cn(
+                            "rounded py-1.5 px-2 text-xs font-medium transition-colors cursor-pointer",
+                            includePromptCsv
+                              ? "bg-[#FAFAFA] text-[#121212] font-semibold"
+                              : "text-[#8A8A8A] hover:text-[#F5F5F5]"
+                          )}
+                        >
+                          BẬT (8 cột · Có prompt)
+                        </button>
                       </div>
                     </div>
 
-                    {showCaptionEditor && (
-                      <div className="flex flex-col gap-2 border-t border-[#2E2E2E] pt-2.5">
-                        <div className="flex flex-wrap items-center gap-1">
-                          {captionStylePresets.map((cp) => (
-                            <button
-                              key={cp.id}
-                              type="button"
-                              onClick={() => setCaptionPrompt(cp.prompt)}
-                              className="rounded border border-[#2E2E2E] bg-[#262626] px-2 py-0.5 text-[10px] text-[#A3A3A3] hover:text-[#F5F5F5] cursor-pointer"
-                            >
-                              {cp.label}
-                            </button>
-                          ))}
+                    {/* Picassy SEO Title/Desc/Alt Router (Independent from Prompt column) */}
+                    <div className="rounded-md border border-[#2E2E2E] bg-[#171717] p-3 flex flex-col gap-2.5">
+                      <div className="flex items-center justify-between gap-3">
+                        <div className="min-w-0">
+                          <p className="text-xs font-medium text-[#F5F5F5]">
+                            Viết Title &amp; Description SEO ({settings?.metadata_provider || "auto"})
+                          </p>
+                          <p className="text-[11px] text-[#737373]">
+                            Sentence-case description &amp; alt text, Title-Case Title
+                          </p>
                         </div>
-                        <textarea
-                          rows={2}
-                          value={captionPrompt}
-                          onChange={(e) => setCaptionPrompt(e.target.value)}
-                          className="w-full rounded border border-[#2E2E2E] bg-[#121212] p-2 text-xs text-[#F5F5F5] outline-none focus:border-[#A3A3A3]"
-                        />
+                        <div className="flex items-center gap-2 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => setShowCaptionEditor((v) => !v)}
+                            className="text-[11px] font-medium text-[#F5F5F5] hover:underline cursor-pointer"
+                          >
+                            {showCaptionEditor ? "Hide rules" : "SEO rules"}
+                          </button>
+                          <Switch
+                            checked={useAiCaptionPrompt}
+                            onCheckedChange={setUseAiCaptionPrompt}
+                          />
+                        </div>
                       </div>
-                    )}
-                  </div>
+
+                      {showCaptionEditor && (
+                        <div className="flex flex-col gap-2 border-t border-[#2E2E2E] pt-2.5">
+                          <div className="flex flex-wrap items-center gap-1">
+                            {captionStylePresets.map((cp) => (
+                              <button
+                                key={cp.id}
+                                type="button"
+                                onClick={() => setCaptionPrompt(cp.prompt)}
+                                className="rounded border border-[#2E2E2E] bg-[#262626] px-2 py-0.5 text-[10px] text-[#A3A3A3] hover:text-[#F5F5F5] cursor-pointer"
+                              >
+                                {cp.label}
+                              </button>
+                            ))}
+                          </div>
+                          <textarea
+                            rows={2}
+                            value={captionPrompt}
+                            onChange={(e) => setCaptionPrompt(e.target.value)}
+                            className="w-full rounded border border-[#2E2E2E] bg-[#121212] p-2 text-xs text-[#F5F5F5] outline-none focus:border-[#A3A3A3]"
+                          />
+                        </div>
+                      )}
+                    </div>
+                  </>
                 )}
 
                 <div className="flex flex-col gap-1">
@@ -2619,7 +2960,11 @@ export function CreateScreen({
                   <p className="text-[10px] text-[#737373] truncate">
                     Tag: &quot;{cleanTitleKw}&quot; · {sampleFile1}.{extPreview},{" "}
                     {sampleFile2}.{extPreview}
-                    {metadataExportMode === "csv" ? " + pin-import.csv" : ""}
+                    {metadataExportMode === "csv"
+                      ? includePromptCsv
+                        ? " + pin-import.csv (8-col +prompt)"
+                        : " + pin-import.csv (7-col no prompt)"
+                      : ""}
                   </p>
                 </div>
               </div>
@@ -2805,6 +3150,15 @@ export function CreateScreen({
               </span>
             </div>
             <div className="flex items-center justify-between px-3.5 py-2">
+              <span className="text-[#A3A3A3]">Subject focus</span>
+              <span className="font-mono-tech font-semibold text-[#FAFAFA]">
+                {subjectFocus === "weighted_mix"
+                  ? `Mix ${subjectFocusWeights.hero_spotlight}% Hero / ${subjectFocusWeights.balanced}% Bal / ${subjectFocusWeights.detail_flatlay}% Det`
+                  : SUBJECT_FOCUS_OPTIONS.find((s) => s.id === subjectFocus)
+                      ?.label || subjectFocus}
+              </span>
+            </div>
+            <div className="flex items-center justify-between px-3.5 py-2">
               <span className="text-[#A3A3A3]">Aspect ratio &amp; Count</span>
               <span className="font-mono-tech font-semibold text-[#FAFAFA]">
                 {aspectRatio} ·{" "}
@@ -2838,7 +3192,11 @@ export function CreateScreen({
               <span className="font-mono-tech text-[#D4D4D4]">
                 {preferredCdpSlot > 0 ? `Slot #${preferredCdpSlot}` : "Auto slot"} ·{" "}
                 {exportImageFormat.toUpperCase()} ·{" "}
-                {metadataExportMode === "csv" ? "pin-import.csv" : "Images only"}
+                {metadataExportMode === "csv"
+                  ? includePromptCsv
+                    ? "pin-import.csv (8-col +prompt)"
+                    : "pin-import.csv (7-col no prompt)"
+                  : "Images only"}
               </span>
             </div>
           </div>

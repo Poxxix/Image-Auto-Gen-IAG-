@@ -38,6 +38,7 @@ import {
   getJobCsvUrl,
   getJobZipUrl,
   getReferenceImageUrl,
+  resolveDefaultIncludePromptCsv,
   type CreateJobPayload,
   type GenerationItem,
   type ImageSetJob,
@@ -150,32 +151,68 @@ export function GalleryScreen({
     setSelectedGenIds([])
   }, [currentJob?.id, filterStatus, searchQuery])
 
+  const galleryJobIdRef = React.useRef<number | null>(null)
+  const serverMetaRef = React.useRef<
+    Record<number, { t: string; d: string; a: string; p: string }>
+  >({})
+
+  // Merge server data into drafts but NEVER overwrite fields the operator is still editing
   React.useEffect(() => {
     if (!currentJob) return
-    const tMap: Record<number, string> = {}
-    const dMap: Record<number, string> = {}
-    const aMap: Record<number, string> = {}
-    const pMap: Record<number, string> = {}
-    for (const g of currentJob.generations) {
-      tMap[g.id] = g.title || ""
-      dMap[g.id] = g.description || ""
-      aMap[g.id] = g.alt_text || ""
-      pMap[g.id] = g.prompt_final || ""
+    const sameJob = galleryJobIdRef.current === currentJob.id
+    const prev = serverMetaRef.current
+    const next: Record<number, { t: string; d: string; a: string; p: string }> = {}
+    const pick = (
+      cur: Record<number, string>,
+      key: "t" | "d" | "a" | "p",
+      g: GenerationItem,
+      serverVal: string
+    ) => {
+      const dirty = sameJob && cur[g.id] !== undefined && cur[g.id] !== prev[g.id]?.[key]
+      return dirty ? cur[g.id] : serverVal
     }
-    setTitleDrafts(tMap)
-    setDescDrafts(dMap)
-    setAltDrafts(aMap)
-    setPromptDrafts(pMap)
-    setThemeDraft(currentJob.theme || "")
-    setPrimaryTagDraft(currentJob.primary_tag || currentJob.theme || "")
-    setCategoryDraft(currentJob.category || categoryOptions[0] || "Art")
-    setCaptionPromptDraft(currentJob.caption_prompt || "")
+    for (const g of currentJob.generations) {
+      next[g.id] = {
+        t: g.title || "",
+        d: g.description || "",
+        a: g.alt_text || "",
+        p: g.prompt_final || "",
+      }
+    }
+    setTitleDrafts((cur) => {
+      const o: Record<number, string> = {}
+      for (const g of currentJob.generations) o[g.id] = pick(cur, "t", g, next[g.id].t)
+      return o
+    })
+    setDescDrafts((cur) => {
+      const o: Record<number, string> = {}
+      for (const g of currentJob.generations) o[g.id] = pick(cur, "d", g, next[g.id].d)
+      return o
+    })
+    setAltDrafts((cur) => {
+      const o: Record<number, string> = {}
+      for (const g of currentJob.generations) o[g.id] = pick(cur, "a", g, next[g.id].a)
+      return o
+    })
+    setPromptDrafts((cur) => {
+      const o: Record<number, string> = {}
+      for (const g of currentJob.generations) o[g.id] = pick(cur, "p", g, next[g.id].p)
+      return o
+    })
+    serverMetaRef.current = next
+    if (!sameJob) {
+      setThemeDraft(currentJob.theme || "")
+      setPrimaryTagDraft(currentJob.primary_tag || currentJob.theme || "")
+      setCategoryDraft(currentJob.category || categoryOptions[0] || "Art")
+      setCaptionPromptDraft(currentJob.caption_prompt || "")
+    }
+    galleryJobIdRef.current = currentJob.id
     if (selectedGen) {
       const refreshed = currentJob.generations.find((x) => x.id === selectedGen.id)
       if (refreshed) setSelectedGen(refreshed)
       else setSelectedGen(null)
     }
-  }, [currentJob])
+  }, [currentJob]) // eslint-disable-line react-hooks/exhaustive-deps
 
   if (!currentJob) {
     return (
@@ -315,10 +352,14 @@ export function GalleryScreen({
     return clean
   }
 
+  const includePromptCsv =
+    currentJob.include_prompt_csv ??
+    resolveDefaultIncludePromptCsv(currentJob.category || "")
+
   const buildCsvRowPreview = (gen: GenerationItem, withHeader = true) => {
     const rawDesc = descDrafts[gen.id] ?? gen.description ?? ""
     const rawAlt = altDrafts[gen.id] ?? gen.alt_text ?? ""
-    const row = [
+    const cells = [
       gen.image_file || "",
       titleDrafts[gen.id] ?? gen.title ?? "",
       formatPicassySentenceCase(rawDesc),
@@ -326,13 +367,15 @@ export function GalleryScreen({
       jobCategory,
       jobPrimaryTag,
       gen.is_peak ? "TRUE" : "FALSE",
-      promptDrafts[gen.id] ?? gen.prompt_final ?? "",
     ]
-      .map(escapeCsvCell)
-      .join(",")
-    return withHeader
-      ? `File name,title,description,alt_text,categories,tags,Peak of Picassy,prompt\n${row}`
-      : row
+    if (includePromptCsv) {
+      cells.push(promptDrafts[gen.id] ?? gen.prompt_final ?? "")
+    }
+    const row = cells.map(escapeCsvCell).join(",")
+    const header = includePromptCsv
+      ? "File name,title,description,alt_text,categories,tags,Peak of Picassy,prompt"
+      : "File name,title,description,alt_text,categories,tags,Peak of Picassy"
+    return withHeader ? `${header}\n${row}` : row
   }
 
   return (
@@ -390,6 +433,33 @@ export function GalleryScreen({
               </button>
             ))}
           </div>
+
+          {exportMode === "csv" && (
+            <button
+              type="button"
+              onClick={() =>
+                onUpdateJob(currentJob.id, {
+                  include_prompt_csv: !includePromptCsv,
+                })
+              }
+              title={
+                includePromptCsv
+                  ? "Đang xuất 8 cột (có cột prompt). Bấm để bỏ hẳn cột prompt khỏi pin-import.csv (7 cột)"
+                  : "Đang xuất 7 cột (đã bỏ cột prompt). Bấm để bật lại cột prompt (8 cột)"
+              }
+              className={cn(
+                "inline-flex h-9 items-center gap-1.5 rounded-md border px-2.5 text-xs font-medium transition-colors duration-150 cursor-pointer",
+                includePromptCsv
+                  ? "border-[#FAFAFA]/40 bg-[#262626] text-[#FAFAFA] hover:border-[#FAFAFA]"
+                  : "border-[#2E2E2E] bg-[#1C1C1C] text-[#A3A3A3] hover:border-[#404040] hover:text-[#F5F5F5]"
+              )}
+            >
+              <span>Prompt CSV:</span>
+              <span className="font-mono-tech font-semibold">
+                {includePromptCsv ? "ON (8 cột)" : "OFF (7 cột)"}
+              </span>
+            </button>
+          )}
 
           <StudioButton
             variant="secondary"
@@ -450,10 +520,14 @@ export function GalleryScreen({
               href={getJobCsvUrl(currentJob.id)}
               download={`${currentJob.slug || "set"}-pin-import.csv`}
               className="inline-flex h-9 items-center gap-1.5 rounded-md border border-[#383838] bg-[#262626] px-3 text-xs font-medium text-[#F5F5F5] transition-colors duration-150 hover:border-[#525252] hover:bg-[#303030]"
-              title="Download 8-column Picassy bulk-import CSV (pin-import.csv)"
+              title={
+                includePromptCsv
+                  ? "Download 8-column Picassy CSV (+prompt)"
+                  : "Download 7-column Picassy CSV (no prompt column)"
+              }
             >
               <Table size={14} />
-              pin-import.csv
+              pin-import.csv ({includePromptCsv ? "8-col" : "7-col"})
             </a>
           )}
 

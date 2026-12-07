@@ -25,14 +25,20 @@ import {
   StudioBadge,
   StudioPagination,
 } from "@/components/shared/StudioPrimitives"
+import { ReviewDeckModal } from "@/components/studio/ReviewDeckModal"
 import {
+  computeDhashSimilarityPct,
   getGenerationImageUrl,
   getJobZipUrl,
   getReferenceImageUrl,
   type ActivityLog,
   type CdpSlotStatus,
+  type CreateJobPayload,
+  type GenerationItem,
   type ImageSetJob,
   type ProviderModel,
+  type ReferenceItem,
+  type RetryShotOptions,
   type StudioTab,
 } from "@/services/studioApi"
 import { cn } from "@/lib/utils"
@@ -42,13 +48,17 @@ export interface RunScreenProps {
   providers: ProviderModel[]
   cdpSlots?: CdpSlotStatus[]
   logs: ActivityLog[]
+  allReferences?: ReferenceItem[]
+  onUpdateGeneration?: (genId: number, updates: Record<string, unknown>) => Promise<void>
+  onUpdateJob?: (jobId: number, updates: Partial<CreateJobPayload>) => Promise<void>
+  onJobSynced?: (job: ImageSetJob) => void
   onNavigateTab: (tab: StudioTab) => void
   onStartJob: (jobId: number) => Promise<void>
   onPauseJob: (jobId: number) => Promise<void>
   onResumeJob: (jobId: number) => Promise<void>
   onCancelJob: (jobId: number) => Promise<void>
   onRetryFailed: (jobId: number) => Promise<void>
-  onRetrySingleTurn: (genId: number, mutateAxes: boolean) => Promise<void>
+  onRetrySingleTurn: (genId: number, mutateOrOpts: boolean | RetryShotOptions) => Promise<void>
   onSkipTurn?: (genId: number) => Promise<void>
   onEnableSlot?: (slotId: number) => Promise<void>
   onRestartBrowser?: (slotId?: number) => Promise<void>
@@ -63,6 +73,9 @@ export function RunScreen({
   providers,
   cdpSlots = [],
   logs,
+  allReferences = [],
+  onUpdateGeneration,
+  onJobSynced,
   onNavigateTab,
   onStartJob,
   onPauseJob,
@@ -81,10 +94,21 @@ export function RunScreen({
   const [pageIndex, setPageIndex] = React.useState(1)
   const [expandLogs, setExpandLogs] = React.useState(false)
   const pageSize = 24
+  const [runFilter, setRunFilter] = React.useState<
+    "all" | "done" | "attention" | "waiting"
+  >("all")
+  const [compareMode, setCompareMode] = React.useState(false)
+  const [fitFull, setFitFull] = React.useState(false)
+  const [deckOpen, setDeckOpen] = React.useState(false)
+  const [deckStartId, setDeckStartId] = React.useState<number | null>(null)
 
   React.useEffect(() => {
     setPageIndex(1)
   }, [job?.id])
+
+  React.useEffect(() => {
+    setPageIndex(1)
+  }, [runFilter])
 
   if (!job) {
     return (
@@ -125,6 +149,21 @@ export function RunScreen({
         : job.aspect_ratio === "16:9" || job.aspect_ratio === "3:2"
           ? "aspect-video"
           : "aspect-square"
+
+  const isAttention = (g: GenerationItem) => {
+    if (g.status === "failed" || g.duplicate_warning) return true
+    const sim = computeDhashSimilarityPct(g.dhash, g.reference?.dhash)
+    return sim !== null && sim >= 85
+  }
+  const filteredGens = job.generations.filter((g) => {
+    if (runFilter === "done") return Boolean(g.image_file)
+    if (runFilter === "attention") return isAttention(g)
+    if (runFilter === "waiting") return g.status === "planned" || g.status === "generating"
+    return true
+  })
+  const attentionCount = job.generations.filter(isAttention).length
+  const deckItems = job.generations.filter((g) => Boolean(g.image_file))
+  const hasAnyRef = job.generations.some((g) => Boolean(g.reference))
 
   return (
     <div className="flex flex-col gap-5">
@@ -505,16 +544,81 @@ export function RunScreen({
         </div>
       </div>
 
+      {/* Filter & View Bar */}
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#2E2E2E] bg-[#1C1C1C] p-2.5">
+        <div className="flex flex-wrap items-center gap-1">
+          {(
+            [
+              ["all", `Tất cả (${job.generations.length})`],
+              ["done", `Đã có ảnh (${deckItems.length})`],
+              ["attention", `Lỗi / Giống Ref (${attentionCount})`],
+              ["waiting", `Đang chờ (${counts.planned + counts.generating})`],
+            ] as const
+          ).map(([k, label]) => (
+            <button
+              key={k}
+              type="button"
+              onClick={() => setRunFilter(k)}
+              className={cn(
+                "rounded-md px-2.5 py-1 text-xs font-medium cursor-pointer transition-colors",
+                runFilter === k
+                  ? "bg-[#FAFAFA] text-[#121212] font-semibold"
+                  : k === "attention" && attentionCount > 0
+                    ? "text-[#FCA5A5] hover:bg-[#262626]"
+                    : "text-[#A3A3A3] hover:bg-[#262626] hover:text-[#F5F5F5]"
+              )}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+        <div className="flex items-center gap-1.5">
+          {hasAnyRef && (
+            <button
+              type="button"
+              onClick={() => setCompareMode((v) => !v)}
+              className={cn(
+                "rounded-md border px-2.5 py-1 text-xs font-medium cursor-pointer",
+                compareMode
+                  ? "border-[#FAFAFA] bg-[#FAFAFA] text-[#121212] font-semibold"
+                  : "border-[#383838] bg-[#262626] text-[#F5F5F5] hover:border-[#525252]"
+              )}
+            >
+              So sánh Ref | Output
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => setFitFull((v) => !v)}
+            className="rounded-md border border-[#383838] bg-[#262626] px-2.5 py-1 text-xs text-[#F5F5F5] hover:border-[#525252] cursor-pointer"
+          >
+            {fitFull ? "Khung đầy (Crop)" : "Nguyên khung (Fit)"}
+          </button>
+          {deckItems.length > 0 && (
+            <button
+              type="button"
+              onClick={() => {
+                setDeckStartId(null)
+                setDeckOpen(true)
+              }}
+              className="rounded-md bg-[#FAFAFA] px-2.5 py-1 text-xs font-semibold text-[#121212] hover:bg-[#E5E5E5] cursor-pointer"
+            >
+              Xem full-size
+            </button>
+          )}
+        </div>
+      </div>
+
       {/* Contact-Sheet Grid */}
       <StudioPagination
-        totalItems={job.generations.length}
+        totalItems={filteredGens.length}
         pageSize={pageSize}
         pageIndex={pageIndex}
         onPageChange={setPageIndex}
       />
 
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
-        {job.generations
+        {filteredGens
           .slice((pageIndex - 1) * pageSize, pageIndex * pageSize)
           .map((gen) => {
             const hasImage = Boolean(gen.image_file)
@@ -564,16 +668,54 @@ export function RunScreen({
                     )}
                   >
                     {hasImage ? (
-                      <img
-                        src={getGenerationImageUrl(
-                          gen.id,
-                          gen.md5 || gen.image_file
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setDeckStartId(gen.id)
+                          setDeckOpen(true)
+                        }}
+                        className="group relative flex h-full w-full cursor-zoom-in"
+                        title="Mở xem full-size & sửa nóng"
+                      >
+                        {compareMode && gen.reference && (
+                          <img
+                            src={getReferenceImageUrl(gen.reference.id)}
+                            alt="Reference"
+                            loading="lazy"
+                            className={cn(
+                              "h-full w-1/2 border-r border-[#2E2E2E]",
+                              fitFull ? "object-contain" : "object-cover"
+                            )}
+                          />
                         )}
-                        alt={gen.title || gen.prompt_final}
-                        loading="lazy"
-                        decoding="async"
-                        className="h-full w-full object-cover"
-                      />
+                        <img
+                          src={getGenerationImageUrl(gen.id, gen.md5 || gen.image_file)}
+                          alt={gen.title || gen.prompt_final}
+                          loading="lazy"
+                          decoding="async"
+                          className={cn(
+                            "h-full",
+                            compareMode && gen.reference ? "w-1/2" : "w-full",
+                            fitFull ? "object-contain" : "object-cover"
+                          )}
+                        />
+                        {gen.reference && (() => {
+                          const sim = computeDhashSimilarityPct(gen.dhash, gen.reference?.dhash)
+                          if (sim === null) return null
+                          return (
+                            <span
+                              className={cn(
+                                "absolute bottom-1.5 left-1.5 rounded border px-1.5 py-0.5 font-mono-tech text-[10px] font-semibold",
+                                sim >= 85
+                                  ? "border-[#EF4444]/60 bg-[#EF4444]/25 text-[#FCA5A5]"
+                                  : "border-[#383838] bg-[#121212]/85 text-[#D4D4D4]"
+                              )}
+                            >
+                              Giống Ref {sim}%
+                            </span>
+                          )
+                        })()}
+                      </button>
                     ) : (
                       <div className="flex h-full flex-col items-center justify-center gap-2 p-4 text-center text-xs text-[#737373]">
                         <Sparkle
@@ -705,6 +847,22 @@ export function RunScreen({
         pageSize={pageSize}
         pageIndex={pageIndex}
         onPageChange={setPageIndex}
+      />
+      <ReviewDeckModal
+        open={deckOpen}
+        items={deckItems}
+        initialGenId={deckStartId}
+        jobTitle={job.theme}
+        onClose={() => setDeckOpen(false)}
+        onTogglePeak={async (g) => {
+          await onUpdateGeneration?.(g.id, { is_peak: !g.is_peak })
+        }}
+        onDeleteGeneration={onDeleteGeneration}
+        onJobSynced={onJobSynced}
+        allReferences={allReferences}
+        onRetryShot={async (genId, opts) => {
+          await onRetrySingleTurn(genId, opts)
+        }}
       />
     </div>
   )

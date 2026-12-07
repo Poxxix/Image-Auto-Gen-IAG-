@@ -17,12 +17,15 @@ from config import (
     DEFAULT_CAPTION_PROMPT,
     DEFAULT_PICASSY_CATEGORIES,
     DEFAULT_REFERENCE_PROFILES,
+    DEFAULT_SUBJECT_FOCUS_WEIGHTS,
     EXPORT_IMAGE_FORMATS,
     EXPORTS_DIR,
     FILENAME_STYLES,
+    INCLUDE_PROMPT_CSV_POLICIES,
     MAX_CDP_SLOTS,
     METADATA_EXPORT_MODES,
     METADATA_LANGUAGES,
+    METADATA_MODEL_PRESETS,
     METADATA_PROVIDERS,
     METADATA_VISION_MODES,
     PROVIDER_MODELS,
@@ -30,6 +33,7 @@ from config import (
     REFERENCE_STRENGTH_MODES,
     REFERENCES_DIR,
     STUDIO_PRESETS,
+    SUBJECT_FOCUS_MODES,
     ensure_directories,
     format_picassy_keyword,
     get_effective_reference_profiles,
@@ -38,22 +42,29 @@ from config import (
     normalize_cdp_slots,
     normalize_export_image_format,
     normalize_filename_style,
+    normalize_include_prompt_policy,
     normalize_metadata_export_mode,
     normalize_picassy_categories,
+    normalize_prompt_csv_categories,
     normalize_realism_mode,
     normalize_reference_mode_profiles,
     normalize_reference_strength,
+    normalize_subject_focus,
+    normalize_subject_focus_weights,
+    resolve_default_include_prompt_csv,
 )
 from database.db_manager import db, slugify_theme
 from modules.app_logging import logger
 from modules.export_manager import (
     build_job_zip_file,
     cleanup_and_resequence_after_delete_generation,
+    ensure_job_csv_synced_on_disk,
     get_or_build_job_csv_bytes,
     open_export_folder_in_os,
     pick_folder_via_os_dialog,
     reconcile_job_export_folder,
     relocate_job_export_dir,
+    sync_all_jobs_prompt_csv_policy,
     sync_generation_and_manifest,
     sync_job_manifest,
 )
@@ -64,9 +75,11 @@ from modules.image_providers import (
     list_cdp_slots_status,
 )
 from modules.job_runner import runner
-from modules.metadata_writer import write_generation_metadata
+from modules.metadata_writer import test_metadata_writer_sample, write_generation_metadata
 from modules.prompt_planner import (
+    _apply_focus_tier_axes_override,
     build_external_master_prompt,
+    build_focus_tier_schedule,
     compose_prompt_from_axes,
     parse_external_axes_import,
     plan_job_variations,
@@ -151,6 +164,8 @@ class CreateJobRequest(BaseModel):
     reference_strength: str = "balanced"         # balanced | fashion_vibe | character_lock | layout_map | subject_keep | style_only
     carrier_override: str = "auto"               # auto | flat_2d | in_situ
     realism_mode: Optional[str] = None           # real_world | studio_clean | creative_fantasy
+    subject_focus: str = "balanced"              # balanced | hero_spotlight | detail_flatlay | weighted_mix
+    subject_focus_weights: Optional[Dict[str, Any]] = None
     run_mode: str = "fixed"                      # fixed | continuous
     target_count: int = Field(default=6, ge=1, le=1000)
     batch_size: int = Field(default=4, ge=1, le=50)
@@ -159,6 +174,7 @@ class CreateJobRequest(BaseModel):
     aspect_ratio: str = "1:1"
     metadata_language: str = "English"
     metadata_export_mode: str = "csv"            # csv | none
+    include_prompt_csv: Optional[bool] = None    # None = auto (ON for 'AI Prompts', OFF otherwise)
     export_image_format: Optional[str] = None    # original | png | jpg | webp
     primary_tag: Optional[str] = None
     category: Optional[str] = None
@@ -183,6 +199,8 @@ class UpdateJobRequest(BaseModel):
     reference_strength: Optional[str] = None
     carrier_override: Optional[str] = None
     realism_mode: Optional[str] = None
+    subject_focus: Optional[str] = None
+    subject_focus_weights: Optional[Dict[str, Any]] = None
     run_mode: Optional[str] = None
     target_count: Optional[int] = None
     batch_size: Optional[int] = None
@@ -191,6 +209,7 @@ class UpdateJobRequest(BaseModel):
     aspect_ratio: Optional[str] = None
     metadata_language: Optional[str] = None
     metadata_export_mode: Optional[str] = None
+    include_prompt_csv: Optional[bool] = None
     export_image_format: Optional[str] = None
     primary_tag: Optional[str] = None
     category: Optional[str] = None
@@ -231,6 +250,22 @@ class UpdateGenerationRequest(BaseModel):
 
 class RetryGenerationRequest(BaseModel):
     mutate_axes: bool = False
+    strong_anti_clone: bool = False
+    reference_strength_override: Optional[str] = None
+    drop_reference: bool = False
+    reference_id: Optional[int] = None
+    prompt_final: Optional[str] = None
+
+
+class SyncPromptCsvRequest(BaseModel):
+    apply_category_defaults: bool = True
+
+
+class TestMetadataWriterRequest(BaseModel):
+    primary_tag: str = "Chunky Knit Sweater"
+    category: str = "Fashions"
+    metadata_language: str = "English"
+    settings_override: Optional[Dict[str, Any]] = None
 
 
 class RetryMetadataRequest(BaseModel):
@@ -316,16 +351,20 @@ def get_system_status() -> Dict[str, Any]:
         "aspect_ratios": list(ASPECT_RATIOS.keys()),
         "metadata_languages": METADATA_LANGUAGES,
         "metadata_export_modes": METADATA_EXPORT_MODES,
+        "include_prompt_policies": INCLUDE_PROMPT_CSV_POLICIES,
         "export_image_formats": EXPORT_IMAGE_FORMATS,
         "filename_styles": FILENAME_STYLES,
         "reference_strength_modes": REFERENCE_STRENGTH_MODES,
         "carrier_override_modes": CARRIER_OVERRIDE_MODES,
         "realism_modes": REALISM_MODES,
+        "subject_focus_modes": SUBJECT_FOCUS_MODES,
+        "default_subject_focus_weights": DEFAULT_SUBJECT_FOCUS_WEIGHTS,
         "reference_profiles": get_effective_reference_profiles(
             settings.get("reference_mode_profiles")
         ),
         "factory_reference_profiles": DEFAULT_REFERENCE_PROFILES,
         "metadata_providers": METADATA_PROVIDERS,
+        "metadata_model_presets": METADATA_MODEL_PRESETS,
         "metadata_vision_modes": METADATA_VISION_MODES,
         "picassy_categories": normalize_picassy_categories(
             settings.get("picassy_categories") or DEFAULT_PICASSY_CATEGORIES
@@ -572,7 +611,10 @@ def api_list_jobs(
     limit: int = Query(default=50, ge=1, le=200),
     include_generations: bool = Query(default=True),
 ) -> Dict[str, Any]:
-    return {"jobs": db.list_jobs(limit=limit, include_generations=include_generations)}
+    jobs = db.list_jobs(limit=limit, include_generations=include_generations)
+    for j in jobs[:12]:
+        ensure_job_csv_synced_on_disk(j)
+    return {"jobs": jobs}
 
 
 @app.get("/api/jobs/{job_id}")
@@ -580,7 +622,16 @@ def api_get_job(job_id: int) -> Dict[str, Any]:
     job = db.get_job(job_id)
     if not job:
         raise HTTPException(status_code=404, detail=f"Job #{job_id} not found.")
+    ensure_job_csv_synced_on_disk(job)
     return {"job": job}
+
+
+@app.post("/api/jobs/sync-prompt-csv")
+def api_sync_all_jobs_prompt_csv(req: SyncPromptCsvRequest) -> Dict[str, Any]:
+    stats = sync_all_jobs_prompt_csv_policy(
+        apply_category_defaults=req.apply_category_defaults
+    )
+    return {"ok": True, **stats}
 
 
 @app.post("/api/jobs")
@@ -639,9 +690,13 @@ def api_create_job(req: CreateJobRequest) -> Dict[str, Any]:
             default=get_recommended_realism_mode_for_category(clean_category),
             strict=req.realism_mode is not None and bool(str(req.realism_mode).strip()),
         )
+        clean_subject_focus = normalize_subject_focus(
+            req.subject_focus, default="balanced", strict=True
+        )
     except ValueError as verr:
         raise HTTPException(status_code=400, detail=str(verr))
 
+    clean_focus_weights = normalize_subject_focus_weights(req.subject_focus_weights)
     ref_strength = normalize_reference_strength(req.reference_strength, default="balanced")
     carrier_ov = normalize_carrier_override(req.carrier_override, default="auto")
 
@@ -682,6 +737,8 @@ def api_create_job(req: CreateJobRequest) -> Dict[str, Any]:
             variation_axes=resolved_axes,
             category=clean_category,
             realism_mode=clean_realism,
+            subject_focus=clean_subject_focus,
+            subject_focus_weights=clean_focus_weights,
         )
     except ValueError as verr:
         raise HTTPException(status_code=400, detail=str(verr))
@@ -716,6 +773,16 @@ def api_create_job(req: CreateJobRequest) -> Dict[str, Any]:
     raw_pt = (req.primary_tag or "").strip() or req.theme.strip()
     clean_primary_tag = format_picassy_keyword(raw_pt) or raw_pt
 
+    clean_inc_prompt = (
+        bool(req.include_prompt_csv)
+        if req.include_prompt_csv is not None
+        else resolve_default_include_prompt_csv(
+            clean_category,
+            policy=settings_snapshot.get("default_include_prompt_policy"),
+            prompt_csv_categories=settings_snapshot.get("prompt_csv_categories"),
+        )
+    )
+
     job = db.create_job(
         theme=req.theme,
         base_prompt=req.base_prompt,
@@ -723,6 +790,8 @@ def api_create_job(req: CreateJobRequest) -> Dict[str, Any]:
         reference_strength=ref_strength,
         carrier_override=carrier_ov,
         realism_mode=clean_realism,
+        subject_focus=clean_subject_focus,
+        subject_focus_weights=clean_focus_weights,
         run_mode=req.run_mode,
         target_count=req.target_count,
         batch_size=req.batch_size,
@@ -731,6 +800,7 @@ def api_create_job(req: CreateJobRequest) -> Dict[str, Any]:
         aspect_ratio=req.aspect_ratio,
         metadata_language=req.metadata_language,
         metadata_export_mode=export_mode,
+        include_prompt_csv=clean_inc_prompt,
         export_image_format=image_format,
         primary_tag=clean_primary_tag,
         category=clean_category,
@@ -802,9 +872,10 @@ def api_update_job(job_id: int, req: UpdateJobRequest) -> Dict[str, Any]:
 
     if "category" in updates:
         clean_cat = str(updates["category"]).strip()
+        cur_settings_u = db.get_settings(include_secrets=False)
         if clean_cat:
             allowed_cats = normalize_picassy_categories(
-                db.get_settings(include_secrets=False).get("picassy_categories")
+                cur_settings_u.get("picassy_categories")
                 or DEFAULT_PICASSY_CATEGORIES
             )
             matched = next((c for c in allowed_cats if c.lower() == clean_cat.lower()), None)
@@ -816,6 +887,22 @@ def api_update_job(job_id: int, req: UpdateJobRequest) -> Dict[str, Any]:
             updates["category"] = matched
         else:
             updates["category"] = ""
+
+        # If operator changed Category without explicitly passing include_prompt_csv,
+        # auto-sync include_prompt_csv to the new Category's policy when previously on auto-default!
+        if "include_prompt_csv" not in updates:
+            old_cat = str(existing.get("category") or "").strip()
+            old_default = resolve_default_include_prompt_csv(
+                old_cat,
+                policy=cur_settings_u.get("default_include_prompt_policy"),
+                prompt_csv_categories=cur_settings_u.get("prompt_csv_categories"),
+            )
+            if bool(existing.get("include_prompt_csv")) == old_default:
+                updates["include_prompt_csv"] = resolve_default_include_prompt_csv(
+                    updates["category"],
+                    policy=cur_settings_u.get("default_include_prompt_policy"),
+                    prompt_csv_categories=cur_settings_u.get("prompt_csv_categories"),
+                )
 
     if "filename_style" in updates:
         try:
@@ -848,6 +935,19 @@ def api_update_job(job_id: int, req: UpdateJobRequest) -> Dict[str, Any]:
             )
         except ValueError as verr:
             raise HTTPException(status_code=400, detail=str(verr))
+
+    if "subject_focus" in updates:
+        try:
+            updates["subject_focus"] = normalize_subject_focus(
+                updates["subject_focus"], strict=True
+            )
+        except ValueError as verr:
+            raise HTTPException(status_code=400, detail=str(verr))
+
+    if "subject_focus_weights" in updates:
+        updates["subject_focus_weights"] = normalize_subject_focus_weights(
+            updates["subject_focus_weights"]
+        )
 
     replan_unlocked_flag = bool(updates.pop("replan_unlocked", False))
     new_export_root = str(updates.pop("export_root_dir", "") or "").strip()
@@ -971,6 +1071,8 @@ def api_update_job(job_id: int, req: UpdateJobRequest) -> Dict[str, Any]:
                 existing_prompts=existing_prompts,
                 category=str(refreshed.get("category") or ""),
                 realism_mode=refreshed.get("realism_mode"),
+                subject_focus=str(refreshed.get("subject_focus") or "balanced"),
+                subject_focus_weights=refreshed.get("subject_focus_weights"),
             )
             db.create_generations_bulk(job_id, new_turns)
         updated = db.get_job(job_id) or refreshed
@@ -987,43 +1089,93 @@ def api_update_job(job_id: int, req: UpdateJobRequest) -> Dict[str, Any]:
             "carrier_override",
             "realism_mode",
             "category",
+            "subject_focus",
+            "subject_focus_weights",
         )
     ):
         job_fixed = updated.get("fixed_elements") or {}
         job_va = updated.get("variation_axes") or {}
-        job_enabled = job_va.get("enabled_axes")
+        job_enabled = job_va.get("enabled_axes") or {}
         custom_label = str(job_va.get("custom_axis_label") or "Custom Variation")
         ref_str = str(updated.get("reference_strength") or "balanced")
         car_ov = str(updated.get("carrier_override") or "auto")
         job_cat = str(updated.get("category") or "")
         job_rm = updated.get("realism_mode")
-        for gen in updated.get("generations") or []:
-            if gen.get("status") == "planned" and not gen.get("is_locked"):
-                turn_axes = dict(gen.get("variation_axes") or {})
-                if custom_label and "custom_axis" in turn_axes:
+        job_sf = str(updated.get("subject_focus") or "balanced")
+        job_sfw = updated.get("subject_focus_weights")
+        focus_changed = ("subject_focus" in updates) or ("subject_focus_weights" in updates)
+        unlocked_planned = [
+            g
+            for g in (updated.get("generations") or [])
+            if g.get("status") == "planned" and not g.get("is_locked")
+        ]
+        recomputed_schedule = build_focus_tier_schedule(
+            count=len(unlocked_planned),
+            subject_focus=job_sf,
+            weights=job_sfw,
+            start_index=1,
+        )
+        for u_pos, gen in enumerate(unlocked_planned):
+            turn_axes = dict(gen.get("variation_axes") or {})
+            turn_enabled = dict(job_enabled)
+            turn_label = custom_label
+            if focus_changed and u_pos < len(recomputed_schedule):
+                target_tier = recomputed_schedule[u_pos]
+                if target_tier == "balanced":
+                    c_pool = job_va.get("compositions") or []
+                    a_pool = job_va.get("camera_angles") or []
+                    x_pool = job_va.get("custom_axis") or []
+                    if c_pool:
+                        turn_axes["composition"] = c_pool[u_pos % len(c_pool)]
+                    if a_pool and turn_enabled.get("camera_angles", True):
+                        turn_axes["camera_angle"] = a_pool[u_pos % len(a_pool)]
+                    if x_pool and turn_enabled.get("custom_axis", False):
+                        turn_axes["custom_axis"] = x_pool[u_pos % len(x_pool)]
+                        turn_axes["custom_axis_label"] = custom_label
+                    else:
+                        turn_axes.pop("custom_axis", None)
+                    turn_axes["focus_tier"] = "balanced"
+                else:
+                    turn_axes, turn_enabled, turn_label = _apply_focus_tier_axes_override(
+                        turn_axes=turn_axes,
+                        enabled_axes=turn_enabled,
+                        focus_tier=target_tier,
+                        theme=updated["theme"],
+                        category=job_cat,
+                        step=u_pos,
+                    )
+            else:
+                target_tier = str(turn_axes.get("focus_tier") or job_sf or "balanced")
+                if target_tier == "weighted_mix":
+                    target_tier = "hero_spotlight"
+                if custom_label and "custom_axis" in turn_axes and target_tier == "balanced":
                     turn_axes["custom_axis_label"] = custom_label
-                new_prompt = compose_prompt_from_axes(
-                    theme=updated["theme"],
-                    base_prompt=updated.get("base_prompt") or "",
-                    aspect_ratio=updated.get("aspect_ratio") or "1:1",
-                    fixed_elements=job_fixed,
-                    turn_axes=turn_axes,
-                    has_reference=bool(gen.get("reference_id")),
-                    reference_reused=False,
-                    reference_strength=ref_str,
-                    carrier_override=car_ov,
-                    variation_number=int(gen["index_num"]),
-                    enabled_axes=job_enabled,
-                    custom_axis_label=custom_label,
-                    category=job_cat,
-                    realism_mode=job_rm,
-                )
-                db.update_generation(
-                    gen["id"],
-                    fixed_elements=job_fixed,
-                    variation_axes=turn_axes,
-                    prompt_final=new_prompt,
-                )
+                elif target_tier != "balanced" and turn_axes.get("custom_axis_label"):
+                    turn_label = str(turn_axes["custom_axis_label"])
+
+            new_prompt = compose_prompt_from_axes(
+                theme=updated["theme"],
+                base_prompt=updated.get("base_prompt") or "",
+                aspect_ratio=updated.get("aspect_ratio") or "1:1",
+                fixed_elements=job_fixed,
+                turn_axes=turn_axes,
+                has_reference=bool(gen.get("reference_id")),
+                reference_reused=False,
+                reference_strength=ref_str,
+                carrier_override=car_ov,
+                variation_number=int(gen["index_num"]),
+                enabled_axes=turn_enabled,
+                custom_axis_label=turn_label,
+                category=job_cat,
+                realism_mode=job_rm,
+                subject_focus=target_tier,
+            )
+            db.update_generation(
+                gen["id"],
+                fixed_elements=job_fixed,
+                variation_axes=turn_axes,
+                prompt_final=new_prompt,
+            )
         updated = db.get_job(job_id) or updated
 
     # If the user switched to 'csv' mode and any completed images lack metadata,
@@ -1116,6 +1268,8 @@ def api_replan_job(job_id: int) -> Dict[str, Any]:
         existing_prompts=existing_prompts,
         category=str(refreshed.get("category") or ""),
         realism_mode=refreshed.get("realism_mode"),
+        subject_focus=str(refreshed.get("subject_focus") or "balanced"),
+        subject_focus_weights=refreshed.get("subject_focus_weights"),
     )
 
     db.create_generations_bulk(job_id, new_turns)
@@ -1157,6 +1311,8 @@ def api_add_generation(job_id: int, req: AddGenerationRequest) -> Dict[str, Any]
             existing_prompts=[g["prompt_final"] for g in gens],
             category=str(job.get("category") or ""),
             realism_mode=job.get("realism_mode"),
+            subject_focus=str(job.get("subject_focus") or "balanced"),
+            subject_focus_weights=job.get("subject_focus_weights"),
         )[0]
         prompt_final = planned["prompt_final"]
         turn_axes = planned["variation_axes"]
@@ -1286,13 +1442,17 @@ def api_update_generation(gen_id: int, req: UpdateGenerationRequest) -> Dict[str
         updates["variation_axes"] = req.variation_axes
 
     if req.prompt_final is not None:
-        updates["prompt_final"] = req.prompt_final.strip()
+        clean_pf = req.prompt_final.strip()
+        updates["prompt_final"] = clean_pf
+        # Auto-lock manually edited prompts so later job-level tweaks never overwrite operator edits
+        if req.is_locked is None and clean_pf != (gen.get("prompt_final") or "").strip():
+            updates["is_locked"] = True
     elif (
         req.variation_axes is not None
         or req.clear_reference
         or req.reference_id is not None
-    ) and not gen.get("is_locked"):
-        # Rebuild prompt_final from updated variation axes or reference pairing
+    ):
+        # Always rebuild prompt_final when the operator explicitly edits this shot's axes or reference (even if locked!)
         ref_id = updates.get("reference_id", gen.get("reference_id"))
         turn_axes = req.variation_axes if req.variation_axes is not None else (gen.get("variation_axes") or {})
         job_va = job.get("variation_axes") or {}
@@ -1311,6 +1471,9 @@ def api_update_generation(gen_id: int, req: UpdateGenerationRequest) -> Dict[str
             custom_axis_label=str(turn_axes.get("custom_axis_label") or job_va.get("custom_axis_label") or "Custom Variation"),
             category=str(job.get("category") or ""),
             realism_mode=job.get("realism_mode"),
+            subject_focus=str(
+                turn_axes.get("focus_tier") or job.get("subject_focus") or "balanced"
+            ),
         )
 
     # If title and description are both provided on a metadata_pending item, mark it completed
@@ -1390,7 +1553,15 @@ def api_skip_generation(gen_id: int) -> Dict[str, Any]:
 
 @app.post("/api/generations/{gen_id}/retry")
 def api_retry_generation(gen_id: int, req: RetryGenerationRequest) -> Dict[str, Any]:
-    gen = runner.retry_single_generation(gen_id, mutate_axes=req.mutate_axes)
+    gen = runner.retry_single_generation(
+        gen_id,
+        mutate_axes=req.mutate_axes,
+        strong_anti_clone=req.strong_anti_clone,
+        reference_strength_override=req.reference_strength_override,
+        drop_reference=req.drop_reference,
+        reference_id=req.reference_id,
+        prompt_final=req.prompt_final,
+    )
     if not gen:
         raise HTTPException(status_code=404, detail=f"Generation #{gen_id} not found.")
     return {
@@ -1638,6 +1809,20 @@ def api_update_settings(updates: Dict[str, Any]) -> Dict[str, Any]:
         except ValueError as verr:
             raise HTTPException(status_code=400, detail=str(verr))
 
+    if "default_include_prompt_policy" in updates:
+        try:
+            updates["default_include_prompt_policy"] = normalize_include_prompt_policy(
+                updates["default_include_prompt_policy"],
+                strict=True,
+            )
+        except ValueError as verr:
+            raise HTTPException(status_code=400, detail=str(verr))
+
+    if "prompt_csv_categories" in updates:
+        updates["prompt_csv_categories"] = normalize_prompt_csv_categories(
+            updates["prompt_csv_categories"]
+        )
+
     if "metadata_provider" in updates:
         mp = str(updates["metadata_provider"] or "").strip().lower()
         if mp not in METADATA_PROVIDERS:
@@ -1684,8 +1869,26 @@ def api_update_settings(updates: Dict[str, Any]) -> Dict[str, Any]:
                 detail=f"Cannot create export folder '{raw_dir}': {exc}",
             )
     updated = db.update_settings(updates)
+    if "prompt_csv_categories" in updates or "default_include_prompt_policy" in updates:
+        try:
+            sync_all_jobs_prompt_csv_policy(apply_category_defaults=False)
+        except Exception:
+            pass
     runner.wake_workers()
     return {"settings": updated}
+
+
+@app.post("/api/metadata/test")
+def api_test_metadata_writer(req: TestMetadataWriterRequest) -> Dict[str, Any]:
+    try:
+        return test_metadata_writer_sample(
+            override_settings=req.settings_override,
+            primary_tag=req.primary_tag,
+            category=req.category,
+            metadata_language=req.metadata_language,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Metadata writer test failed: {exc}")
 
 
 @app.get("/api/logs")

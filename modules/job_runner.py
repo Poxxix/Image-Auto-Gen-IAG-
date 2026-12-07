@@ -11,6 +11,7 @@ from config import (
     normalize_cdp_slots,
     normalize_export_image_format,
     normalize_metadata_export_mode,
+    normalize_reference_strength,
 )
 from database.db_manager import db, now_iso
 from modules.app_logging import logger
@@ -27,7 +28,7 @@ from modules.image_providers import (
     generate_image_for_turn,
     list_cdp_slots_status,
 )
-from modules.metadata_writer import write_generation_metadata
+from modules.metadata_writer import write_batch_job_metadata, write_generation_metadata
 from modules.prompt_planner import (
     compose_prompt_from_axes,
     mutate_generation_variation,
@@ -233,6 +234,11 @@ class JobRunner:
         self,
         generation_id: int,
         mutate_axes: bool = False,
+        strong_anti_clone: bool = False,
+        reference_strength_override: Optional[str] = None,
+        drop_reference: bool = False,
+        reference_id: Optional[int] = None,
+        prompt_final: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
         gen = db.get_generation(generation_id)
         if not gen:
@@ -242,22 +248,99 @@ class JobRunner:
         if not job:
             return None
 
-        updates: Dict[str, Any] = {"status": "planned", "error": ""}
-        if mutate_axes:
-            other_prompts = [
-                g["prompt_final"]
-                for g in (job.get("generations") or [])
-                if g["id"] != generation_id
-            ]
-            mutated = mutate_generation_variation(job, gen, other_prompts)
-            updates.update(mutated)
+        eff_ref_id = gen.get("reference_id")
+        if drop_reference:
+            eff_ref_id = None
+        elif reference_id is not None:
+            eff_ref_id = int(reference_id) if int(reference_id) > 0 else None
+
+        eff_strength = normalize_reference_strength(
+            reference_strength_override,
+            default=str(job.get("reference_strength") or "balanced"),
+        )
+
+        updates: Dict[str, Any] = {
+            "status": "planned",
+            "error": "",
+            "duplicate_warning": "",
+            "reference_id": eff_ref_id,
+        }
+
+        if prompt_final is not None and prompt_final.strip():
+            updates["prompt_final"] = prompt_final.strip()
+            updates["is_locked"] = True
+        elif (
+            mutate_axes
+            or strong_anti_clone
+            or drop_reference
+            or (reference_id is not None)
+            or bool(reference_strength_override)
+        ):
+            job_ctx = {**job, "reference_strength": eff_strength}
+            gen_ctx = {**gen, "reference_id": eff_ref_id}
+            if mutate_axes or strong_anti_clone:
+                other_prompts = [
+                    g["prompt_final"]
+                    for g in (job.get("generations") or [])
+                    if g["id"] != generation_id
+                ]
+                mutated = mutate_generation_variation(job_ctx, gen_ctx, other_prompts)
+                updates.update(mutated)
+            else:
+                turn_axes = dict(gen.get("variation_axes") or {})
+                job_va = job.get("variation_axes") or {}
+                updates["prompt_final"] = compose_prompt_from_axes(
+                    theme=job["theme"],
+                    base_prompt=job.get("base_prompt") or "",
+                    aspect_ratio=job.get("aspect_ratio") or "1:1",
+                    fixed_elements=gen.get("fixed_elements") or (job.get("fixed_elements") or {}),
+                    turn_axes=turn_axes,
+                    has_reference=bool(eff_ref_id),
+                    reference_reused=bool(eff_ref_id),
+                    reference_strength=eff_strength,
+                    carrier_override=str(job.get("carrier_override") or "auto"),
+                    variation_number=int(gen["index_num"]),
+                    strong_variation=bool(drop_reference),
+                    enabled_axes=job_va.get("enabled_axes"),
+                    custom_axis_label=str(
+                        turn_axes.get("custom_axis_label")
+                        or job_va.get("custom_axis_label")
+                        or "Custom Variation"
+                    ),
+                    category=str(job.get("category") or ""),
+                    realism_mode=job.get("realism_mode"),
+                    subject_focus=str(
+                        turn_axes.get("focus_tier") or job.get("subject_focus") or "balanced"
+                    ),
+                )
+
+            if strong_anti_clone and eff_ref_id:
+                anti_clone_note = (
+                    " Anti-clone rule: design a distinctly different silhouette, pose/arrangement, and focal detail count — never copy the reference 1:1."
+                )
+                cur_p = str(updates.get("prompt_final") or gen.get("prompt_final") or "").strip()
+                if "anti-clone rule:" not in cur_p.lower():
+                    updates["prompt_final"] = f"{cur_p}{anti_clone_note}".strip()
+
+            if strong_anti_clone or drop_reference or bool(reference_strength_override):
+                updates["is_locked"] = True
 
         with self._lock:
             self._skipped_generations.discard(generation_id)
             self._deferred_generations.discard(generation_id)
-            self._drop_ref_generations.discard(generation_id)
+            if drop_reference:
+                self._drop_ref_generations.discard(generation_id)
+            else:
+                self._drop_ref_generations.discard(generation_id)
             self._sim_failures.pop(generation_id, None)
         db.update_generation(generation_id, **updates)
+        db.log_activity(
+            f"Queued priority hot-fix for shot #{int(gen['index_num']):02d}"
+            + (" (strong anti-clone redesign)." if strong_anti_clone else "."),
+            stage="RUNNER",
+            job_id=job_id,
+            generation_id=generation_id,
+        )
         self.enqueue_job(job_id)
         return db.get_generation(generation_id)
 
@@ -349,32 +432,49 @@ class JobRunner:
         job = db.get_job(job_id)
         if not job:
             return None
-        for gen in job.get("generations") or []:
-            if gen.get("image_file") or gen.get("image_path"):
-                try:
-                    meta = write_generation_metadata(
-                        job=job,
-                        generation=gen,
-                        use_browser_turn=use_browser_turn,
-                        log_fn=lambda m: db.log_activity(
-                            m, stage="METADATA", job_id=job_id, generation_id=gen["id"]
-                        ),
-                    )
-                    if meta.get("category") and not job.get("category"):
-                        job = db.update_job(job_id, category=meta["category"]) or job
-                    db.update_generation(
-                        gen["id"],
-                        title=meta["title"],
-                        caption=meta.get("caption") or meta["title"],
-                        description=meta["description"],
-                        alt_text=meta.get("alt_text") or "",
-                        hashtags=meta.get("hashtags") or "",
-                        status="completed",
-                        error="",
-                        completed_at=gen.get("completed_at") or now_iso(),
-                    )
-                except Exception as exc:
-                    logger.debug("Batch metadata note for #%s: %s", gen["id"], exc)
+        saved_gens = [
+            g
+            for g in (job.get("generations") or [])
+            if g.get("image_file") or g.get("image_path")
+        ]
+        batch_map: Dict[int, Dict[str, str]] = {}
+        if not use_browser_turn and len(saved_gens) > 1 and bool(job.get("use_ai_caption_prompt", True)):
+            try:
+                batch_map = write_batch_job_metadata(
+                    job=job,
+                    generations=saved_gens,
+                    log_fn=lambda m: db.log_activity(m, stage="METADATA", job_id=job_id),
+                )
+            except Exception as b_exc:
+                logger.debug("Batch metadata fallback for job #%s: %s", job_id, b_exc)
+
+        for gen in saved_gens:
+            try:
+                gid = int(gen["id"])
+                fresh_job = db.get_job(job_id) or job
+                meta = batch_map.get(gid) or write_generation_metadata(
+                    job=fresh_job,
+                    generation=gen,
+                    use_browser_turn=use_browser_turn,
+                    log_fn=lambda m, _gid=gid: db.log_activity(
+                        m, stage="METADATA", job_id=job_id, generation_id=_gid
+                    ),
+                )
+                if meta.get("category") and not fresh_job.get("category"):
+                    job = db.update_job(job_id, category=meta["category"]) or fresh_job
+                db.update_generation(
+                    gid,
+                    title=meta["title"],
+                    caption=meta.get("caption") or meta["title"],
+                    description=meta["description"],
+                    alt_text=meta.get("alt_text") or "",
+                    hashtags=meta.get("hashtags") or "",
+                    status="completed",
+                    error="",
+                    completed_at=gen.get("completed_at") or now_iso(),
+                )
+            except Exception as exc:
+                logger.debug("Batch metadata note for #%s: %s", gen["id"], exc)
         sync_job_manifest(job_id)
         return db.get_job(job_id)
 
@@ -469,6 +569,8 @@ class JobRunner:
             existing_prompts=existing_prompts,
             category=str(job.get("category") or ""),
             realism_mode=job.get("realism_mode"),
+            subject_focus=str(job.get("subject_focus") or "balanced"),
+            subject_focus_weights=job.get("subject_focus_weights"),
         )
         db.create_generations_bulk(job_id, new_turns)
         db.log_activity(
@@ -688,6 +790,11 @@ class JobRunner:
                 custom_axis_label=str((job.get("variation_axes") or {}).get("custom_axis_label") or "Custom Variation"),
                 category=str(job.get("category") or ""),
                 realism_mode=job.get("realism_mode"),
+                subject_focus=str(
+                    (gen.get("variation_axes") or {}).get("focus_tier")
+                    or job.get("subject_focus")
+                    or "balanced"
+                ),
             )
             gen = db.update_generation(gen_id, prompt_final=active_prompt) or gen
             _log("Retrying with style-DNA prompt only (dropped sticky input reference).")
@@ -983,6 +1090,10 @@ class JobRunner:
                 should_abort=lambda: self._should_abort_turn(job_id, gen_id),
                 inline_meta=inline_meta,
             )
+            # Guard: if operator clicked Redo / Delete while metadata was writing, do not overwrite 'planned'!
+            latest_gen = db.get_generation(gen_id)
+            if not latest_gen or latest_gen.get("status") == "planned" or self._is_turn_skipped(gen_id):
+                return True
             if meta.get("category") and not job.get("category"):
                 job = db.update_job(job_id, category=meta["category"]) or job
             db.update_generation(
@@ -1004,6 +1115,9 @@ class JobRunner:
                 generation_id=gen_id,
             )
         except Exception as meta_exc:
+            latest_gen = db.get_generation(gen_id)
+            if not latest_gen or latest_gen.get("status") == "planned" or self._is_turn_skipped(gen_id):
+                return True
             db.update_generation(
                 gen_id,
                 status="metadata_pending",

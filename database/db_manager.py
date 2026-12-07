@@ -23,8 +23,12 @@ from config import (
     normalize_filename_style,
     normalize_metadata_export_mode,
     normalize_picassy_categories,
+    normalize_prompt_csv_categories,
     normalize_realism_mode,
     normalize_reference_strength,
+    normalize_subject_focus,
+    normalize_subject_focus_weights,
+    resolve_default_include_prompt_csv,
 )
 
 
@@ -59,6 +63,8 @@ SCHEMA: Dict[str, str] = {
             reference_strength TEXT DEFAULT 'balanced',
             carrier_override TEXT DEFAULT 'auto',
             realism_mode TEXT DEFAULT 'real_world',
+            subject_focus TEXT DEFAULT 'balanced',
+            subject_focus_weights_json TEXT DEFAULT '{}',
             run_mode TEXT DEFAULT 'fixed',
             target_count INTEGER DEFAULT 6,
             batch_size INTEGER DEFAULT 4,
@@ -67,6 +73,7 @@ SCHEMA: Dict[str, str] = {
             aspect_ratio TEXT DEFAULT '1:1',
             metadata_language TEXT DEFAULT 'English',
             metadata_export_mode TEXT DEFAULT 'csv',
+            include_prompt_csv INTEGER,
             export_image_format TEXT DEFAULT 'original',
             primary_tag TEXT DEFAULT '',
             category TEXT DEFAULT '',
@@ -310,6 +317,23 @@ class DatabaseManager:
                     "INSERT INTO settings (key, value_json, updated_at) VALUES (?, ?, ?)",
                     ("_mig_keep_ref_retry_v1", json.dumps(True), now_iso()),
                 )
+
+            mig_31 = conn.execute(
+                "SELECT value_json FROM settings WHERE key = '_mig_gemini_31_meta_v1'"
+            ).fetchone()
+            if not mig_31:
+                cur_mm = conn.execute(
+                    "SELECT value_json FROM settings WHERE key = 'metadata_model'"
+                ).fetchone()
+                if cur_mm and "gemini-2.0-flash" in str(cur_mm["value_json"]):
+                    conn.execute(
+                        "UPDATE settings SET value_json = ?, updated_at = ? WHERE key = 'metadata_model'",
+                        (json.dumps("gemini-3.1-flash-lite-preview"), now_iso()),
+                    )
+                conn.execute(
+                    "INSERT INTO settings (key, value_json, updated_at) VALUES (?, ?, ?)",
+                    ("_mig_gemini_31_meta_v1", json.dumps(True), now_iso()),
+                )
         self._settings_cache = None
 
     # =========================================================================
@@ -352,9 +376,12 @@ class DatabaseManager:
                     continue
                 if k in SENSITIVE_SETTING_KEYS:
                     val_str = str(v or "").strip()
-                    if "••••" in val_str:
+                    if val_str == "__CLEAR__":
+                        v = ""
+                    elif not val_str or "••••" in val_str:
                         continue
-                    v = val_str
+                    else:
+                        v = val_str
                 conn.execute(
                     """
                     INSERT INTO settings (key, value_json, updated_at)
@@ -1011,6 +1038,16 @@ class DatabaseManager:
         data["metadata_export_mode"] = normalize_metadata_export_mode(
             data.get("metadata_export_mode"), default="csv"
         )
+        raw_inc_prompt = data.get("include_prompt_csv")
+        if raw_inc_prompt is None:
+            cur_settings = self.get_settings(include_secrets=False)
+            data["include_prompt_csv"] = resolve_default_include_prompt_csv(
+                data.get("category"),
+                policy=cur_settings.get("default_include_prompt_policy"),
+                prompt_csv_categories=cur_settings.get("prompt_csv_categories"),
+            )
+        else:
+            data["include_prompt_csv"] = bool(int(raw_inc_prompt))
         data["export_image_format"] = normalize_export_image_format(
             data.get("export_image_format")
         )
@@ -1029,6 +1066,12 @@ class DatabaseManager:
         data["realism_mode"] = normalize_realism_mode(
             data.get("realism_mode"),
             default=get_recommended_realism_mode_for_category(data.get("category")),
+        )
+        data["subject_focus"] = normalize_subject_focus(
+            data.get("subject_focus"), default="balanced"
+        )
+        data["subject_focus_weights"] = normalize_subject_focus_weights(
+            data.get("subject_focus_weights_json")
         )
         data["preferred_cdp_slot"] = int(data.get("preferred_cdp_slot") or 0)
         data["active_cdp_slot"] = int(data.get("active_cdp_slot") or 0)
@@ -1095,6 +1138,8 @@ class DatabaseManager:
         reference_strength: str = "balanced",
         carrier_override: str = "auto",
         realism_mode: Optional[str] = None,
+        subject_focus: str = "balanced",
+        subject_focus_weights: Optional[Dict[str, Any]] = None,
         run_mode: str = "fixed",
         target_count: int = 6,
         batch_size: int = 4,
@@ -1103,6 +1148,7 @@ class DatabaseManager:
         aspect_ratio: str = "1:1",
         metadata_language: str = "English",
         metadata_export_mode: str = "csv",
+        include_prompt_csv: Optional[bool] = None,
         export_image_format: str = "original",
         primary_tag: str = "",
         category: str = "",
@@ -1134,6 +1180,15 @@ class DatabaseManager:
         export_dir.mkdir(parents=True, exist_ok=True)
 
         clean_mode = normalize_metadata_export_mode(metadata_export_mode, default="csv")
+        if include_prompt_csv is None:
+            cur_s = self.get_settings(include_secrets=False)
+            clean_inc_prompt = resolve_default_include_prompt_csv(
+                clean_category,
+                policy=cur_s.get("default_include_prompt_policy"),
+                prompt_csv_categories=cur_s.get("prompt_csv_categories"),
+            )
+        else:
+            clean_inc_prompt = bool(include_prompt_csv)
         clean_image_format = normalize_export_image_format(export_image_format)
         clean_ref_strength = normalize_reference_strength(reference_strength, default="balanced")
         clean_carrier = normalize_carrier_override(carrier_override, default="auto")
@@ -1141,22 +1196,25 @@ class DatabaseManager:
             realism_mode,
             default=get_recommended_realism_mode_for_category(clean_category),
         )
+        clean_subject_focus = normalize_subject_focus(subject_focus, default="balanced")
+        clean_focus_weights = normalize_subject_focus_weights(subject_focus_weights)
 
         now = now_iso()
         with self._conn() as conn:
             cur = conn.execute(
                 """
                 INSERT INTO jobs (
-                    theme, slug, base_prompt, reference_mode, reference_strength, carrier_override, realism_mode, run_mode,
+                    theme, slug, base_prompt, reference_mode, reference_strength, carrier_override, realism_mode,
+                    subject_focus, subject_focus_weights_json, run_mode,
                     target_count, batch_size, session_cap, cycle_references,
-                    aspect_ratio, metadata_language, metadata_export_mode,
+                    aspect_ratio, metadata_language, metadata_export_mode, include_prompt_csv,
                     export_image_format, primary_tag, category, filename_style,
                     preferred_cdp_slot, active_cdp_slot,
                     caption_prompt, use_ai_caption_prompt, optimize_prompt_english,
                     model, export_dir, preset_id, fixed_elements_json,
                     variation_axes_json, reference_ids_json, status,
                     current_step, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     clean_theme,
@@ -1166,6 +1224,8 @@ class DatabaseManager:
                     clean_ref_strength,
                     clean_carrier,
                     clean_realism,
+                    clean_subject_focus,
+                    json.dumps(clean_focus_weights),
                     run_mode,
                     int(target_count),
                     int(batch_size),
@@ -1174,6 +1234,7 @@ class DatabaseManager:
                     aspect_ratio,
                     metadata_language,
                     clean_mode,
+                    1 if clean_inc_prompt else 0,
                     clean_image_format,
                     clean_primary_tag,
                     clean_category,
@@ -1322,6 +1383,7 @@ class DatabaseManager:
             "reference_strength",
             "carrier_override",
             "realism_mode",
+            "subject_focus",
             "run_mode",
             "target_count",
             "batch_size",
@@ -1374,6 +1436,14 @@ class DatabaseManager:
             updates["realism_mode"] = normalize_realism_mode(
                 updates["realism_mode"], default="real_world"
             )
+        if "subject_focus" in updates:
+            updates["subject_focus"] = normalize_subject_focus(
+                updates["subject_focus"], default="balanced"
+            )
+        if "subject_focus_weights" in fields and fields["subject_focus_weights"] is not None:
+            updates["subject_focus_weights_json"] = json.dumps(
+                normalize_subject_focus_weights(fields["subject_focus_weights"])
+            )
         if "preferred_cdp_slot" in updates:
             val = int(updates["preferred_cdp_slot"] or 0)
             updates["preferred_cdp_slot"] = val if 0 <= val <= MAX_CDP_SLOTS else 0
@@ -1382,6 +1452,8 @@ class DatabaseManager:
             updates["active_cdp_slot"] = val if 0 <= val <= MAX_CDP_SLOTS else 0
         if "cycle_references" in fields and fields["cycle_references"] is not None:
             updates["cycle_references"] = 1 if fields["cycle_references"] else 0
+        if "include_prompt_csv" in fields and fields["include_prompt_csv"] is not None:
+            updates["include_prompt_csv"] = 1 if fields["include_prompt_csv"] else 0
         if "use_ai_caption_prompt" in fields and fields["use_ai_caption_prompt"] is not None:
             updates["use_ai_caption_prompt"] = 1 if fields["use_ai_caption_prompt"] else 0
         if "optimize_prompt_english" in fields and fields["optimize_prompt_english"] is not None:

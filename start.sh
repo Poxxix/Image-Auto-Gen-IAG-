@@ -9,8 +9,8 @@ if [ ! -x ".venv/bin/python" ]; then
   bash ./setup.sh
 fi
 
-if [ ! -f "frontend/dist/index.html" ]; then
-  echo "[INFO] frontend/dist missing — building UI..."
+if [ ! -f "frontend/dist/index.html" ] || [ -n "$(find frontend/src -newer frontend/dist/index.html -print -quit 2>/dev/null)" ]; then
+  echo "[INFO] Building latest frontend UI bundle..."
   npm --prefix frontend run build
 fi
 

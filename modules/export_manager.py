@@ -22,6 +22,7 @@ from config import (
     normalize_filename_style,
     normalize_metadata_export_mode,
     normalize_realism_mode,
+    resolve_default_include_prompt_csv,
 )
 from database.db_manager import db, slugify_theme
 from modules.realism_finisher import apply_natural_realism_finish_bytes
@@ -38,6 +39,21 @@ CSV_HEADERS: List[str] = [
     "Peak of Picassy",
     "prompt",
 ]
+CSV_HEADERS_NO_PROMPT: List[str] = CSV_HEADERS[:-1]
+
+
+def should_job_include_prompt_csv(job: Dict[str, Any]) -> bool:
+    if "include_prompt_csv" in job and job["include_prompt_csv"] is not None:
+        return bool(job["include_prompt_csv"])
+    try:
+        cur_s = db.get_settings(include_secrets=False)
+    except Exception:
+        cur_s = {}
+    return resolve_default_include_prompt_csv(
+        job.get("category"),
+        policy=cur_s.get("default_include_prompt_policy"),
+        prompt_csv_categories=cur_s.get("prompt_csv_categories"),
+    )
 
 _MANIFEST_LOCK = threading.Lock()
 _MANIFEST_LAST_WRITE: Dict[int, float] = {}
@@ -236,10 +252,15 @@ def _generation_has_saved_image(export_dir: Path, gen: Dict[str, Any]) -> bool:
     return (export_dir / img_file).exists()
 
 
-def build_generation_csv_row(job: Dict[str, Any], generation: Dict[str, Any]) -> List[str]:
+def build_generation_csv_row(
+    job: Dict[str, Any],
+    generation: Dict[str, Any],
+    include_prompt: Optional[bool] = None,
+) -> List[str]:
     """
-    Builds a single Picassy CSV row matching `pin-import-sample.csv`:
-    [File name, title, description, alt_text, categories, tags, Peak of Picassy, prompt]
+    Builds a single Picassy CSV row:
+    - When `include_prompt` is True (`AI Prompts` or toggled ON): 8 columns ending with `prompt`
+    - When `include_prompt` is False (default for non-AI-Prompts categories): 7 columns (`prompt` column omitted completely)
     """
     raw_theme = str(job.get("theme") or "").strip()
     raw_tag_src = str(job.get("primary_tag") or raw_theme or generation.get("image_file") or "").strip()
@@ -265,9 +286,9 @@ def build_generation_csv_row(job: Dict[str, Any], generation: Dict[str, Any]) ->
     )
     category = _sanitize_single_line(job.get("category"))
     peak_flag = "TRUE" if bool(generation.get("is_peak")) else "FALSE"
-    prompt_val = _sanitize_single_line(generation.get("prompt_final"))
 
-    return [
+    inc = should_job_include_prompt_csv(job) if include_prompt is None else bool(include_prompt)
+    row = [
         image_file,
         raw_title,
         desc,
@@ -275,22 +296,25 @@ def build_generation_csv_row(job: Dict[str, Any], generation: Dict[str, Any]) ->
         category,
         clean_tag,
         peak_flag,
-        prompt_val,
     ]
+    if inc:
+        row.append(_sanitize_single_line(generation.get("prompt_final")))
+    return row
 
 
 def format_job_csv_text(job: Dict[str, Any]) -> str:
     """
-    Serializes all saved images in `job` into RFC-4180 CSV (`UTF-8` no BOM, `\r\n` CRLF)
-    matching `pin-import-sample.csv`.
+    Serializes all saved images in `job` into RFC-4180 CSV (`UTF-8` no BOM, `\r\n` CRLF):
+    8 columns when `include_prompt_csv` is enabled, or 7 columns (`prompt` dropped completely) when disabled.
     """
     export_dir = Path(job["export_dir"])
+    inc = should_job_include_prompt_csv(job)
     buf = StringIO()
     writer = csv.writer(buf, quoting=csv.QUOTE_MINIMAL, lineterminator="\r\n")
-    writer.writerow(CSV_HEADERS)
+    writer.writerow(CSV_HEADERS if inc else CSV_HEADERS_NO_PROMPT)
     for gen in job.get("generations") or []:
         if _generation_has_saved_image(export_dir, gen):
-            writer.writerow(build_generation_csv_row(job, gen))
+            writer.writerow(build_generation_csv_row(job, gen, include_prompt=inc))
     return buf.getvalue()
 
 
@@ -342,6 +366,84 @@ def sync_job_manifest(
             return csv_path
         except (PermissionError, OSError):
             return None
+
+
+def ensure_job_csv_synced_on_disk(job: Dict[str, Any]) -> bool:
+    """
+    Fast (<0.5ms) check ensuring an existing `pin-import.csv` on disk matches the job's
+    active `include_prompt_csv` column contract (7 columns vs 8 columns).
+    Automatically heals legacy 8-column CSV files on disk when `include_prompt_csv` is False.
+    """
+    if not job:
+        return False
+    export_mode = normalize_metadata_export_mode(job.get("metadata_export_mode"), default="csv")
+    export_dir_str = str(job.get("export_dir") or "").strip()
+    if not export_dir_str:
+        return False
+    export_dir = Path(export_dir_str)
+    csv_path = export_dir / CSV_FILENAME
+    if export_mode == "none":
+        if csv_path.exists():
+            sync_job_manifest(int(job["id"]), job=job)
+            return True
+        return False
+
+    if not csv_path.exists():
+        return False
+
+    want_prompt = should_job_include_prompt_csv(job)
+    expected_header = ",".join(CSV_HEADERS if want_prompt else CSV_HEADERS_NO_PROMPT)
+    try:
+        with open(csv_path, "r", encoding="utf-8", errors="ignore") as f:
+            first_line = f.readline().lstrip("\ufeff").strip()
+        if first_line != expected_header:
+            full_job = job if job.get("generations") else db.get_job(int(job["id"]))
+            if full_job:
+                sync_job_manifest(int(full_job["id"]), job=full_job)
+                return True
+    except OSError:
+        pass
+    return False
+
+
+def sync_all_jobs_prompt_csv_policy(apply_category_defaults: bool = True) -> Dict[str, int]:
+    """
+    Applies the workspace's active Category Prompt CSV rules across existing jobs and
+    rewrites `pin-import.csv` on disk so every exported folder strictly matches 7-col vs 8-col.
+    """
+    cur_s = db.get_settings(include_secrets=False)
+    policy = cur_s.get("default_include_prompt_policy")
+    allowed_cats = cur_s.get("prompt_csv_categories")
+    jobs = db.list_jobs(limit=500, include_generations=True)
+    updated_jobs = 0
+    rewritten_csvs = 0
+
+    for j in jobs:
+        jid = int(j["id"])
+        target_inc = (
+            resolve_default_include_prompt_csv(
+                j.get("category"),
+                policy=policy,
+                prompt_csv_categories=allowed_cats,
+            )
+            if apply_category_defaults
+            else should_job_include_prompt_csv(j)
+        )
+        if bool(j.get("include_prompt_csv")) != target_inc:
+            j = db.update_job(jid, include_prompt_csv=target_inc) or j
+            updated_jobs += 1
+
+        exp_dir = Path(str(j.get("export_dir") or ""))
+        if exp_dir.exists() and normalize_metadata_export_mode(j.get("metadata_export_mode"), default="csv") == "csv":
+            if any(_generation_has_saved_image(exp_dir, g) for g in (j.get("generations") or [])) or (exp_dir / CSV_FILENAME).exists():
+                if sync_job_manifest(jid, job=j) is not None:
+                    rewritten_csvs += 1
+
+    return {
+        "scanned_jobs": len(jobs),
+        "updated_jobs": updated_jobs,
+        "rewritten_csvs": rewritten_csvs,
+    }
 
 
 def get_or_build_job_csv_bytes(job_id: int) -> tuple[bytes, str]:

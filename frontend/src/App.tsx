@@ -45,11 +45,66 @@ import {
   type MetadataExportMode,
   type ReferenceItem,
   type ReferenceModeProfile,
+  type RetryShotOptions,
   type StudioSettings,
   type StudioTab,
   type SystemStatusResponse,
   type TurnVariationAxes,
 } from "@/services/studioApi"
+
+function isSameJobSnapshot(prev: ImageSetJob, next: ImageSetJob): boolean {
+  if (
+    prev.id !== next.id ||
+    prev.updated_at !== next.updated_at ||
+    prev.status !== next.status ||
+    prev.current_step !== next.current_step ||
+    prev.include_prompt_csv !== next.include_prompt_csv ||
+    prev.metadata_export_mode !== next.metadata_export_mode ||
+    prev.category !== next.category ||
+    prev.primary_tag !== next.primary_tag ||
+    prev.theme !== next.theme ||
+    prev.generations.length !== next.generations.length
+  ) {
+    return false
+  }
+  for (let i = 0; i < prev.generations.length; i++) {
+    const pg = prev.generations[i]
+    const ng = next.generations[i]
+    if (
+      !ng ||
+      pg.id !== ng.id ||
+      pg.updated_at !== ng.updated_at ||
+      pg.status !== ng.status ||
+      pg.is_peak !== ng.is_peak ||
+      pg.is_locked !== ng.is_locked ||
+      pg.image_file !== ng.image_file ||
+      pg.md5 !== ng.md5
+    ) {
+      return false
+    }
+  }
+  return true
+}
+
+function mergeSystemStatusPreservingSettings(
+  prev: SystemStatusResponse | null,
+  next: SystemStatusResponse
+): SystemStatusResponse {
+  if (!prev) return next
+  const sameSettings =
+    JSON.stringify(prev.settings) === JSON.stringify(next.settings)
+  const sameProfiles =
+    JSON.stringify(prev.reference_profiles) ===
+    JSON.stringify(next.reference_profiles)
+  if (!sameSettings && !sameProfiles) return next
+  return {
+    ...next,
+    settings: sameSettings ? prev.settings : next.settings,
+    reference_profiles: sameProfiles
+      ? prev.reference_profiles
+      : next.reference_profiles,
+  }
+}
 
 const ACTIVE_JOB_STORAGE_KEY = "studio_active_job_id"
 
@@ -99,8 +154,9 @@ export function App() {
 
   const syncJobInListOnly = (updated: ImageSetJob) => {
     setJobs((prev) => {
-      const exists = prev.some((j) => j.id === updated.id)
-      if (!exists) return [updated, ...prev]
+      const existing = prev.find((j) => j.id === updated.id)
+      if (!existing) return [updated, ...prev]
+      if (isSameJobSnapshot(existing, updated)) return prev
       return prev.map((j) => (j.id === updated.id ? updated : j))
     })
   }
@@ -136,8 +192,10 @@ export function App() {
         fetchJobs(false),
         fetchReferences(),
       ])
-      setStatus(sys)
-      setReferences(refList)
+      setStatus((prev) => mergeSystemStatusPreservingSettings(prev, sys))
+      setReferences((prev) =>
+        JSON.stringify(prev) === JSON.stringify(refList) ? prev : refList
+      )
 
       const targetId = activeJobIdRef.current || jobSummaryList[0]?.id
       let hydratedTarget: ImageSetJob | null = null
@@ -149,18 +207,32 @@ export function App() {
         }
       }
 
-      setJobs((prev) =>
-        jobSummaryList.map((summaryJob) => {
+      setJobs((prev) => {
+        let anyChanged = prev.length !== jobSummaryList.length
+        const nextList = jobSummaryList.map((summaryJob, idx) => {
+          const existing = prev.find((p) => p.id === summaryJob.id)
           if (hydratedTarget && summaryJob.id === hydratedTarget.id) {
+            if (existing && isSameJobSnapshot(existing, hydratedTarget)) {
+              if (prev[idx]?.id !== existing.id) anyChanged = true
+              return existing
+            }
+            anyChanged = true
             return hydratedTarget
           }
-          const existing = prev.find((p) => p.id === summaryJob.id)
-          if (existing && existing.generations.length > 0 && existing.updated_at === summaryJob.updated_at) {
+          if (
+            existing &&
+            existing.generations.length > 0 &&
+            existing.updated_at === summaryJob.updated_at &&
+            existing.status === summaryJob.status
+          ) {
+            if (prev[idx]?.id !== existing.id) anyChanged = true
             return existing
           }
+          anyChanged = true
           return summaryJob
         })
-      )
+        return anyChanged ? nextList : prev
+      })
 
       if (targetId) {
         const jobLogs = await fetchActivityLogs(targetId)
@@ -177,9 +249,8 @@ export function App() {
 
   // Lightweight polling during active runs (all running jobs up to 4 slots + system slot status)
   React.useEffect(() => {
-    const runningIdsKey = runningJobIds.join(",")
-    if (runningIdsKey) {
-      const targetIds = runningIdsKey
+    if (runningJobsKey) {
+      const targetIds = runningJobsKey
         .split(",")
         .map((s) => Number(s))
         .filter((n) => Number.isFinite(n) && n > 0)
@@ -192,7 +263,9 @@ export function App() {
             ...targetIds.map((id) => fetchJob(id).catch(() => null)),
           ])
           if (nextStatus) {
-            setStatus(nextStatus)
+            setStatus((prev) =>
+              mergeSystemStatusPreservingSettings(prev, nextStatus)
+            )
           }
           for (const fj of freshJobs) {
             if (fj) syncJobInListOnly(fj)
@@ -209,7 +282,7 @@ export function App() {
 
     const idleInterval = setInterval(refreshAll, 10000)
     return () => clearInterval(idleInterval)
-  }, [runningJobIds, refreshAll])
+  }, [runningJobsKey, refreshAll])
 
   const updateJobInState = (updated: ImageSetJob) => {
     syncJobInListOnly(updated)
@@ -688,16 +761,27 @@ export function App() {
     }
   }
 
-  const handleRetrySingleTurn = async (genId: number, mutateAxes: boolean) => {
+  const handleRetrySingleTurn = async (
+    genId: number,
+    mutateOrOpts: boolean | RetryShotOptions
+  ) => {
     try {
-      const res = await retryGeneration(genId, mutateAxes)
+      const res = await retryGeneration(genId, mutateOrOpts)
       updateJobInState(res.job)
-      setActiveTab("run")
+      setActiveTab((prev) => (prev === "run" ? prev : "run"))
+      const isStrong =
+        typeof mutateOrOpts === "object" && Boolean(mutateOrOpts.strong_anti_clone)
+      const isMutate =
+        typeof mutateOrOpts === "boolean"
+          ? mutateOrOpts
+          : Boolean(mutateOrOpts.mutate_axes)
       setNotice({
         tone: "sky",
-        message: mutateAxes
-          ? "Rotated variation axes and queued turn for regeneration."
-          : "Queued turn for retry.",
+        message: isStrong
+          ? "Đã tạo bố cục chống giống mới & xếp hàng ưu tiên vẽ lại ngay sau tấm hiện tại."
+          : isMutate
+            ? "Đã xoay trục biến thiên mới & xếp hàng ưu tiên vẽ lại ngay."
+            : "Đã xếp hàng ưu tiên vẽ lại ngay lượt kế tiếp.",
       })
     } catch (err) {
       setNotice({
@@ -975,6 +1059,7 @@ export function App() {
           job={activeJob}
           providers={status?.providers || []}
           cdpSlots={status?.cdp_slots || []}
+          allReferences={references}
           logs={logs}
           onNavigateTab={handleSelectTab}
           onStartJob={handleStartJob}
@@ -983,6 +1068,9 @@ export function App() {
           onCancelJob={handleCancelJob}
           onRetryFailed={handleRetryFailed}
           onRetrySingleTurn={handleRetrySingleTurn}
+          onUpdateGeneration={handleUpdateGeneration}
+          onUpdateJob={handleUpdateJob}
+          onJobSynced={(updatedJob) => updateJobInState(updatedJob)}
           onSkipTurn={handleSkipTurn}
           onEnableSlot={(slotId) =>
             handleLaunchCdp(

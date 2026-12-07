@@ -10,7 +10,7 @@ import tempfile
 import threading
 import time
 from typing import Any, Callable, Dict, List, Optional
-from urllib.parse import urlparse, urlunparse
+from urllib.parse import parse_qs, urlparse, urlunparse
 import numpy as np
 from PIL import Image
 import requests
@@ -680,6 +680,9 @@ def _clear_composer_attachments(page: Any) -> None:
                     'uploader-file-preview button[aria-label*="Xóa" i]',
                     'uploader-file-preview button',
                     '.file-preview-container button[aria-label*="Remove" i]',
+                    'form button[aria-label*="Remove file" i]',
+                    'form button[aria-label*="Remove attachment" i]',
+                    'form button[aria-label*="Xóa tệp" i]',
                     '[data-testid*="remove-attachment"]'
                 ];
                 for (const sel of removeSelectors) {
@@ -709,6 +712,13 @@ def _has_composer_attachment(page: Any) -> bool:
                         '.attachment-preview',
                         '[data-test-id*="file-preview"]',
                         '[data-testid*="attachment"]',
+                        'form button[aria-label*="Remove file" i]',
+                        'form button[aria-label*="Remove attachment" i]',
+                        'form button[aria-label*="Xóa tệp" i]',
+                        'form img[src^="blob:"]',
+                        'form img[src*="oaiusercontent"]',
+                        'form img[src*="/backend-api/estuary/"]',
+                        'form [style*="background-image: url(\\"blob:"]',
                         'rich-textarea img',
                         'input-container img'
                     ];
@@ -742,16 +752,24 @@ def _wait_for_upload_settled(page: Any, timeout_sec: float = 14.0) -> None:
                         'uploader-file-preview [aria-busy="true"], ' +
                         '.file-preview-container [role="progressbar"], ' +
                         '.file-preview-container [aria-busy="true"], ' +
+                        'form [role="progressbar"], ' +
+                        'form [aria-busy="true"], ' +
+                        'form svg.animate-spin, ' +
                         'rich-textarea mat-progress-spinner, ' +
                         'input-container mat-progress-spinner'
                     );
                     for (const sp of spinners) {
                         if (sp && sp.offsetParent !== null) return true;
                     }
-                    const preview = document.querySelector('uploader-file-preview, .file-preview-container');
+                    const preview = document.querySelector('uploader-file-preview, .file-preview-container, form img[src^="blob:"]');
                     if (preview && preview.offsetParent !== null) {
                         const st = window.getComputedStyle(preview);
                         if (parseFloat(st.opacity || '1') < 0.85) return true;
+                    }
+                    const sendBtn = document.querySelector('button[data-testid="send-button"]');
+                    if (sendBtn && sendBtn.offsetParent !== null && (sendBtn.disabled || sendBtn.getAttribute('aria-disabled') === 'true')) {
+                        const hasImgPreview = Boolean(document.querySelector('form img[src^="blob:"], form button[aria-label*="Remove file" i], form button[aria-label*="Remove attachment" i]'));
+                        if (hasImgPreview) return true;
                     }
                     return false;
                 }"""
@@ -802,11 +820,23 @@ def _attach_reference_image(
     _clear_composer_attachments(page)
     payload_bytes, upload_name, mime_type = _prepare_cdp_reference_payload(path_obj)
 
-    # Prefer direct <input type="file"> first when available (uses native browser file pipeline without huge JS base64 strings)
+    # Prefer direct <input type="file"> inside composer form first when available (uses native browser file pipeline without huge JS base64 strings)
     tmp_upload_path: Optional[Path] = None
     try:
-        file_inputs = page.query_selector_all('input[type="file"]')
-        if file_inputs:
+        file_inputs = page.query_selector_all('form input[type="file"]') or page.query_selector_all('input[type="file"]')
+        chosen_input = None
+        for fi in file_inputs:
+            try:
+                if fi.is_disabled():
+                    continue
+                acc = (fi.get_attribute("accept") or "").lower()
+                if not acc or "image" in acc or ".png" in acc or ".jpg" in acc or "*" in acc:
+                    chosen_input = fi
+            except Exception:
+                continue
+        if chosen_input is None and file_inputs:
+            chosen_input = file_inputs[-1]
+        if chosen_input is not None:
             target_file_str = str(path_obj)
             if payload_bytes is not None and (upload_name != path_obj.name or len(payload_bytes) != path_obj.stat().st_size):
                 tmp_fd = tempfile.NamedTemporaryFile(prefix="_studio_ref_", suffix=".jpg", delete=False)
@@ -814,7 +844,7 @@ def _attach_reference_image(
                 tmp_fd.write(payload_bytes)
                 tmp_fd.close()
                 target_file_str = str(tmp_upload_path)
-            file_inputs[-1].set_input_files(target_file_str)
+            chosen_input.set_input_files(target_file_str)
             for _ in range(14):
                 time.sleep(0.25)
                 if _has_composer_attachment(page):
@@ -1182,6 +1212,9 @@ def _inspect_generation_dom(page: Any) -> Dict[str, Any]:
                         '.generated-image-loading',
                         '.result-streaming',
                         '.streaming-indicator',
+                        '[class*="imagegen"] [class*="animate-pulse"]',
+                        '[class*="imagegen"] [class*="shimmer"]',
+                        '[data-testid*="image-gen-loading"]',
                         '[aria-busy="true"]'
                     ];
                     for (const ls of loaderSelectors) {
@@ -1193,9 +1226,10 @@ def _inspect_generation_dom(page: Any) -> Dict[str, Any]:
                     }
                 }
 
-                // 4. Check completion action bar in lastTurn (only appears after turn finishes)
+                // 4. Check completion action bar in lastTurn (also check parent conversation-turn article on ChatGPT)
                 let actionBarVisible = false;
-                if (lastTurn && !streaming) {
+                if (lastTurn && !stopVisible) {
+                    const actionRoot = lastTurn.closest('article[data-testid^="conversation-turn-"]') || lastTurn;
                     const actionSelectors = [
                         'message-actions button',
                         'button[data-testid="copy-turn-action-button"]',
@@ -1210,11 +1244,14 @@ def _inspect_generation_dom(page: Any) -> Dict[str, Any]:
                         'button[aria-label*="Thử lại" i]'
                     ];
                     for (const asel of actionSelectors) {
-                        const abtn = lastTurn.querySelector(asel);
+                        const abtn = actionRoot.querySelector(asel);
                         if (isTrulyVisible(abtn)) {
                             actionBarVisible = true;
                             break;
                         }
+                    }
+                    if (actionBarVisible) {
+                        streaming = false;
                     }
                 }
 
@@ -1242,10 +1279,11 @@ def _inspect_generation_dom(page: Any) -> Dict[str, Any]:
 
                 // Scan assistant images only (never collect user query attachments, composer previews, or dialogs)
                 const forbiddenAncestor = 'user-query, user-query-content, user-query-file-preview, .user-query-container, .query-content, .file-preview, .attachment-preview, [data-message-author-role="user"], rich-textarea, uploader, uploader-file-preview, mat-dialog-container, [role="dialog"], header, nav, aside';
-                const assistantWidgetSelector = 'generated-image, single-image, model-response, [data-message-author-role="assistant"], .response-container';
+                const assistantWidgetSelector = 'generated-image, single-image, model-response, [data-message-author-role="assistant"], .response-container, [class*="imagegen"], article[data-testid^="conversation-turn-"]:has([data-message-author-role="assistant"])';
                 const rawImgs = Array.from(document.querySelectorAll('img'));
                 const images = [];
                 let loadingImagesCount = 0;
+                let blurredLoadingCount = 0;
                 let brokenImagesCount = 0;
 
                 for (const img of rawImgs) {
@@ -1271,7 +1309,18 @@ def _inspect_generation_dom(page: Any) -> Dict[str, Any]:
                     const nh = img.naturalHeight || 0;
                     const inLastTurn = Boolean(lastTurn && lastTurn.contains(img));
 
-                    if (img.complete && nw >= 256 && nh >= 256 && rect.width >= 80 && rect.height >= 80) {
+                    const imgStyle = window.getComputedStyle(img);
+                    const imgFilter = (imgStyle.filter || '').toLowerCase();
+                    const parentEl = img.parentElement;
+                    const parentFilter = parentEl ? (window.getComputedStyle(parentEl).filter || '').toLowerCase() : '';
+                    const isBlurred = (
+                        (imgFilter.includes('blur(') && !imgFilter.includes('blur(0')) ||
+                        (parentFilter.includes('blur(') && !parentFilter.includes('blur(0'))
+                    );
+
+                    if (inLastTurn && isBlurred && img.getAttribute('aria-hidden') !== 'true' && rect.width >= 80 && rect.height >= 80) {
+                        blurredLoadingCount += 1;
+                    } else if (img.complete && nw >= 256 && nh >= 256 && rect.width >= 80 && rect.height >= 80 && !isBlurred) {
                         images.push({
                             src,
                             naturalWidth: nw,
@@ -1285,6 +1334,19 @@ def _inspect_generation_dom(page: Any) -> Dict[str, Any]:
                     } else if (inLastTurn && img.complete && nw === 0 && (src.startsWith('http') || src.startsWith('blob:'))) {
                         brokenImagesCount += 1;
                     }
+                }
+
+                // Decorative ambient-glow blurred backdrop <img> must NOT block extraction once sharp image renders
+                if (images.length === 0 && blurredLoadingCount > 0 && !actionBarVisible) {
+                    loadingImagesCount += blurredLoadingCount;
+                    streaming = true;
+                }
+                if (images.length > 0 && !stopVisible) {
+                    streaming = false;
+                }
+
+                if (!streaming && images.length === 0 && /(creating image|generating image|getting started|đang tạo hình ảnh|đang tạo ảnh)/i.test(latestText) && !actionBarVisible) {
+                    streaming = true;
                 }
 
                 let composerTextLen = 0;
@@ -1508,6 +1570,24 @@ def _context_request_bytes(
     return None
 
 
+def _url_cache_match_key(url: str) -> str:
+    """
+    Produces a collision-safe lookup key for cached browser network responses.
+    ChatGPT's `/backend-api/estuary/content?id=file_...` URLs differ only by `id=`,
+    so stripping query strings would collide across images.
+    """
+    u = (url or "").strip()
+    if "/estuary/content" in u:
+        try:
+            fid = parse_qs(urlparse(u).query).get("id", [""])[0]
+            if fid:
+                return f"id={fid}"
+        except Exception:
+            pass
+        return u
+    return u.split("?")[0].rsplit("=", 1)[0]
+
+
 def _extract_raw_bytes_via_cdp(
     context: Any,
     page: Any,
@@ -1572,26 +1652,27 @@ def _extract_raw_bytes_via_cdp(
                 return checked
 
     # 2. Check response_cache & captured Response objects (reads Playwright network buffer safely outside callback)
+    src_match_key = _url_cache_match_key(src)
+    can_prefix_match = bool(src_match_key and (src_match_key.startswith("id=") or len(src_match_key) > 24))
     if response_cache:
         if src in response_cache:
             checked = _check(response_cache[src])
             if checked:
                 return checked
-        src_prefix = src.split("?")[0].rsplit("=", 1)[0]
-        for cached_url, cached_bytes in list(response_cache.items()):
-            if src_prefix and len(src_prefix) > 24 and src_prefix in cached_url:
-                checked = _check(cached_bytes)
-                if checked:
-                    return checked
+        if can_prefix_match:
+            for cached_url, cached_bytes in list(response_cache.items()):
+                if src_match_key in cached_url:
+                    checked = _check(cached_bytes)
+                    if checked:
+                        return checked
 
     if response_objects:
-        src_prefix = src.split("?")[0].rsplit("=", 1)[0]
         matched_resps: List[Any] = []
         if src in response_objects:
             matched_resps.append(response_objects[src])
-        elif src_prefix and len(src_prefix) > 24:
+        elif can_prefix_match:
             for r_url, r_obj in list(response_objects.items()):
-                if src_prefix in r_url:
+                if src_match_key in r_url:
                     matched_resps.append(r_obj)
         for resp_obj in matched_resps:
             try:
@@ -1676,6 +1757,10 @@ def _extract_raw_bytes_via_cdp(
             'generated-image button:has(mat-icon[fonticon="download"])',
             'generated-image button[data-test-id="download-generated-image-button"]',
             'single-image button[data-test-id="download-generated-image-button"]',
+            '[data-message-author-role="assistant"] button[aria-label*="Download" i]',
+            '[data-message-author-role="assistant"] button[aria-label*="Tải xuống" i]',
+            'article[data-testid^="conversation-turn-"] button[aria-label*="Download" i]',
+            'article[data-testid^="conversation-turn-"] button[aria-label*="Tải xuống" i]',
         ]
         for d_sel in dl_selectors:
             btns = page.query_selector_all(d_sel)
@@ -1720,17 +1805,20 @@ def _extract_raw_bytes_via_cdp(
 
 def _is_generation_stream_url(url: str, method: str = "POST") -> bool:
     u = (url or "").lower()
+    method_up = (method or "GET").upper()
     if "batchexecute" in u:
         return False
-    if (
-        "streamgenerate" in u
-        or "/backend-api/f/conversation" in u
-        or "/backend-api/conversation" in u
-        or "/rest/app-chat/" in u
-    ):
+    if "streamgenerate" in u or "/rest/app-chat/" in u:
         return True
-    if method.upper() == "POST" and ("bardfrontendservice" in u or "assistant.lamda" in u):
+    if method_up == "POST" and ("bardfrontendservice" in u or "assistant.lamda" in u):
         return True
+    if method_up == "POST":
+        try:
+            path = urlparse(u).path.rstrip("/")
+        except Exception:
+            path = u.split("?")[0].rstrip("/")
+        if path.endswith("/backend-api/f/conversation") or path.endswith("/backend-api/conversation"):
+            return True
     return False
 
 
@@ -1742,6 +1830,8 @@ def _is_image_cdn_url(url: str) -> bool:
         "googleusercontent.com/gg" in u
         or "googleusercontent.com/rd" in u
         or "oaiusercontent.com" in u
+        or "/backend-api/estuary/content" in u
+        or ("/backend-api/files/" in u and "/download" in u)
         or "twimg.com" in u
         or any(ext in u for ext in (".png", ".jpg", ".jpeg", ".webp"))
     )
@@ -1820,11 +1910,16 @@ class _CdpNetworkTracker:
         try:
             rid = id(req)
             url = req.url or ""
+            method = getattr(req, "method", "GET") or "GET"
             now = time.time()
-            if rid in self.active_gen_streams or _is_generation_stream_url(url):
+            if rid in self.active_gen_streams or _is_generation_stream_url(url, method):
                 self.active_gen_streams.pop(rid, None)
                 fail_txt = str(getattr(req, "failure", "") or "network error")
-                self.gen_stream_error = f"Generation request failed ({fail_txt})"
+                low_fail = fail_txt.lower()
+                # Browser SPAs (especially ChatGPT) routinely cancel/abort fetch/SSE streams during route switches
+                # (/ -> /c/<uuid>) or handoff without affecting image generation completion.
+                if not any(tok in low_fail for tok in ("err_aborted", "aborted", "canceled", "cancelled")):
+                    self.gen_stream_error = f"Generation request failed ({fail_txt})"
                 self.last_net_event_ts = now
             elif rid in self.active_img_requests or _is_image_cdn_url(url):
                 self.active_img_requests.pop(rid, None)
@@ -1986,7 +2081,10 @@ def _evaluate_cdp_turn_signals(
                 return "fail_transient", f"{engine.upper()} finished/stopped the turn without generating an image."
 
     # Silent hang ceiling when sockets/loaders freeze without any state changes
-    if seconds_since_progress >= 65.0 and new_imgs_count == 0:
+    stall_ceiling = 65.0
+    if engine == "chatgpt":
+        stall_ceiling = 120.0 if (streaming or active_streams > 0) else 85.0
+    if seconds_since_progress >= stall_ceiling and new_imgs_count == 0:
         return "fail_transient", f"{engine.upper()} stalled with zero network or DOM progress for {int(seconds_since_progress)}s."
 
     return "continue", ""
@@ -2274,7 +2372,31 @@ def generate_image_via_cdp(
                     last_sig = sig
                     last_progress_ts = max(now_ts, net["last_net_event_ts"])
 
-                if new_imgs and not streaming and net["active_img_requests"] == 0:
+                if engine == "chatgpt":
+                    # ChatGPT renders progressive blurred/partial previews before turn completion;
+                    # wait until stop button disappears, action bar appears, or streams settle.
+                    stop_vis = bool(state.get("stopVisible"))
+                    action_vis = bool(state.get("actionBarVisible"))
+                    if new_imgs and (
+                        action_vis
+                        or (
+                            not stop_vis
+                            and not streaming
+                            and net["active_img_requests"] == 0
+                            and int(state.get("loadingImagesCount") or 0) == 0
+                        )
+                        or (
+                            not stop_vis
+                            and net["active_gen_streams"] == 0
+                            and net["active_img_requests"] == 0
+                        )
+                    ):
+                        stable_ticks += 2
+                    elif new_imgs and not stop_vis:
+                        stable_ticks += 1
+                    else:
+                        stable_ticks = 0
+                elif new_imgs and not streaming and net["active_img_requests"] == 0:
                     stable_ticks += 2
                 elif new_imgs:
                     stable_ticks += 1
@@ -2416,7 +2538,10 @@ def generate_image_via_cdp(
                 if now_ts - last_hb >= 10.0:
                     last_hb = now_ts
                     status_tag = (
-                        f"stream={net['active_gen_streams']}, img_dl={net['active_img_requests'] + int(state.get('loadingImagesCount') or 0)}"
+                        f"stream={net['active_gen_streams']}, "
+                        f"img_dl={net['active_img_requests'] + int(state.get('loadingImagesCount') or 0)}, "
+                        f"imgs={len(new_imgs)}, stop={int(bool(state.get('stopVisible')))}, "
+                        f"act={int(bool(state.get('actionBarVisible')))}"
                     )
                     _log(f"Monitoring browser generation ({elapsed}s elapsed, {status_tag})...")
 
