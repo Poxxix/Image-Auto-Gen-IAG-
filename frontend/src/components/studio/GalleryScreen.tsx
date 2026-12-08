@@ -908,6 +908,24 @@ export function GalleryScreen({
                             alt={gen.title || gen.prompt_final}
                             loading="lazy"
                             decoding="async"
+                            onLoad={(e) => {
+                              e.currentTarget.dataset.retryCount = "0"
+                            }}
+                            onError={(e) => {
+                              const img = e.currentTarget
+                              const count = Number(img.dataset.retryCount || "0")
+                              if (count >= 2) return
+                              const nextCount = count + 1
+                              img.dataset.retryCount = String(nextCount)
+                              const baseUrl = getGenerationImageUrl(
+                                gen.id,
+                                gen.md5 || gen.updated_at || gen.image_file
+                              )
+                              const sep = baseUrl.includes("?") ? "&" : "?"
+                              window.setTimeout(() => {
+                                img.src = `${baseUrl}${sep}retry=${nextCount}`
+                              }, 450 * nextCount)
+                            }}
                             className="h-full w-full object-cover"
                           />
                         </button>

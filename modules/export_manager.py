@@ -14,6 +14,7 @@ import zipfile
 from PIL import Image
 
 from config import (
+    EXPORTS_DIR,
     format_picassy_keyword,
     format_picassy_keyword_prose,
     format_picassy_sentence_case,
@@ -25,6 +26,7 @@ from config import (
     resolve_default_include_prompt_csv,
 )
 from database.db_manager import db, slugify_theme
+from modules.app_logging import logger
 from modules.realism_finisher import apply_natural_realism_finish_bytes
 from modules.reference_sources.image_utils import inspect_image_bytes
 
@@ -91,15 +93,80 @@ def _safe_mkdir(directory: Path) -> None:
         pass
 
 
+def _safe_replace(src: Path, dst: Path, retries: int = 6) -> None:
+    """
+    Cross-platform atomic file replace with short backoff retries for transient
+    Windows Defender / Explorer / HTTP FileResponse read locks (`WinError 5` / `WinError 32`).
+    """
+    last_exc: Optional[Exception] = None
+    for attempt in range(max(1, retries)):
+        try:
+            os.replace(src, dst)
+            return
+        except (PermissionError, OSError) as exc:
+            last_exc = exc
+            if attempt >= retries - 1:
+                break
+            time.sleep(0.06 * (attempt + 1))
+    if last_exc is not None:
+        raise last_exc
+
+
+def _ensure_writable_export_dir(job: Dict[str, Any]) -> Path:
+    """
+    Ensures `job['export_dir']` exists and is writable. If a copied database points to an
+    unwritable folder from another machine (e.g. `/Users/other/Downloads/...`), falls back to
+    `EXPORTS_DIR/<folder_name>` and persists the repaired path in SQLite.
+    """
+    raw_export = str(job.get("export_dir") or "").strip()
+    candidate = Path(raw_export) if raw_export else (EXPORTS_DIR / str(job.get("slug") or f"set-{job.get('id', 'export')}"))
+    try:
+        candidate.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=str(candidate), prefix=".probe_", delete=True):
+            pass
+        return candidate
+    except (PermissionError, OSError) as orig_exc:
+        fallback_name = candidate.name or str(job.get("slug") or f"set-{job.get('id', 'export')}")
+        fallback_dir = EXPORTS_DIR / fallback_name
+        fallback_dir.mkdir(parents=True, exist_ok=True)
+        logger.warning(
+            "Export dir '%s' is not writable on this machine (%s); falling back to '%s'.",
+            candidate,
+            orig_exc,
+            fallback_dir,
+        )
+        job["export_dir"] = str(fallback_dir)
+        job_id = job.get("id")
+        if job_id:
+            try:
+                db.update_job(int(job_id), export_dir=str(fallback_dir))
+                db.log_activity(
+                    f"Export folder '{candidate}' was not writable on this machine — switched to '{fallback_dir}'.",
+                    level="WARN",
+                    stage="EXPORT",
+                    job_id=int(job_id),
+                )
+            except Exception:
+                pass
+        return fallback_dir
+
+
 def _atomic_write_bytes(dest_path: Path, data: bytes, sync_disk: bool = False) -> None:
     _safe_mkdir(dest_path.parent)
     tmp_path = dest_path.parent / f".{dest_path.name}.{threading.get_ident()}.tmp"
-    with open(tmp_path, "wb") as f:
-        f.write(data)
-        f.flush()
-        if sync_disk:
-            os.fsync(f.fileno())
-    os.replace(tmp_path, dest_path)
+    try:
+        with open(tmp_path, "wb") as f:
+            f.write(data)
+            f.flush()
+            if sync_disk:
+                os.fsync(f.fileno())
+        _safe_replace(tmp_path, dest_path)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except Exception:
+            pass
+        raise
 
 
 def _atomic_write_text(dest_path: Path, text: str) -> None:
@@ -135,8 +202,7 @@ def save_generated_image_atomically(
     When `realism_mode == 'real_world'` and `natural_sensor_grain` is enabled in Settings,
     applies subtle optical micro-grain & highlight roll-off to break waxy AI smoothness.
     """
-    export_dir = Path(job["export_dir"])
-    export_dir.mkdir(parents=True, exist_ok=True)
+    export_dir = _ensure_writable_export_dir(job)
     slug = job["slug"]
     idx = int(index_num)
     prefix = build_generation_file_prefix(job, idx)
@@ -192,7 +258,12 @@ def save_generated_image_atomically(
                 save_kw: Dict[str, Any] = {"format": "JPEG", "quality": 95}
                 if exif_bytes:
                     save_kw["exif"] = exif_bytes
-                rgb.save(out_buf, **save_kw)
+                try:
+                    rgb.save(out_buf, **save_kw)
+                except (ValueError, OSError):
+                    out_buf = BytesIO()
+                    save_kw.pop("exif", None)
+                    rgb.save(out_buf, **save_kw)
             elif target_fmt == "webp":
                 ext = "webp"
                 webp_im = im
@@ -203,7 +274,12 @@ def save_generated_image_atomically(
                 save_kw_webp: Dict[str, Any] = {"format": "WEBP", "quality": 95}
                 if exif_bytes:
                     save_kw_webp["exif"] = exif_bytes
-                webp_im.save(out_buf, **save_kw_webp)
+                try:
+                    webp_im.save(out_buf, **save_kw_webp)
+                except (ValueError, OSError):
+                    out_buf = BytesIO()
+                    save_kw_webp.pop("exif", None)
+                    webp_im.save(out_buf, **save_kw_webp)
             else:
                 ext = "png"
                 png_im = im
@@ -535,7 +611,7 @@ def _apply_reindexed_file_renames(
         if src_path.exists() and src_path != new_img_path:
             tmp_stage = export_dir / f".reseq_{gen_id}_{new_idx}.{ext}.tmp"
             try:
-                os.replace(src_path, tmp_stage)
+                _safe_replace(src_path, tmp_stage)
                 staged.append((gen_id, tmp_stage, new_img_path, new_img_file, str(new_img_path)))
                 continue
             except Exception:
@@ -552,7 +628,7 @@ def _apply_reindexed_file_renames(
     for gen_id, tmp_stage, new_img_path, new_img_file, new_img_path_str in staged:
         try:
             if tmp_stage.exists():
-                os.replace(tmp_stage, new_img_path)
+                _safe_replace(tmp_stage, new_img_path)
         except Exception:
             pass
         db.update_generation(
@@ -721,8 +797,7 @@ def open_export_folder_in_os(job_id: int) -> Dict[str, Any]:
     job = db.get_job(job_id)
     if not job:
         raise ValueError(f"Job #{job_id} not found.")
-    export_dir = Path(job["export_dir"])
-    export_dir.mkdir(parents=True, exist_ok=True)
+    export_dir = _ensure_writable_export_dir(job)
     sync_job_manifest(job_id, job=job)
 
     sys_name = platform.system().lower()
@@ -754,6 +829,28 @@ def pick_folder_via_os_dialog(prompt_label: str = "Select Export Folder for Imag
             Path(chosen).mkdir(parents=True, exist_ok=True)
             return chosen
         return None
+    if sys_name == "windows":
+        safe_label = prompt_label.replace("'", "''")
+        ps_script = (
+            "Add-Type -AssemblyName System.Windows.Forms; "
+            "$dlg = New-Object System.Windows.Forms.FolderBrowserDialog; "
+            f"$dlg.Description = '{safe_label}'; "
+            "$dlg.ShowNewFolderButton = $true; "
+            "if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $dlg.SelectedPath }"
+        )
+        try:
+            res = subprocess.run(
+                ["powershell", "-NoProfile", "-STA", "-Command", ps_script],
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            if res.returncode == 0 and res.stdout.strip():
+                chosen = str(Path(res.stdout.strip().splitlines()[-1].strip()).expanduser().resolve())
+                Path(chosen).mkdir(parents=True, exist_ok=True)
+                return chosen
+        except Exception:
+            return None
     return None
 
 

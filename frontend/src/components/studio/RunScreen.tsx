@@ -125,7 +125,17 @@ export function RunScreen({
     )
   }
 
-  const counts = job.counts
+  const counts = job.counts || {
+    total: 0,
+    planned: 0,
+    generating: 0,
+    metadata_pending: 0,
+    completed: 0,
+    failed: 0,
+    cancelled: 0,
+    duplicates: 0,
+  }
+  const generations = Array.isArray(job.generations) ? job.generations : []
   const total = Math.max(1, counts.total)
   const doneOrMeta = counts.completed + counts.metadata_pending
   const progressPct = Math.min(100, Math.round((doneOrMeta / total) * 100))
@@ -134,11 +144,11 @@ export function RunScreen({
 
   const modelInfo = providers.find((p) => p.id === job.model)
   const activeTurn =
-    job.generations.find((g) => g.status === "generating") ||
+    generations.find((g) => g.status === "generating") ||
     (isRunning
-      ? job.generations.find((g) => g.status === "metadata_pending")
+      ? generations.find((g) => g.status === "metadata_pending")
       : undefined) ||
-    job.generations.find((g) => g.status === "planned") ||
+    generations.find((g) => g.status === "planned") ||
     null
 
   const getAspectClass = (ratio?: string) => {
@@ -154,7 +164,7 @@ export function RunScreen({
       job.aspect_ratio_weights &&
         Object.keys(job.aspect_ratio_weights).length > 1
     ) ||
-    job.generations.some(
+    generations.some(
       (g) => Boolean(g.aspect_ratio) && g.aspect_ratio !== job.aspect_ratio
     )
 
@@ -163,15 +173,15 @@ export function RunScreen({
     const sim = computeDhashSimilarityPct(g.dhash, g.reference?.dhash)
     return sim !== null && sim >= 85
   }
-  const filteredGens = job.generations.filter((g) => {
+  const filteredGens = generations.filter((g) => {
     if (runFilter === "done") return Boolean(g.image_file)
     if (runFilter === "attention") return isAttention(g)
     if (runFilter === "waiting") return g.status === "planned" || g.status === "generating"
     return true
   })
-  const attentionCount = job.generations.filter(isAttention).length
-  const deckItems = job.generations.filter((g) => Boolean(g.image_file))
-  const hasAnyRef = job.generations.some((g) => Boolean(g.reference))
+  const attentionCount = generations.filter(isAttention).length
+  const deckItems = generations.filter((g) => Boolean(g.image_file))
+  const hasAnyRef = generations.some((g) => Boolean(g.reference))
 
   return (
     <div className="flex flex-col gap-5">
@@ -184,7 +194,7 @@ export function RunScreen({
             </h1>
             <StudioBadge
               tone={job.status === "failed" ? "rose" : "neutral"}
-              label={job.status.replace(/_/g, " ")}
+              label={(job.status || "planned").replace(/_/g, " ")}
               pulse={isRunning}
             />
           </div>
@@ -527,8 +537,9 @@ export function RunScreen({
                       <div className="flex items-center justify-between text-[10px] text-[#737373]">
                         <span>{log.stage}</span>
                         <span>
-                          {log.created_at.split("T")[1]?.slice(0, 8) ||
-                            log.created_at}
+                          {(log.created_at || "").split("T")[1]?.slice(0, 8) ||
+                            log.created_at ||
+                            ""}
                         </span>
                       </div>
                       <p
@@ -557,7 +568,7 @@ export function RunScreen({
         <div className="flex flex-wrap items-center gap-1">
           {(
             [
-              ["all", `Tất cả (${job.generations.length})`],
+              ["all", `Tất cả (${generations.length})`],
               ["done", `Đã có ảnh (${deckItems.length})`],
               ["attention", `Lỗi / Giống Ref (${attentionCount})`],
               ["waiting", `Đang chờ (${counts.planned + counts.generating})`],
@@ -655,7 +666,7 @@ export function RunScreen({
                       )}
                       <StudioBadge
                         tone={gen.status === "failed" ? "rose" : "neutral"}
-                        label={gen.status.replace("_", " ")}
+                        label={(gen.status || "planned").replace(/_/g, " ")}
                         pulse={gen.status === "generating"}
                       />
                     </div>
@@ -706,6 +717,24 @@ export function RunScreen({
                           alt={gen.title || gen.prompt_final}
                           loading="lazy"
                           decoding="async"
+                          onLoad={(e) => {
+                            e.currentTarget.dataset.retryCount = "0"
+                          }}
+                          onError={(e) => {
+                            const img = e.currentTarget
+                            const count = Number(img.dataset.retryCount || "0")
+                            if (count >= 2) return
+                            const nextCount = count + 1
+                            img.dataset.retryCount = String(nextCount)
+                            const baseUrl = getGenerationImageUrl(
+                              gen.id,
+                              gen.md5 || gen.image_file
+                            )
+                            const sep = baseUrl.includes("?") ? "&" : "?"
+                            window.setTimeout(() => {
+                              img.src = `${baseUrl}${sep}retry=${nextCount}`
+                            }, 450 * nextCount)
+                          }}
                           className={cn(
                             "h-full",
                             compareMode && gen.reference ? "w-1/2" : "w-full",
@@ -856,7 +885,7 @@ export function RunScreen({
       </div>
 
       <StudioPagination
-        totalItems={job.generations.length}
+        totalItems={filteredGens.length}
         pageSize={pageSize}
         pageIndex={pageIndex}
         onPageChange={setPageIndex}

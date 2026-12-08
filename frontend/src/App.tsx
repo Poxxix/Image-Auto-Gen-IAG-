@@ -53,28 +53,36 @@ import {
 } from "@/services/studioApi"
 
 function isSameJobSnapshot(prev: ImageSetJob, next: ImageSetJob): boolean {
+  const prevGens = prev.generations || []
+  const nextGens = next.generations || []
   if (
     prev.id !== next.id ||
     prev.updated_at !== next.updated_at ||
     prev.status !== next.status ||
     prev.current_step !== next.current_step ||
+    prev.error !== next.error ||
+    prev.active_cdp_slot !== next.active_cdp_slot ||
     prev.include_prompt_csv !== next.include_prompt_csv ||
     prev.metadata_export_mode !== next.metadata_export_mode ||
     prev.category !== next.category ||
     prev.primary_tag !== next.primary_tag ||
     prev.theme !== next.theme ||
-    prev.generations.length !== next.generations.length
+    prevGens.length !== nextGens.length
   ) {
     return false
   }
-  for (let i = 0; i < prev.generations.length; i++) {
-    const pg = prev.generations[i]
-    const ng = next.generations[i]
+  for (let i = 0; i < prevGens.length; i++) {
+    const pg = prevGens[i]
+    const ng = nextGens[i]
     if (
       !ng ||
       pg.id !== ng.id ||
       pg.updated_at !== ng.updated_at ||
       pg.status !== ng.status ||
+      pg.error !== ng.error ||
+      pg.title !== ng.title ||
+      pg.aspect_ratio !== ng.aspect_ratio ||
+      pg.duplicate_warning !== ng.duplicate_warning ||
       pg.is_peak !== ng.is_peak ||
       pg.is_locked !== ng.is_locked ||
       pg.image_file !== ng.image_file ||

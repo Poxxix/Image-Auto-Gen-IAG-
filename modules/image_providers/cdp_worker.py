@@ -12,11 +12,12 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
-import selectors
+import queue
 import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from typing import Any, Callable, Dict, Optional
 
@@ -31,7 +32,7 @@ from modules.image_providers.browser_cdp_provider import (
 
 def _emit(event_type: str, **payload: Any) -> None:
     msg = {"type": event_type, **payload}
-    sys.stdout.write(json.dumps(msg, ensure_ascii=False) + "\n")
+    sys.stdout.write(json.dumps(msg, ensure_ascii=True) + "\n")
     sys.stdout.flush()
 
 
@@ -55,6 +56,15 @@ def _terminate_process_group(proc: subprocess.Popen[bytes]) -> None:
                 pass
             except Exception:
                 pass
+    elif os.name == "nt" and proc.poll() is None:
+        try:
+            subprocess.run(
+                ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                capture_output=True,
+                timeout=4,
+            )
+        except Exception:
+            pass
 
     if proc.poll() is None:
         try:
@@ -93,6 +103,8 @@ def run_cdp_worker_task(
 
     env = dict(os.environ)
     env["PYTHONUNBUFFERED"] = "1"
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
 
     popen_kwargs: Dict[str, Any] = {
         "cwd": str(BASE_DIR),
@@ -102,6 +114,8 @@ def run_cdp_worker_task(
     }
     if os.name == "posix":
         popen_kwargs["start_new_session"] = True
+    elif os.name == "nt":
+        popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
 
     err_fh = open(err_path, "wb")
     try:
@@ -120,21 +134,39 @@ def run_cdp_worker_task(
         except Exception:
             pass
 
-    sel = selectors.DefaultSelector()
+    line_q: "queue.Queue[Optional[bytes]]" = queue.Queue()
     final_done: Optional[Dict[str, Any]] = None
     final_err: Optional[Dict[str, Any]] = None
-    stdout_buf = bytearray()
+
+    def _stdout_reader(pipe: Any) -> None:
+        try:
+            while True:
+                line_bytes = pipe.readline()
+                if not line_bytes:
+                    break
+                line_q.put(line_bytes)
+        except Exception:
+            pass
+        finally:
+            try:
+                pipe.close()
+            except Exception:
+                pass
+            line_q.put(None)
 
     try:
         assert proc.stdin is not None and proc.stdout is not None
-        proc.stdin.write((json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"))
+        proc.stdin.write((json.dumps(payload, ensure_ascii=True) + "\n").encode("utf-8"))
         proc.stdin.flush()
         proc.stdin.close()
 
-        out_fd = proc.stdout.fileno()
-        os.set_blocking(out_fd, False)
-        sel.register(out_fd, selectors.EVENT_READ)
-        out_registered = True
+        reader_thread = threading.Thread(
+            target=_stdout_reader,
+            args=(proc.stdout,),
+            name="CdpWorkerStdoutReader",
+            daemon=True,
+        )
+        reader_thread.start()
 
         start_ts = time.time()
         last_hb_ts = start_ts
@@ -168,34 +200,18 @@ def run_cdp_worker_task(
                 _terminate_process_group(proc)
                 raise RuntimeError("Turn aborted or deferred by operator.")
 
-            if out_registered:
-                events = sel.select(timeout=0.25)
-                for _key, _mask in events:
-                    try:
-                        chunk = os.read(out_fd, 8192)
-                    except BlockingIOError:
-                        chunk = b""
-                    if not chunk:
+            try:
+                item = line_q.get(timeout=0.25)
+                while True:
+                    if item is None:
                         eof = True
-                        if out_registered:
-                            try:
-                                sel.unregister(out_fd)
-                            except Exception:
-                                pass
-                            out_registered = False
-                        continue
-                    stdout_buf.extend(chunk)
-                    while b"\n" in stdout_buf:
-                        nl_idx = stdout_buf.index(b"\n")
-                        line_bytes = bytes(stdout_buf[:nl_idx])
-                        del stdout_buf[: nl_idx + 1]
-                        _handle_line(line_bytes)
-            else:
-                time.sleep(0.15)
-
-            if stdout_buf and eof:
-                _handle_line(bytes(stdout_buf))
-                stdout_buf.clear()
+                        break
+                    _handle_line(item)
+                    if final_done is not None or final_err is not None:
+                        break
+                    item = line_q.get_nowait()
+            except queue.Empty:
+                pass
 
             if final_done is not None or final_err is not None:
                 try:
@@ -246,10 +262,6 @@ def run_cdp_worker_task(
             f"CDP worker exited unexpectedly (code {proc.returncode}): {stderr_tail or 'no output'}"
         )
     finally:
-        try:
-            sel.close()
-        except Exception:
-            pass
         _terminate_process_group(proc)
         try:
             err_path.unlink(missing_ok=True)

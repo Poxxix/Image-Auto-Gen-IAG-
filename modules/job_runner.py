@@ -1012,40 +1012,67 @@ class JobRunner:
         )
         dhash_thresh = int(settings.get("dhash_warning_threshold") or 6)
 
-        saved_file = save_generated_image_atomically(
-            job=job,
-            index_num=idx,
-            raw_bytes=img_result["raw_bytes"],
-            preferred_format=preferred_fmt,
-            precomputed_info=img_result,
-        )
-        dup_warn = self._check_duplicate_against_completed(
-            job_id=job_id,
-            current_gen_id=gen_id,
-            md5=saved_file["md5"],
-            dhash=saved_file["dhash"],
-            threshold=dhash_thresh,
-        )
-        soft_ref_warn = str((img_result or {}).get("reference_similarity_warning") or "")
-        if soft_ref_warn:
-            db.log_activity(
-                f"Turn #{idx}: {soft_ref_warn}",
-                level="INFO",
-                stage="DIVERSITY",
-                job_id=job_id,
-                generation_id=gen_id,
+        try:
+            saved_file = save_generated_image_atomically(
+                job=job,
+                index_num=idx,
+                raw_bytes=img_result["raw_bytes"],
+                preferred_format=preferred_fmt,
+                precomputed_info=img_result,
             )
-            if not dup_warn:
-                dup_warn = soft_ref_warn
+            dup_warn = self._check_duplicate_against_completed(
+                job_id=job_id,
+                current_gen_id=gen_id,
+                md5=saved_file["md5"],
+                dhash=saved_file["dhash"],
+                threshold=dhash_thresh,
+            )
+            soft_ref_warn = str((img_result or {}).get("reference_similarity_warning") or "")
+            if soft_ref_warn:
+                db.log_activity(
+                    f"Turn #{idx}: {soft_ref_warn}",
+                    level="INFO",
+                    stage="DIVERSITY",
+                    job_id=job_id,
+                    generation_id=gen_id,
+                )
+                if not dup_warn:
+                    dup_warn = soft_ref_warn
 
-        export_mode = normalize_metadata_export_mode(
-            job.get("metadata_export_mode"), default="csv"
-        )
+            export_mode = normalize_metadata_export_mode(
+                job.get("metadata_export_mode"), default="csv"
+            )
 
-        if export_mode == "none":
+            if export_mode == "none":
+                gen = db.update_generation(
+                    gen_id,
+                    status="completed",
+                    image_file=saved_file["image_file"],
+                    image_path=saved_file["image_path"],
+                    sidecar_file=saved_file["sidecar_file"],
+                    caption_file=saved_file["caption_file"],
+                    mime_type=saved_file["mime_type"],
+                    width=saved_file["width"],
+                    height=saved_file["height"],
+                    file_size=saved_file["file_size"],
+                    md5=saved_file["md5"],
+                    dhash=saved_file["dhash"],
+                    duplicate_warning=dup_warn,
+                    error="",
+                    completed_at=now_iso(),
+                ) or gen
+                sync_generation_and_manifest(job_id, gen_id)
+                db.log_activity(
+                    f"Completed #{idx} -> {saved_file['image_file']} ({saved_file['width']}x{saved_file['height']}, image-only mode)",
+                    stage="EXPORT",
+                    job_id=job_id,
+                    generation_id=gen_id,
+                )
+                return True
+
             gen = db.update_generation(
                 gen_id,
-                status="completed",
+                status="metadata_pending",
                 image_file=saved_file["image_file"],
                 image_path=saved_file["image_path"],
                 sidecar_file=saved_file["sidecar_file"],
@@ -1058,34 +1085,30 @@ class JobRunner:
                 dhash=saved_file["dhash"],
                 duplicate_warning=dup_warn,
                 error="",
-                completed_at=now_iso(),
             ) or gen
             sync_generation_and_manifest(job_id, gen_id)
+        except Exception as save_exc:
+            latest_gen = db.get_generation(gen_id)
+            if not latest_gen or latest_gen.get("status") == "planned" or self._is_turn_skipped(gen_id):
+                return True
+            err_detail = f"Failed to save exported image after download: {save_exc}"
+            db.update_generation(gen_id, status="failed", error=err_detail)
+            db.update_job(
+                job_id,
+                current_step=f"[Slot #{slot_id}] Save failed for #{idx}: {save_exc}",
+            )
             db.log_activity(
-                f"Completed #{idx} -> {saved_file['image_file']} ({saved_file['width']}x{saved_file['height']}, image-only mode)",
+                f"Turn #{idx} downloaded image but failed to save to disk: {save_exc}",
+                level="ERROR",
                 stage="EXPORT",
                 job_id=job_id,
                 generation_id=gen_id,
             )
+            try:
+                sync_job_manifest(job_id, rewrite_all_sidecars=False)
+            except Exception:
+                pass
             return True
-
-        gen = db.update_generation(
-            gen_id,
-            status="metadata_pending",
-            image_file=saved_file["image_file"],
-            image_path=saved_file["image_path"],
-            sidecar_file=saved_file["sidecar_file"],
-            caption_file=saved_file["caption_file"],
-            mime_type=saved_file["mime_type"],
-            width=saved_file["width"],
-            height=saved_file["height"],
-            file_size=saved_file["file_size"],
-            md5=saved_file["md5"],
-            dhash=saved_file["dhash"],
-            duplicate_warning=dup_warn,
-            error="",
-        ) or gen
-        sync_generation_and_manifest(job_id, gen_id)
 
         inline_meta = img_result.get("inline_meta") if isinstance(img_result, dict) else None
         attempted_inline = metadata_req is not None

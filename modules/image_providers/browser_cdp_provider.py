@@ -463,12 +463,18 @@ def launch_chrome_slot(
     ]
 
     try:
-        subprocess.Popen(
-            cmd,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
-        )
+        popen_kw: Dict[str, Any] = {
+            "stdout": subprocess.DEVNULL,
+            "stderr": subprocess.DEVNULL,
+        }
+        if os.name == "nt":
+            popen_kw["creationflags"] = (
+                getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+                | getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+            )
+        else:
+            popen_kw["start_new_session"] = True
+        subprocess.Popen(cmd, **popen_kw)
         for _ in range(16):
             time.sleep(0.5)
             status = check_cdp_status(force=True, cdp_port=port, slot_id=slot_id)

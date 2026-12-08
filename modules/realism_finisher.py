@@ -17,7 +17,12 @@ def _encode_pil_image(
         save_kw: Dict[str, Any] = {"format": "JPEG", "quality": 95}
         if exif_bytes:
             save_kw["exif"] = exif_bytes
-        rgb.save(out_buf, **save_kw)
+        try:
+            rgb.save(out_buf, **save_kw)
+        except (ValueError, OSError):
+            out_buf = BytesIO()
+            save_kw.pop("exif", None)
+            rgb.save(out_buf, **save_kw)
     elif fmt == "PNG":
         rgba_or_rgb.save(out_buf, format="PNG")
     else:
@@ -25,7 +30,12 @@ def _encode_pil_image(
         save_kw_webp: Dict[str, Any] = {"format": "WEBP", "quality": 95}
         if exif_bytes:
             save_kw_webp["exif"] = exif_bytes
-        im_out.save(out_buf, **save_kw_webp)
+        try:
+            im_out.save(out_buf, **save_kw_webp)
+        except (ValueError, OSError):
+            out_buf = BytesIO()
+            save_kw_webp.pop("exif", None)
+            im_out.save(out_buf, **save_kw_webp)
     return out_buf.getvalue()
 
 

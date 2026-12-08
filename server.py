@@ -1,5 +1,6 @@
 from contextlib import asynccontextmanager
 from pathlib import Path
+import re
 import shutil
 from typing import Any, Dict, List, Optional
 
@@ -656,9 +657,10 @@ def api_create_job(req: CreateJobRequest) -> Dict[str, Any]:
         )
 
     settings = db.get_settings(include_secrets=True)
+    explicit_root = bool(req.export_root_dir and req.export_root_dir.strip())
     raw_root = (
         req.export_root_dir.strip()
-        if req.export_root_dir and req.export_root_dir.strip()
+        if explicit_root
         else str(settings.get("export_root_dir") or EXPORTS_DIR)
     )
     try:
@@ -666,13 +668,28 @@ def api_create_job(req: CreateJobRequest) -> Dict[str, Any]:
         if not resolved_root.exists():
             resolved_root.mkdir(parents=True, exist_ok=True)
         export_root = str(resolved_root)
+    except (PermissionError, OSError) as exc:
+        if explicit_root:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Invalid export folder path '{raw_root}': {exc}",
+            )
+        EXPORTS_DIR.mkdir(parents=True, exist_ok=True)
+        export_root = str(EXPORTS_DIR)
+        logger.warning(
+            "Default export_root_dir '%s' not writable (%s); falling back to '%s'.",
+            raw_root,
+            exc,
+            export_root,
+        )
+        db.update_settings({"export_root_dir": export_root})
     except Exception as exc:
         raise HTTPException(
             status_code=400,
             detail=f"Invalid export folder path '{raw_root}': {exc}",
         )
 
-    if req.export_root_dir and req.export_root_dir.strip():
+    if explicit_root:
         db.update_settings({"export_root_dir": export_root})
 
     settings_snapshot = db.get_settings(include_secrets=False)
@@ -1743,21 +1760,48 @@ def api_edit_generation_image(
 # =============================================================================
 # Export, Image Serving, Sidecar JSON, Caption TXT, Manifest & ZIP Endpoints
 # =============================================================================
+def _safe_header_filename(name: str, fallback: str = "download") -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9._-]", "_", (name or "").strip())
+    return cleaned.strip("_") or fallback
+
+
 @app.get("/api/generations/{gen_id}/image")
 def api_get_generation_image(
     gen_id: int,
     download: bool = Query(default=False),
 ):
     gen = db.get_generation(gen_id)
-    if not gen or not gen.get("image_path"):
+    if not gen or (not gen.get("image_path") and not gen.get("image_file")):
         raise HTTPException(status_code=404, detail="Generated image not found.")
-    img_path = Path(gen["image_path"])
-    if not img_path.exists():
-        raise HTTPException(status_code=404, detail="Image file missing on disk.")
+
+    img_path = Path(gen["image_path"]) if gen.get("image_path") else None
+    if not img_path or not img_path.exists():
+        img_file = str(gen.get("image_file") or "").strip()
+        resolved_path: Optional[Path] = None
+        if img_file and gen.get("job_id"):
+            job = db.get_job(int(gen["job_id"]))
+            if job:
+                job_export_dir = Path(str(job.get("export_dir") or ""))
+                candidates = [
+                    job_export_dir / img_file,
+                    EXPORTS_DIR / (job_export_dir.name or str(job.get("slug") or "")) / img_file,
+                ]
+                for cand in candidates:
+                    if cand.exists() and cand.is_file():
+                        resolved_path = cand
+                        break
+        if resolved_path is None:
+            raise HTTPException(status_code=404, detail="Image file missing on disk.")
+        img_path = resolved_path
+        try:
+            db.update_generation(gen_id, image_path=str(img_path))
+        except Exception:
+            pass
 
     headers = {}
     if download:
-        headers["Content-Disposition"] = f'attachment; filename="{img_path.name}"'
+        safe_name = _safe_header_filename(img_path.name, fallback=f"image-{gen_id}.png")
+        headers["Content-Disposition"] = f'attachment; filename="{safe_name}"'
     else:
         headers["Cache-Control"] = "public, max-age=86400"
     return FileResponse(
@@ -1773,10 +1817,11 @@ def api_download_job_csv(job_id: int):
         csv_bytes, csv_filename = get_or_build_job_csv_bytes(job_id)
     except ValueError as verr:
         raise HTTPException(status_code=404, detail=str(verr))
+    safe_csv_name = _safe_header_filename(csv_filename, fallback="pin-import.csv")
     return Response(
         content=csv_bytes,
         media_type="text/csv; charset=utf-8",
-        headers={"Content-Disposition": f'attachment; filename="{csv_filename}"'},
+        headers={"Content-Disposition": f'attachment; filename="{safe_csv_name}"'},
     )
 
 

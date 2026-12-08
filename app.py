@@ -38,6 +38,37 @@ def _terminate_stale_servers(start_port: int = 8000, end_port: int = 8015) -> No
     """
     my_pid = os.getpid()
     try:
+        if os.name == "nt":
+            out = subprocess.run(
+                [
+                    "powershell",
+                    "-NoProfile",
+                    "-Command",
+                    f"Get-NetTCPConnection -LocalPort {start_port}..{end_port} -State Listen -ErrorAction SilentlyContinue | Select-Object -ExpandProperty OwningProcess",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            pids = {
+                int(line.strip())
+                for line in out.stdout.splitlines()
+                if line.strip().isdigit() and int(line.strip()) != my_pid and int(line.strip()) > 0
+            }
+            for pid in pids:
+                try:
+                    print(f"• Stopping previous server instance (PID {pid})...")
+                    subprocess.run(
+                        ["taskkill", "/PID", str(pid), "/T", "/F"],
+                        capture_output=True,
+                        timeout=4,
+                    )
+                except Exception:
+                    pass
+            if pids:
+                time.sleep(0.3)
+            return
+
         out = subprocess.run(
             ["lsof", "-t", f"-iTCP:{start_port}-{end_port}", "-sTCP:LISTEN"],
             capture_output=True,
