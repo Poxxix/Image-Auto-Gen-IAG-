@@ -611,6 +611,7 @@ export function App() {
       description?: string
       alt_text?: string
       hashtags?: string
+      aspect_ratio?: string
       variation_axes?: TurnVariationAxes
     }
   ) => {
@@ -1007,7 +1008,7 @@ export function App() {
           defaultCaptionPrompt={
             status?.default_caption_prompt || DEFAULT_CAPTION_PROMPT_FALLBACK
           }
-          aspectRatios={status?.aspect_ratios || ["1:1", "4:5", "9:16", "16:9", "3:2"]}
+          aspectRatios={status?.aspect_ratios || ["1:1", "4:5", "2:3", "9:16", "16:9", "3:2"]}
           metadataLanguages={
             status?.metadata_languages || ["English", "Vietnamese"]
           }
@@ -1127,7 +1128,7 @@ export function App() {
           cdp={status?.cdp || null}
           cdpSlots={status?.cdp_slots || []}
           picassyCategories={status?.picassy_categories || []}
-          aspectRatios={status?.aspect_ratios || ["1:1", "4:5", "9:16", "16:9", "3:2"]}
+          aspectRatios={status?.aspect_ratios || ["1:1", "4:5", "2:3", "9:16", "16:9", "3:2"]}
           metadataLanguages={
             status?.metadata_languages || ["English", "Vietnamese"]
           }

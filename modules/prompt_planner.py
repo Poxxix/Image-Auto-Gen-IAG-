@@ -8,6 +8,7 @@ import requests
 
 from config import (
     AI_ENGINES,
+    ASPECT_RATIOS,
     CDP_ENDPOINT,
     DEFAULT_REFERENCE_PROFILES,
     DEFAULT_SUBJECT_FOCUS_WEIGHTS,
@@ -15,6 +16,7 @@ from config import (
     STUDIO_PRESETS,
     get_effective_reference_profiles,
     get_recommended_realism_mode_for_category,
+    normalize_aspect_ratio_weights,
     normalize_carrier_override,
     normalize_realism_mode,
     normalize_reference_strength,
@@ -867,6 +869,72 @@ def build_focus_tier_schedule(
     return schedule
 
 
+def compute_aspect_ratio_quotas(
+    count: int,
+    fallback_ratio: str = "1:1",
+    weights: Any = None,
+) -> Dict[str, int]:
+    """Computes exact integer shot counts across active ratios summing strictly to `count`."""
+    n = max(0, int(count))
+    fb = fallback_ratio if fallback_ratio in ASPECT_RATIOS else "1:1"
+    norm_w = normalize_aspect_ratio_weights(weights)
+    if not norm_w:
+        return {fb: n}
+    active = list(norm_w.keys())
+    exact = {k: (norm_w[k] * n) / 100.0 for k in active}
+    floored = {k: int(exact[k]) for k in active}
+    rem = n - sum(floored.values())
+    if rem > 0:
+        ranked = sorted(active, key=lambda k: (exact[k] - floored[k], norm_w[k]), reverse=True)
+        for i in range(rem):
+            floored[ranked[i % len(ranked)]] += 1
+    return floored
+
+
+def build_aspect_ratio_schedule(
+    count: int,
+    fallback_ratio: str = "1:1",
+    weights: Any = None,
+    start_index: int = 1,
+) -> List[str]:
+    """
+    Produces a smoothly interleaved per-turn schedule of aspect ratios using proportional
+    Bresenham error-diffusion so exact `%` quotas hold without clumping ratios together.
+    """
+    n = max(0, int(count))
+    if n == 0:
+        return []
+    fb = fallback_ratio if fallback_ratio in ASPECT_RATIOS else "1:1"
+    norm_w = normalize_aspect_ratio_weights(weights)
+    if not norm_w:
+        return [fb] * n
+    if len(norm_w) == 1:
+        only_ratio = next(iter(norm_w.keys()))
+        return [only_ratio] * n
+    if n == 1:
+        cycle20 = build_aspect_ratio_schedule(20, fb, norm_w, start_index=1)
+        return [cycle20[(max(1, int(start_index)) - 1) % len(cycle20)]]
+
+    quotas = compute_aspect_ratio_quotas(n, fb, norm_w)
+    active = [k for k in norm_w.keys() if quotas.get(k, 0) > 0]
+    active.sort(key=lambda k: (-quotas[k], -norm_w[k]))
+
+    placed = {k: 0 for k in active}
+    schedule: List[str] = []
+    for i in range(n):
+        best_k = max(
+            active,
+            key=lambda k: (
+                ((quotas[k] * (i + 1)) / float(n)) - placed[k],
+                quotas[k] - placed[k],
+                norm_w[k],
+            ),
+        )
+        schedule.append(best_k)
+        placed[best_k] += 1
+    return schedule
+
+
 def _build_subject_focus_clause(
     theme: str,
     category: str = "",
@@ -932,6 +1000,7 @@ def compose_prompt_from_axes(
     ratio_labels = {
         "1:1": "1:1 square",
         "4:5": "4:5 vertical portrait",
+        "2:3": "2:3 vertical Pinterest pin portrait",
         "9:16": "9:16 vertical full-screen",
         "16:9": "16:9 widescreen",
         "3:2": "3:2 landscape",
@@ -1138,13 +1207,14 @@ def compose_prompt_from_axes(
     if physics_clause:
         segments.append(physics_clause)
 
+    format_label = f"strictly compose in {ratio_desc} framing" if has_reference else ratio_desc
     if eff_realism == "real_world":
         segments.append(
-            f"Format: {ratio_desc} (#{variation_number}); authentic unretouched capture, no text, borders, or watermarks."
+            f"Format: {format_label} (#{variation_number}); authentic unretouched capture, no text, borders, or watermarks."
         )
     else:
         segments.append(
-            f"Format: {ratio_desc} (#{variation_number}); pure visual only, no text, borders, or watermarks."
+            f"Format: {format_label} (#{variation_number}); pure visual only, no text, borders, or watermarks."
         )
     return " ".join(segments)
 
@@ -1206,6 +1276,7 @@ def plan_job_variations(
     realism_mode: Optional[str] = None,
     subject_focus: str = "balanced",
     subject_focus_weights: Optional[Dict[str, Any]] = None,
+    aspect_ratio_weights: Optional[Dict[str, Any]] = None,
 ) -> List[Dict[str, Any]]:
     """
     Plans `count` distinct turns starting at `start_index` (scales cleanly from 1 to 1000+):
@@ -1261,11 +1332,18 @@ def plan_job_variations(
         weights=subject_focus_weights,
         start_index=start_index,
     )
+    ratio_schedule = build_aspect_ratio_schedule(
+        count=count,
+        fallback_ratio=aspect_ratio,
+        weights=aspect_ratio_weights,
+        start_index=start_index,
+    )
 
     for offset in range(count):
         idx = start_index + offset  # 1-based index in the job
         zero_idx = idx - 1
         turn_focus_tier = tier_schedule[offset] if offset < len(tier_schedule) else "balanced"
+        turn_ratio = ratio_schedule[offset] if offset < len(ratio_schedule) else aspect_ratio
 
         # Determine reference_id for this turn
         ref_id: Optional[int] = None
@@ -1289,16 +1367,15 @@ def plan_job_variations(
         while True:
             step = zero_idx + attempt + reuse_shift
             # Spread across enabled pools using prime offsets so 100-1000 turns explore full Cartesian space
-            a_idx = step % len(angles)
-            c_idx = (step // max(1, len(angles)) + step * 2 + 1 + attempt) % len(comps)
-            l_idx = (step // max(1, len(angles) * len(comps)) + step * 3 + 2 + attempt * 2) % len(lights)
-            m_idx = (step * 5 + 3 + attempt * 3 + (step // max(1, len(lights)))) % len(atmos)
-
+            n_angles = len(angles)
+            n_comps = len(comps)
+            n_lights = len(lights)
+            n_atmos = len(atmos)
             turn_axes: Dict[str, Any] = {
-                "camera_angle": angles[a_idx] if enabled_axes.get("camera_angles", True) else "",
-                "composition": comps[c_idx] if enabled_axes.get("compositions", True) else "",
-                "lighting": lights[l_idx] if enabled_axes.get("lighting", True) else "",
-                "atmosphere": atmos[m_idx] if enabled_axes.get("atmospheres", True) else "",
+                "camera_angle": angles[step % n_angles] if (enabled_axes.get("camera_angles", True) and n_angles > 0) else "",
+                "composition": comps[(step // max(1, n_angles) + step * 2 + 1 + attempt) % n_comps] if (enabled_axes.get("compositions", True) and n_comps > 0) else "",
+                "lighting": lights[(step // max(1, n_angles * max(1, n_comps)) + step * 3 + 2 + attempt * 2) % n_lights] if (enabled_axes.get("lighting", True) and n_lights > 0) else "",
+                "atmosphere": atmos[(step * 5 + 3 + attempt * 3 + (step // max(1, n_lights))) % n_atmos] if (enabled_axes.get("atmospheres", True) and n_atmos > 0) else "",
             }
             if enabled_axes.get("custom_axis", False) and custom_pool:
                 x_idx = (step * 7 + attempt + cycle_tier) % len(custom_pool)
@@ -1323,7 +1400,7 @@ def plan_job_variations(
             prompt_final = compose_prompt_from_axes(
                 theme=theme,
                 base_prompt=base_prompt,
-                aspect_ratio=aspect_ratio,
+                aspect_ratio=turn_ratio,
                 fixed_elements=resolved_fixed,
                 turn_axes=turn_axes,
                 has_reference=(ref_id is not None),
@@ -1344,6 +1421,7 @@ def plan_job_variations(
                 break
             attempt += 1
 
+        turn_axes["aspect_ratio"] = turn_ratio
         planned_turns.append(
             {
                 "index_num": idx,
@@ -1351,6 +1429,7 @@ def plan_job_variations(
                 "reference_id": ref_id,
                 "fixed_elements": resolved_fixed,
                 "variation_axes": turn_axes,
+                "aspect_ratio": turn_ratio,
                 "model": model,
                 "is_locked": False,
                 "status": "planned",
@@ -1394,10 +1473,10 @@ def mutate_generation_variation(
     for shift in range(1, 24):
         step = idx + shift * 3
         new_axes: Dict[str, Any] = {
-            "camera_angle": angles[step % len(angles)] if enabled_axes.get("camera_angles", True) else "",
-            "composition": comps[(step + shift * 2) % len(comps)] if enabled_axes.get("compositions", True) else "",
-            "lighting": lights[(step + shift * 5) % len(lights)] if enabled_axes.get("lighting", True) else "",
-            "atmosphere": atmos[(step + shift * 7) % len(atmos)] if enabled_axes.get("atmospheres", True) else "",
+            "camera_angle": angles[step % len(angles)] if (enabled_axes.get("camera_angles", True) and angles) else "",
+            "composition": comps[(step + shift * 2) % len(comps)] if (enabled_axes.get("compositions", True) and comps) else "",
+            "lighting": lights[(step + shift * 5) % len(lights)] if (enabled_axes.get("lighting", True) and lights) else "",
+            "atmosphere": atmos[(step + shift * 7) % len(atmos)] if (enabled_axes.get("atmospheres", True) and atmos) else "",
         }
         if enabled_axes.get("custom_axis", False) and custom_pool:
             new_axes["custom_axis"] = custom_pool[(step + shift * 11) % len(custom_pool)]
@@ -1419,11 +1498,18 @@ def mutate_generation_variation(
 
         if new_axes == current_axes and shift < 12:
             continue
+        eff_ratio = str(
+            generation.get("aspect_ratio")
+            or current_axes.get("aspect_ratio")
+            or job.get("aspect_ratio")
+            or "1:1"
+        )
+        new_axes["aspect_ratio"] = eff_ratio
         nuance = MICRO_VARIATION_NUANCES[shift % len(MICRO_VARIATION_NUANCES)] if shift >= 6 else ""
         new_prompt = compose_prompt_from_axes(
             theme=job["theme"],
             base_prompt=job.get("base_prompt") or "",
-            aspect_ratio=job.get("aspect_ratio") or "1:1",
+            aspect_ratio=eff_ratio,
             fixed_elements=resolved_fixed,
             turn_axes=new_axes,
             has_reference=bool(ref_id),
@@ -1765,7 +1851,7 @@ def parse_external_axes_import(text: str) -> Optional[Dict[str, Any]]:
                 out["theme"] = str(parsed["theme"]).strip()
             if parsed.get("base_prompt"):
                 out["base_prompt"] = clean_fn(parsed["base_prompt"])
-            if parsed.get("aspect_ratio") and str(parsed["aspect_ratio"]).strip() in ("1:1", "4:5", "9:16", "16:9", "3:2"):
+            if parsed.get("aspect_ratio") and str(parsed["aspect_ratio"]).strip() in ASPECT_RATIOS:
                 out["aspect_ratio"] = str(parsed["aspect_ratio"]).strip()
             if parsed.get("reference_strength"):
                 out["reference_strength"] = normalize_reference_strength(

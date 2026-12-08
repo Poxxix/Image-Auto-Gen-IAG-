@@ -27,11 +27,14 @@ def generate_image_via_gemini_api(
 
     # Try Gemini 2.0 Flash image generation / Imagen 3 endpoint
     url = f"https://generativelanguage.googleapis.com/v1beta/models/imagen-3.0-generate-002:predict?key={api_key}"
+    gemini_ratio = aspect_ratio
+    if gemini_ratio in ("4:5", "2:3"):
+        gemini_ratio = "3:4"
     payload = {
         "instances": [{"prompt": prompt_final}],
         "parameters": {
             "sampleCount": 1,
-            "aspectRatio": aspect_ratio if aspect_ratio in ("1:1", "4:3", "3:4", "16:9", "9:16") else "1:1",
+            "aspectRatio": gemini_ratio if gemini_ratio in ("1:1", "4:3", "3:4", "16:9", "9:16") else "1:1",
         },
     }
     resp = requests.post(url, json=payload, timeout=90)
@@ -70,6 +73,7 @@ def generate_image_via_openai_api(
     size_map = {
         "1:1": "1024x1024",
         "4:5": "1024x1536",
+        "2:3": "1024x1536",
         "9:16": "1024x1536",
         "16:9": "1536x1024",
         "3:2": "1536x1024",

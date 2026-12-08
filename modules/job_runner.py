@@ -289,10 +289,16 @@ class JobRunner:
             else:
                 turn_axes = dict(gen.get("variation_axes") or {})
                 job_va = job.get("variation_axes") or {}
+                shot_ratio = str(
+                    gen.get("aspect_ratio")
+                    or turn_axes.get("aspect_ratio")
+                    or job.get("aspect_ratio")
+                    or "1:1"
+                )
                 updates["prompt_final"] = compose_prompt_from_axes(
                     theme=job["theme"],
                     base_prompt=job.get("base_prompt") or "",
-                    aspect_ratio=job.get("aspect_ratio") or "1:1",
+                    aspect_ratio=shot_ratio,
                     fixed_elements=gen.get("fixed_elements") or (job.get("fixed_elements") or {}),
                     turn_axes=turn_axes,
                     has_reference=bool(eff_ref_id),
@@ -571,6 +577,7 @@ class JobRunner:
             realism_mode=job.get("realism_mode"),
             subject_focus=str(job.get("subject_focus") or "balanced"),
             subject_focus_weights=job.get("subject_focus_weights"),
+            aspect_ratio_weights=job.get("aspect_ratio_weights"),
         )
         db.create_generations_bulk(job_id, new_turns)
         db.log_activity(
@@ -773,12 +780,18 @@ class JobRunner:
         soft_sim_accept = prev_sim_fails >= 1
 
         active_prompt = gen["prompt_final"]
+        active_ratio = str(
+            gen.get("aspect_ratio")
+            or (gen.get("variation_axes") or {}).get("aspect_ratio")
+            or job.get("aspect_ratio")
+            or "1:1"
+        )
         active_ref_path = None if drop_ref_now else ref_path
         if drop_ref_now and ref_path:
             active_prompt = compose_prompt_from_axes(
                 theme=job["theme"],
                 base_prompt=job.get("base_prompt") or "",
-                aspect_ratio=job.get("aspect_ratio") or "1:1",
+                aspect_ratio=active_ratio,
                 fixed_elements=gen.get("fixed_elements") or (job.get("fixed_elements") or {}),
                 turn_axes=gen.get("variation_axes") or {},
                 has_reference=False,
@@ -831,7 +844,7 @@ class JobRunner:
             img_result = generate_image_for_turn(
                 model_id=model_id,
                 prompt_final=active_prompt,
-                aspect_ratio=job.get("aspect_ratio") or "1:1",
+                aspect_ratio=active_ratio,
                 reference_path=active_ref_path,
                 log_fn=_log,
                 should_abort=lambda: self._should_abort_turn(job_id, gen_id),

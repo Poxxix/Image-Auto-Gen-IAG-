@@ -17,6 +17,7 @@ from config import (
     SENSITIVE_SETTING_KEYS,
     format_picassy_keyword,
     get_recommended_realism_mode_for_category,
+    normalize_aspect_ratio_weights,
     normalize_carrier_override,
     normalize_cdp_slots,
     normalize_export_image_format,
@@ -71,6 +72,7 @@ SCHEMA: Dict[str, str] = {
             session_cap INTEGER DEFAULT 20,
             cycle_references INTEGER DEFAULT 1,
             aspect_ratio TEXT DEFAULT '1:1',
+            aspect_ratio_weights_json TEXT DEFAULT '{}',
             metadata_language TEXT DEFAULT 'English',
             metadata_export_mode TEXT DEFAULT 'csv',
             include_prompt_csv INTEGER,
@@ -108,6 +110,7 @@ SCHEMA: Dict[str, str] = {
             reference_id INTEGER,
             is_locked INTEGER DEFAULT 0,
             is_peak INTEGER DEFAULT 0,
+            aspect_ratio TEXT DEFAULT '',
             model TEXT DEFAULT '',
             status TEXT DEFAULT 'planned',
             title TEXT DEFAULT '',
@@ -581,6 +584,7 @@ class DatabaseManager:
         data = dict(row)
         data["is_locked"] = bool(data.get("is_locked"))
         data["is_peak"] = bool(data.get("is_peak"))
+        data["aspect_ratio"] = str(data.get("aspect_ratio") or "")
         data["caption"] = data.get("caption") or ""
         data["alt_text"] = data.get("alt_text") or ""
         data["hashtags"] = data.get("hashtags") or ""
@@ -614,6 +618,7 @@ class DatabaseManager:
         fixed_elements: Optional[Dict[str, Any]] = None,
         variation_axes: Optional[Dict[str, Any]] = None,
         is_locked: bool = False,
+        aspect_ratio: str = "",
         status: str = "planned",
     ) -> Dict[str, Any]:
         ts = now_iso()
@@ -622,9 +627,9 @@ class DatabaseManager:
                 """
                 INSERT INTO generations (
                     job_id, index_num, prompt_final, fixed_elements_json,
-                    variation_axes_json, reference_id, is_locked, model,
+                    variation_axes_json, reference_id, is_locked, aspect_ratio, model,
                     status, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     job_id,
@@ -634,6 +639,7 @@ class DatabaseManager:
                     json.dumps(variation_axes or {}, ensure_ascii=False),
                     reference_id,
                     1 if is_locked else 0,
+                    str(aspect_ratio or ""),
                     model,
                     status,
                     ts,
@@ -661,6 +667,7 @@ class DatabaseManager:
                 json.dumps(t.get("variation_axes") or {}, ensure_ascii=False),
                 t.get("reference_id"),
                 1 if t.get("is_locked") else 0,
+                str(t.get("aspect_ratio") or ""),
                 str(t.get("model") or "chrome-cdp/gemini"),
                 str(t.get("status") or "planned"),
                 ts,
@@ -673,9 +680,9 @@ class DatabaseManager:
                 """
                 INSERT INTO generations (
                     job_id, index_num, prompt_final, fixed_elements_json,
-                    variation_axes_json, reference_id, is_locked, model,
+                    variation_axes_json, reference_id, is_locked, aspect_ratio, model,
                     status, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 rows,
             )
@@ -810,6 +817,7 @@ class DatabaseManager:
             "index_num",
             "prompt_final",
             "reference_id",
+            "aspect_ratio",
             "model",
             "status",
             "title",
@@ -1073,6 +1081,9 @@ class DatabaseManager:
         data["subject_focus_weights"] = normalize_subject_focus_weights(
             data.get("subject_focus_weights_json")
         )
+        data["aspect_ratio_weights"] = normalize_aspect_ratio_weights(
+            data.get("aspect_ratio_weights_json")
+        )
         data["preferred_cdp_slot"] = int(data.get("preferred_cdp_slot") or 0)
         data["active_cdp_slot"] = int(data.get("active_cdp_slot") or 0)
         data["caption_prompt"] = data.get("caption_prompt") or ""
@@ -1146,6 +1157,7 @@ class DatabaseManager:
         session_cap: int = 20,
         cycle_references: bool = True,
         aspect_ratio: str = "1:1",
+        aspect_ratio_weights: Optional[Dict[str, Any]] = None,
         metadata_language: str = "English",
         metadata_export_mode: str = "csv",
         include_prompt_csv: Optional[bool] = None,
@@ -1198,6 +1210,7 @@ class DatabaseManager:
         )
         clean_subject_focus = normalize_subject_focus(subject_focus, default="balanced")
         clean_focus_weights = normalize_subject_focus_weights(subject_focus_weights)
+        clean_ratio_weights = normalize_aspect_ratio_weights(aspect_ratio_weights)
 
         now = now_iso()
         with self._conn() as conn:
@@ -1207,14 +1220,14 @@ class DatabaseManager:
                     theme, slug, base_prompt, reference_mode, reference_strength, carrier_override, realism_mode,
                     subject_focus, subject_focus_weights_json, run_mode,
                     target_count, batch_size, session_cap, cycle_references,
-                    aspect_ratio, metadata_language, metadata_export_mode, include_prompt_csv,
+                    aspect_ratio, aspect_ratio_weights_json, metadata_language, metadata_export_mode, include_prompt_csv,
                     export_image_format, primary_tag, category, filename_style,
                     preferred_cdp_slot, active_cdp_slot,
                     caption_prompt, use_ai_caption_prompt, optimize_prompt_english,
                     model, export_dir, preset_id, fixed_elements_json,
                     variation_axes_json, reference_ids_json, status,
                     current_step, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     clean_theme,
@@ -1232,6 +1245,7 @@ class DatabaseManager:
                     int(session_cap),
                     1 if cycle_references else 0,
                     aspect_ratio,
+                    json.dumps(clean_ratio_weights),
                     metadata_language,
                     clean_mode,
                     1 if clean_inc_prompt else 0,
@@ -1443,6 +1457,10 @@ class DatabaseManager:
         if "subject_focus_weights" in fields and fields["subject_focus_weights"] is not None:
             updates["subject_focus_weights_json"] = json.dumps(
                 normalize_subject_focus_weights(fields["subject_focus_weights"])
+            )
+        if "aspect_ratio_weights" in fields and fields["aspect_ratio_weights"] is not None:
+            updates["aspect_ratio_weights_json"] = json.dumps(
+                normalize_aspect_ratio_weights(fields["aspect_ratio_weights"])
             )
         if "preferred_cdp_slot" in updates:
             val = int(updates["preferred_cdp_slot"] or 0)

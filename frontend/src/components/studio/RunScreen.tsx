@@ -141,14 +141,22 @@ export function RunScreen({
     job.generations.find((g) => g.status === "planned") ||
     null
 
-  const aspectClass =
-    job.aspect_ratio === "9:16"
-      ? "aspect-[9/16]"
-      : job.aspect_ratio === "4:5"
-        ? "aspect-[4/5]"
-        : job.aspect_ratio === "16:9" || job.aspect_ratio === "3:2"
-          ? "aspect-video"
-          : "aspect-square"
+  const getAspectClass = (ratio?: string) => {
+    const r = ratio || job.aspect_ratio || "1:1"
+    if (r === "9:16") return "aspect-[9/16]"
+    if (r === "2:3") return "aspect-[2/3]"
+    if (r === "4:5") return "aspect-[4/5]"
+    if (r === "16:9" || r === "3:2") return "aspect-video"
+    return "aspect-square"
+  }
+  const hasMultiRatio =
+    Boolean(
+      job.aspect_ratio_weights &&
+        Object.keys(job.aspect_ratio_weights).length > 1
+    ) ||
+    job.generations.some(
+      (g) => Boolean(g.aspect_ratio) && g.aspect_ratio !== job.aspect_ratio
+    )
 
   const isAttention = (g: GenerationItem) => {
     if (g.status === "failed" || g.duplicate_warning) return true
@@ -640,6 +648,11 @@ export function RunScreen({
                       <span className="font-mono-tech text-xs font-semibold text-[#F5F5F5]">
                         #{String(gen.index_num).padStart(2, "0")}
                       </span>
+                      {hasMultiRatio && (
+                        <span className="rounded border border-[#2E2E2E] bg-[#171717] px-1.5 py-0.5 font-mono-tech text-[10px] text-[#A3A3A3]">
+                          {gen.aspect_ratio || job.aspect_ratio}
+                        </span>
+                      )}
                       <StudioBadge
                         tone={gen.status === "failed" ? "rose" : "neutral"}
                         label={gen.status.replace("_", " ")}
@@ -664,7 +677,7 @@ export function RunScreen({
                   <div
                     className={cn(
                       "mt-3 relative w-full max-h-[320px] overflow-hidden rounded-md border border-[#2E2E2E] bg-[#121212]",
-                      aspectClass
+                      getAspectClass(gen.aspect_ratio)
                     )}
                   >
                     {hasImage ? (

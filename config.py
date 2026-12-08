@@ -664,10 +664,59 @@ def split_api_keys(raw_value: Optional[str]) -> List[str]:
 ASPECT_RATIOS: Dict[str, Tuple[int, int]] = {
     "1:1": (1080, 1080),
     "4:5": (1080, 1350),
+    "2:3": (1000, 1500),
     "9:16": (1080, 1920),
     "16:9": (1920, 1080),
     "3:2": (1620, 1080),
 }
+
+
+def normalize_aspect_ratio_weights(
+    raw_weights: Any,
+    allowed_ratios: Optional[List[str]] = None,
+) -> Dict[str, int]:
+    """
+    Normalizes percentage weights for multi-aspect-ratio rotation across valid keys in `ASPECT_RATIOS`
+    (optionally filtered by `allowed_ratios`) so positive integers sum strictly to `100`.
+    Returns `{}` when no valid positive entries exist (meaning single-ratio mode using `job.aspect_ratio`).
+    """
+    if isinstance(raw_weights, str):
+        try:
+            import json as _json
+            raw_weights = _json.loads(raw_weights)
+        except Exception:
+            raw_weights = None
+    if not isinstance(raw_weights, dict):
+        return {}
+
+    valid_keys = [
+        k for k in ASPECT_RATIOS.keys()
+        if allowed_ratios is None or k in allowed_ratios
+    ]
+    vals: Dict[str, float] = {}
+    for k in valid_keys:
+        if k not in raw_weights:
+            continue
+        try:
+            v = float(raw_weights.get(k, 0.0))
+        except Exception:
+            v = 0.0
+        if v > 0.0:
+            vals[k] = v
+
+    total = sum(vals.values())
+    if total <= 0.0:
+        return {}
+
+    active_keys = [k for k in valid_keys if k in vals]
+    exact = {k: (vals[k] * 100.0) / total for k in active_keys}
+    floored = {k: int(exact[k]) for k in active_keys}
+    remainder = 100 - sum(floored.values())
+    if remainder > 0:
+        ranked = sorted(active_keys, key=lambda k: (exact[k] - floored[k], exact[k]), reverse=True)
+        for i in range(remainder):
+            floored[ranked[i % len(ranked)]] += 1
+    return {k: v for k, v in floored.items() if v > 0}
 
 # Supported Metadata Languages (Title & Description)
 METADATA_LANGUAGES: List[str] = [
@@ -1023,7 +1072,7 @@ PROVIDER_MODELS: Dict[str, Dict[str, Any]] = {
         "mode": "browser_cdp",
         "supports_reference_image": True,
         "max_reference_images_per_turn": 1,
-        "supported_aspect_ratios": ["1:1", "4:5", "9:16", "16:9", "3:2"],
+        "supported_aspect_ratios": ["1:1", "4:5", "2:3", "9:16", "16:9", "3:2"],
         "supported_formats": ["original", "png", "jpg", "webp"],
         "max_concurrency": 1,
         "rate_limit_note": "Sequential browser session (1 image/turn) · Requires signed-in Gemini tab on :9222",
@@ -1037,7 +1086,7 @@ PROVIDER_MODELS: Dict[str, Dict[str, Any]] = {
         "mode": "browser_cdp",
         "supports_reference_image": True,
         "max_reference_images_per_turn": 1,
-        "supported_aspect_ratios": ["1:1", "4:5", "9:16", "16:9", "3:2"],
+        "supported_aspect_ratios": ["1:1", "4:5", "2:3", "9:16", "16:9", "3:2"],
         "supported_formats": ["original", "png", "jpg", "webp"],
         "max_concurrency": 1,
         "rate_limit_note": "Sequential browser session · Subject to ChatGPT web generation quota",
@@ -1051,7 +1100,7 @@ PROVIDER_MODELS: Dict[str, Dict[str, Any]] = {
         "mode": "browser_cdp",
         "supports_reference_image": True,
         "max_reference_images_per_turn": 1,
-        "supported_aspect_ratios": ["1:1", "4:5", "9:16", "16:9", "3:2"],
+        "supported_aspect_ratios": ["1:1", "4:5", "2:3", "9:16", "16:9", "3:2"],
         "supported_formats": ["original", "png", "jpg", "webp"],
         "max_concurrency": 1,
         "rate_limit_note": "Sequential browser session · Subject to Grok web quota",
@@ -1065,7 +1114,7 @@ PROVIDER_MODELS: Dict[str, Dict[str, Any]] = {
         "mode": "official_api",
         "supports_reference_image": True,
         "max_reference_images_per_turn": 1,
-        "supported_aspect_ratios": ["1:1", "4:5", "9:16", "16:9"],
+        "supported_aspect_ratios": ["1:1", "4:5", "2:3", "9:16", "16:9"],
         "supported_formats": ["original", "png", "jpg", "webp"],
         "max_concurrency": 1,
         "rate_limit_note": "Requires Gemini API Key in Settings · Quota governed by Google AI Studio tier",
@@ -1079,7 +1128,7 @@ PROVIDER_MODELS: Dict[str, Dict[str, Any]] = {
         "mode": "official_api",
         "supports_reference_image": True,
         "max_reference_images_per_turn": 1,
-        "supported_aspect_ratios": ["1:1", "4:5", "9:16", "16:9", "3:2"],
+        "supported_aspect_ratios": ["1:1", "4:5", "2:3", "9:16", "16:9", "3:2"],
         "supported_formats": ["original", "png", "jpg", "webp"],
         "max_concurrency": 1,
         "rate_limit_note": "Requires OpenAI API Key in Settings · Quota governed by OpenAI tier",

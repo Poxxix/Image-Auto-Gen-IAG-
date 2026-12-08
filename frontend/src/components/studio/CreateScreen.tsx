@@ -61,6 +61,7 @@ import {
   resolveDefaultIncludePromptCsv,
   suggestVariationAxes,
   type CaptionStylePreset,
+  type AspectRatioWeights,
   type CarrierOverrideMode,
   type CdpSlotStatus,
   type CreateJobPayload,
@@ -168,9 +169,91 @@ const RATIO_META: Record<
 > = {
   "1:1": { label: "Square", res: "1080×1080", wClass: "w-5", hClass: "h-5" },
   "4:5": { label: "Editorial", res: "1080×1350", wClass: "w-4", hClass: "h-5" },
+  "2:3": { label: "Pin", res: "1000×1500", wClass: "w-3.5", hClass: "h-5" },
   "9:16": { label: "Vertical", res: "1080×1920", wClass: "w-3.5", hClass: "h-6" },
   "16:9": { label: "Cinema", res: "1920×1080", wClass: "w-6", hClass: "h-3.5" },
   "3:2": { label: "35mm", res: "1620×1080", wClass: "w-5", hClass: "h-3.5" },
+}
+
+function normalizeRatioWeightsTo100(
+  weights: AspectRatioWeights,
+  allowedRatios: string[]
+): AspectRatioWeights {
+  const keys = allowedRatios.filter((r) => (Number(weights[r]) || 0) > 0)
+  if (keys.length === 0) return {}
+  const total = keys.reduce((acc, k) => acc + Math.max(0, Number(weights[k]) || 0), 0)
+  if (total <= 0) return {}
+  const exact: Record<string, number> = {}
+  const floored: Record<string, number> = {}
+  let sumFloor = 0
+  for (const k of keys) {
+    exact[k] = ((Number(weights[k]) || 0) * 100) / total
+    floored[k] = Math.floor(exact[k])
+    sumFloor += floored[k]
+  }
+  const rem = 100 - sumFloor
+  if (rem > 0) {
+    const ranked = [...keys].sort((a, b) => exact[b] - floored[b] - (exact[a] - floored[a]))
+    for (let i = 0; i < rem; i++) {
+      floored[ranked[i % ranked.length]] += 1
+    }
+  }
+  return floored
+}
+
+function distributeEqualRatioWeights(keys: string[]): AspectRatioWeights {
+  if (keys.length === 0) return {}
+  const base = Math.floor(100 / keys.length)
+  let rem = 100 - base * keys.length
+  const out: AspectRatioWeights = {}
+  for (const k of keys) {
+    out[k] = base + (rem > 0 ? 1 : 0)
+    if (rem > 0) rem -= 1
+  }
+  return out
+}
+
+function computeRatioPreviewSchedule(
+  count: number,
+  fallbackRatio: string,
+  weights: AspectRatioWeights
+): string[] {
+  const n = Math.max(0, Math.round(count))
+  if (n === 0) return []
+  const keys = Object.keys(weights).filter((k) => (weights[k] || 0) > 0)
+  if (keys.length <= 1) return Array(n).fill(keys[0] || fallbackRatio)
+  const norm = normalizeRatioWeightsTo100(weights, keys)
+  const quotas: Record<string, number> = {}
+  const exact: Record<string, number> = {}
+  let sumQ = 0
+  for (const k of keys) {
+    exact[k] = ((norm[k] || 0) * n) / 100
+    quotas[k] = Math.floor(exact[k])
+    sumQ += quotas[k]
+  }
+  const rem = n - sumQ
+  if (rem > 0) {
+    const ranked = [...keys].sort((a, b) => exact[b] - quotas[b] - (exact[a] - quotas[a]))
+    for (let i = 0; i < rem; i++) quotas[ranked[i % ranked.length]] += 1
+  }
+  const active = keys.filter((k) => quotas[k] > 0).sort((a, b) => quotas[b] - quotas[a] || (norm[b] || 0) - (norm[a] || 0))
+  const placed: Record<string, number> = {}
+  for (const k of active) placed[k] = 0
+  const out: string[] = []
+  for (let i = 0; i < n; i++) {
+    let best = active[0]
+    let bestScore = -1e9
+    for (const k of active) {
+      const score = (quotas[k] * (i + 1)) / n - placed[k]
+      if (score > bestScore + 1e-9) {
+        bestScore = score
+        best = k
+      }
+    }
+    out.push(best)
+    placed[best] += 1
+  }
+  return out
 }
 
 const DEFAULT_CREATE_CATEGORIES = [
@@ -271,6 +354,9 @@ export function CreateScreen({
   const [aspectRatio, setAspectRatio] = React.useState<string>(
     settings?.default_aspect_ratio || "1:1"
   )
+  const [multiRatioEnabled, setMultiRatioEnabled] = React.useState<boolean>(false)
+  const [aspectRatioWeights, setAspectRatioWeights] = React.useState<AspectRatioWeights>({})
+  const [ratioWeightDrafts, setRatioWeightDrafts] = React.useState<Record<string, string>>({})
   const [metadataLanguage, setMetadataLanguage] = React.useState<string>(
     settings?.default_metadata_language || "English"
   )
@@ -510,6 +596,11 @@ export function CreateScreen({
     setSessionCap(editingJob.session_cap || 20)
     setCycleReferences(Boolean(editingJob.cycle_references))
     setAspectRatio(editingJob.aspect_ratio || "1:1")
+    const editRW = editingJob.aspect_ratio_weights || {}
+    const hasEditMix = Object.keys(editRW).length > 1
+    setMultiRatioEnabled(hasEditMix)
+    setAspectRatioWeights(hasEditMix ? editRW : {})
+    setRatioWeightDrafts({})
     setMetadataLanguage(editingJob.metadata_language || "English")
     setMetadataExportMode(editingJob.metadata_export_mode || "csv")
     restoredIncludePromptRef.current = true
@@ -611,6 +702,10 @@ export function CreateScreen({
       if (d.carrierOverride) setCarrierOverride(d.carrierOverride)
       if (Array.isArray(d.selectedRefIds)) setSelectedRefIds(d.selectedRefIds)
       if (d.aspectRatio) setAspectRatio(d.aspectRatio)
+      if (typeof d.multiRatioEnabled === "boolean") setMultiRatioEnabled(d.multiRatioEnabled)
+      if (d.aspectRatioWeights && typeof d.aspectRatioWeights === "object") {
+        setAspectRatioWeights(d.aspectRatioWeights)
+      }
       if (d.targetCount) setTargetCount(Number(d.targetCount) || 6)
       if (d.runMode) setRunMode(d.runMode)
       if (d.batchSize) setBatchSize(Number(d.batchSize) || 4)
@@ -645,7 +740,7 @@ export function CreateScreen({
         JSON.stringify({
           theme, primaryTag, category, realismMode, subjectFocus, subjectFocusWeights,
           includePromptCsv, basePrompt, referenceMode, referenceStrength, carrierOverride,
-          selectedRefIds, aspectRatio, targetCount, runMode, batchSize, sessionCap,
+          selectedRefIds, aspectRatio, multiRatioEnabled, aspectRatioWeights, targetCount, runMode, batchSize, sessionCap,
           cycleReferences, preferredCdpSlot, selectedModel, metadataLanguage,
           metadataExportMode, exportImageFormat, filenameStyle, captionPrompt,
           useAiCaptionPrompt, optimizePromptEnglish, selectedPresetId, usePresetInRef,
@@ -658,7 +753,7 @@ export function CreateScreen({
   }, [
     editingJob, theme, primaryTag, category, realismMode, subjectFocus, subjectFocusWeights,
     includePromptCsv, basePrompt, referenceMode, referenceStrength, carrierOverride,
-    selectedRefIds, aspectRatio, targetCount, runMode, batchSize, sessionCap,
+    selectedRefIds, aspectRatio, multiRatioEnabled, aspectRatioWeights, targetCount, runMode, batchSize, sessionCap,
     cycleReferences, preferredCdpSlot, selectedModel, metadataLanguage, metadataExportMode,
     exportImageFormat, filenameStyle, captionPrompt, useAiCaptionPrompt, optimizePromptEnglish,
     selectedPresetId, usePresetInRef, fixedElements, enabledFixed, axesText, customAxisLabel,
@@ -885,6 +980,15 @@ export function CreateScreen({
       enabled_axes: enabledAxes,
     }
 
+    const normalizedMultiWeights =
+      multiRatioEnabled
+        ? normalizeRatioWeightsTo100(aspectRatioWeights, supportedRatios)
+        : {}
+    const useMultiWeights = Object.keys(normalizedMultiWeights).length > 1
+    const primaryRatioForPayload = useMultiWeights
+      ? Object.entries(normalizedMultiWeights).sort((a, b) => b[1] - a[1])[0][0]
+      : aspectRatio
+
     return {
       theme: theme.trim(),
       primary_tag: primaryTag.trim() || theme.trim(),
@@ -903,7 +1007,8 @@ export function CreateScreen({
       batch_size: Math.max(1, Math.min(50, Math.round(Number(batchSize) || 4))),
       session_cap: Math.max(2, Math.min(1000, Math.round(Number(sessionCap) || 20))),
       cycle_references: cycleReferences,
-      aspect_ratio: aspectRatio,
+      aspect_ratio: primaryRatioForPayload,
+      aspect_ratio_weights: useMultiWeights ? normalizedMultiWeights : {},
       metadata_language: metadataLanguage,
       metadata_export_mode: metadataExportMode,
       include_prompt_csv: includePromptCsv,
@@ -2126,6 +2231,16 @@ export function CreateScreen({
                             : null
                           : null
 
+                      const previewTotal =
+                        runMode === "fixed"
+                          ? Math.max(4, Number(targetCount) || 6)
+                          : Math.max(4, Number(batchSize) || 4)
+                      const ratioPreviewList = multiRatioEnabled
+                        ? computeRatioPreviewSchedule(previewTotal, aspectRatio, aspectRatioWeights)
+                        : []
+                      const shotPreviewRatio =
+                        (multiRatioEnabled && ratioPreviewList[idx]) || aspectRatio
+
                       return (
                         <div
                           key={idx}
@@ -2137,7 +2252,7 @@ export function CreateScreen({
                             </span>
                             <span className="text-[#A3A3A3]">
                               {pairedRefId ? `Ref #${pairedRefId}` : "Prompt"} ·{" "}
-                              {aspectRatio}
+                              {shotPreviewRatio}
                             </span>
                           </div>
                           <div className="grid grid-cols-2 gap-1 text-[11px] text-[#A3A3A3]">
@@ -2457,11 +2572,49 @@ export function CreateScreen({
             <div className="divide-y divide-[#2E2E2E]">
               {/* Geometry & Set Size */}
               <div className="p-4 sm:p-5 flex flex-col gap-4">
-                <div className="flex flex-col gap-1.5">
-                  <span className="text-xs font-semibold text-[#F5F5F5]">
-                    Aspect ratio
-                  </span>
-                  <div className="grid grid-cols-5 gap-1.5">
+                <div className="flex flex-col gap-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-[#F5F5F5]">
+                      Aspect ratio
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMultiRatioEnabled((prev) => {
+                          const next = !prev
+                          if (next) {
+                            const existingKeys = Object.keys(aspectRatioWeights).filter(
+                              (k) => (aspectRatioWeights[k] || 0) > 0 && supportedRatios.includes(k)
+                            )
+                            if (existingKeys.length < 2) {
+                              const primary = supportedRatios.includes(aspectRatio)
+                                ? aspectRatio
+                                : supportedRatios[0] || "1:1"
+                              const secondary =
+                                supportedRatios.find((x) => x === "2:3" && x !== primary) ||
+                                supportedRatios.find((x) => x === "4:5" && x !== primary) ||
+                                supportedRatios.find((x) => x !== primary)
+                              if (secondary) {
+                                setAspectRatioWeights({ [primary]: 60, [secondary]: 40 })
+                                setRatioWeightDrafts({})
+                              }
+                            }
+                          }
+                          return next
+                        })
+                      }}
+                      className={cn(
+                        "rounded border px-2 py-0.5 text-[11px] font-medium transition-colors cursor-pointer",
+                        multiRatioEnabled
+                          ? "border-[#FAFAFA] bg-[#FAFAFA] text-[#121212] font-semibold"
+                          : "border-[#2E2E2E] bg-[#171717] text-[#A3A3A3] hover:text-[#F5F5F5]"
+                      )}
+                    >
+                      {multiRatioEnabled ? "Đang xoay nhiều tỷ lệ (%)" : "Xoay nhiều tỷ lệ (%)"}
+                    </button>
+                  </div>
+
+                  <div className="grid grid-cols-3 sm:grid-cols-6 gap-1.5">
                     {supportedRatios.map((r) => {
                       const meta = RATIO_META[r] || {
                         label: r,
@@ -2469,14 +2622,32 @@ export function CreateScreen({
                         wClass: "w-4",
                         hClass: "h-4",
                       }
-                      const active = aspectRatio === r
+                      const weightVal = Number(aspectRatioWeights[r] || 0)
+                      const active = multiRatioEnabled ? weightVal > 0 : aspectRatio === r
                       return (
                         <button
                           key={r}
                           type="button"
-                          onClick={() => setAspectRatio(r)}
+                          onClick={() => {
+                            if (!multiRatioEnabled) {
+                              setAspectRatio(r)
+                              return
+                            }
+                            const currentKeys = supportedRatios.filter(
+                              (k) => (aspectRatioWeights[k] || 0) > 0
+                            )
+                            if (currentKeys.includes(r)) {
+                              if (currentKeys.length <= 1) return
+                              const remaining = currentKeys.filter((k) => k !== r)
+                              setAspectRatioWeights(distributeEqualRatioWeights(remaining))
+                            } else {
+                              const nextKeys = [...currentKeys, r]
+                              setAspectRatioWeights(distributeEqualRatioWeights(nextKeys))
+                            }
+                            setRatioWeightDrafts({})
+                          }}
                           className={cn(
-                            "flex flex-col items-center justify-center gap-1.5 rounded-md border py-2 px-1.5 transition-colors duration-150 cursor-pointer",
+                            "flex flex-col items-center justify-center gap-1 rounded-md border py-2 px-1 transition-colors duration-150 cursor-pointer",
                             active
                               ? "border-[#FAFAFA] bg-[#262626] text-[#F5F5F5]"
                               : "border-[#2E2E2E] bg-[#171717] text-[#A3A3A3] hover:border-[#404040] hover:text-[#F5F5F5]"
@@ -2498,12 +2669,172 @@ export function CreateScreen({
                             <p className="font-mono-tech text-[11px] font-semibold">
                               {r}
                             </p>
-                            <p className="text-[10px] text-[#737373]">{meta.label}</p>
+                            <p className="text-[10px] text-[#737373]">
+                              {multiRatioEnabled && active ? `${weightVal}%` : meta.label}
+                            </p>
                           </div>
                         </button>
                       )
                     })}
                   </div>
+
+                  {multiRatioEnabled && (() => {
+                    const activeRatios = supportedRatios.filter(
+                      (k) => (aspectRatioWeights[k] || 0) > 0
+                    )
+                    const totalPct = activeRatios.reduce(
+                      (s, k) => s + (Number(aspectRatioWeights[k]) || 0),
+                      0
+                    )
+                    const normPreview = normalizeRatioWeightsTo100(
+                      aspectRatioWeights,
+                      supportedRatios
+                    )
+                    const simCount =
+                      runMode === "fixed"
+                        ? Math.max(1, Number(targetCount) || 6)
+                        : Math.max(1, Number(batchSize) || 4)
+                    const simSchedule = computeRatioPreviewSchedule(
+                      simCount,
+                      aspectRatio,
+                      normPreview
+                    )
+                    const countsByRatio: Record<string, number> = {}
+                    for (const rr of simSchedule) {
+                      countsByRatio[rr] = (countsByRatio[rr] || 0) + 1
+                    }
+                    return (
+                      <div className="rounded-md border border-[#2E2E2E] bg-[#171717] p-2.5 flex flex-col gap-2">
+                        <div className="flex flex-wrap items-center justify-between gap-1.5">
+                          <div className="flex flex-wrap items-center gap-1">
+                            {supportedRatios.includes("2:3") && supportedRatios.includes("4:5") && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setAspectRatioWeights({ "2:3": 60, "4:5": 40 })
+                                  setRatioWeightDrafts({})
+                                }}
+                                className="rounded border border-[#2E2E2E] bg-[#262626] px-2 py-0.5 text-[10px] text-[#D4D4D4] hover:border-[#525252] cursor-pointer"
+                              >
+                                60% 2:3 · 40% 4:5
+                              </button>
+                            )}
+                            {supportedRatios.includes("4:5") &&
+                              supportedRatios.includes("9:16") &&
+                              supportedRatios.includes("1:1") && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setAspectRatioWeights({ "4:5": 50, "9:16": 30, "1:1": 20 })
+                                    setRatioWeightDrafts({})
+                                  }}
+                                  className="rounded border border-[#2E2E2E] bg-[#262626] px-2 py-0.5 text-[10px] text-[#D4D4D4] hover:border-[#525252] cursor-pointer"
+                                >
+                                  50% 4:5 · 30% 9:16 · 20% 1:1
+                                </button>
+                              )}
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setAspectRatioWeights(
+                                  distributeEqualRatioWeights(
+                                    activeRatios.length >= 2
+                                      ? activeRatios
+                                      : supportedRatios.slice(0, 3)
+                                  )
+                                )
+                                setRatioWeightDrafts({})
+                              }}
+                              className="rounded border border-[#2E2E2E] bg-[#262626] px-2 py-0.5 text-[10px] text-[#D4D4D4] hover:border-[#525252] cursor-pointer"
+                            >
+                              Chia đều
+                            </button>
+                          </div>
+
+                          <div className="flex items-center gap-1.5">
+                            <span
+                              className={cn(
+                                "font-mono-tech text-[10px]",
+                                totalPct === 100 ? "text-[#A3A3A3]" : "text-[#F59E0B]"
+                              )}
+                            >
+                              Tổng: {totalPct}%
+                            </span>
+                            {totalPct !== 100 && activeRatios.length > 0 && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setAspectRatioWeights(normPreview)
+                                  setRatioWeightDrafts({})
+                                }}
+                                className="rounded border border-[#525252] bg-[#262626] px-1.5 py-0.5 text-[10px] font-medium text-[#FAFAFA] hover:bg-[#333333] cursor-pointer"
+                              >
+                                Chuẩn hóa 100%
+                              </button>
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="grid grid-cols-2 sm:grid-cols-3 gap-1.5">
+                          {activeRatios.map((r) => {
+                            const draftVal =
+                              ratioWeightDrafts[r] ?? String(aspectRatioWeights[r] ?? 0)
+                            return (
+                              <div
+                                key={r}
+                                className="flex items-center justify-between gap-1.5 rounded border border-[#2E2E2E] bg-[#121212] px-2 py-1"
+                              >
+                                <span className="font-mono-tech text-[11px] font-semibold text-[#F5F5F5]">
+                                  {r}
+                                </span>
+                                <div className="flex items-center gap-1">
+                                  <input
+                                    type="number"
+                                    min={1}
+                                    max={100}
+                                    value={draftVal}
+                                    onChange={(e) => {
+                                      const raw = e.target.value
+                                      setRatioWeightDrafts((d) => ({ ...d, [r]: raw }))
+                                      const n = Number(raw)
+                                      if (raw.trim() !== "" && Number.isFinite(n)) {
+                                        setAspectRatioWeights((prev) => ({
+                                          ...prev,
+                                          [r]: Math.max(0, Math.min(100, Math.round(n))),
+                                        }))
+                                      }
+                                    }}
+                                    onBlur={() => {
+                                      const parsed = Number(ratioWeightDrafts[r])
+                                      const clamped =
+                                        Number.isFinite(parsed) && parsed > 0
+                                          ? Math.min(100, Math.round(parsed))
+                                          : 10
+                                      setAspectRatioWeights((prev) => ({ ...prev, [r]: clamped }))
+                                      setRatioWeightDrafts((d) => {
+                                        const next = { ...d }
+                                        delete next[r]
+                                        return next
+                                      })
+                                    }}
+                                    className="w-12 rounded border border-[#2E2E2E] bg-[#1C1C1C] px-1.5 py-0.5 text-right font-mono-tech text-[11px] text-[#F5F5F5] outline-none focus:border-[#A3A3A3]"
+                                  />
+                                  <span className="text-[10px] text-[#737373]">%</span>
+                                </div>
+                              </div>
+                            )
+                          })}
+                        </div>
+
+                        <p className="font-mono-tech text-[10px] text-[#737373]">
+                          Dự kiến ({simCount} ảnh):{" "}
+                          {Object.entries(countsByRatio)
+                            .map(([k, cnt]) => `${cnt}× ${k}`)
+                            .join(" · ")}
+                        </p>
+                      </div>
+                    )
+                  })()}
                 </div>
 
                 {/* Batch Mode & Count */}
@@ -3052,8 +3383,11 @@ export function CreateScreen({
                       </p>
                       <p className="font-mono-tech text-[10px] text-[#737373]">
                         {job.counts.completed}/{job.counts.total} saved ·{" "}
-                        {job.aspect_ratio} ·{" "}
-                        {(job.metadata_export_mode || "csv").toUpperCase()}
+                        {job.aspect_ratio_weights &&
+                        Object.keys(job.aspect_ratio_weights).length > 1
+                          ? `Mix ${Object.keys(job.aspect_ratio_weights).join("/")}`
+                          : job.aspect_ratio}{" "}
+                        · {(job.metadata_export_mode || "csv").toUpperCase()}
                       </p>
                     </div>
                     <div className="flex items-center gap-1 shrink-0">
@@ -3161,7 +3495,12 @@ export function CreateScreen({
             <div className="flex items-center justify-between px-3.5 py-2">
               <span className="text-[#A3A3A3]">Aspect ratio &amp; Count</span>
               <span className="font-mono-tech font-semibold text-[#FAFAFA]">
-                {aspectRatio} ·{" "}
+                {multiRatioEnabled && Object.keys(aspectRatioWeights).length > 1
+                  ? `Mix ${Object.entries(normalizeRatioWeightsTo100(aspectRatioWeights, supportedRatios))
+                      .map(([k, v]) => `${v}% ${k}`)
+                      .join(" / ")}`
+                  : aspectRatio}{" "}
+                ·{" "}
                 {runMode === "fixed"
                   ? `${targetCount} shots`
                   : `Continuous (${batchSize}/wave, cap ${sessionCap})`}

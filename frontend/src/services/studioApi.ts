@@ -643,6 +643,8 @@ export interface EnabledAxes {
   custom_axis?: boolean
 }
 
+export type AspectRatioWeights = Record<string, number>
+
 export interface TurnVariationAxes {
   camera_angle?: string
   composition?: string
@@ -651,6 +653,7 @@ export interface TurnVariationAxes {
   custom_axis?: string
   custom_axis_label?: string
   focus_tier?: "balanced" | "hero_spotlight" | "detail_flatlay"
+  aspect_ratio?: string
 }
 
 export interface JobVariationAxesPool {
@@ -674,6 +677,7 @@ export interface GenerationItem {
   reference: ReferenceItem | null
   is_locked: boolean
   is_peak?: boolean
+  aspect_ratio?: string
   model: string
   status: GenerationStatus
   title: string
@@ -731,6 +735,7 @@ export interface ImageSetJob {
   session_cap: number
   cycle_references: boolean
   aspect_ratio: string
+  aspect_ratio_weights?: AspectRatioWeights
   metadata_language: string
   metadata_export_mode: MetadataExportMode
   include_prompt_csv?: boolean
@@ -906,6 +911,7 @@ export interface CreateJobPayload {
   session_cap: number
   cycle_references: boolean
   aspect_ratio: string
+  aspect_ratio_weights?: AspectRatioWeights
   metadata_language: string
   metadata_export_mode?: MetadataExportMode
   include_prompt_csv?: boolean
@@ -1109,6 +1115,7 @@ export async function updateGeneration(
     description?: string
     alt_text?: string
     hashtags?: string
+    aspect_ratio?: string
     variation_axes?: TurnVariationAxes
     fixed_elements?: FixedElements
   }

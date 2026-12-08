@@ -540,10 +540,20 @@ def _start_fresh_chat(page: Any, engine: str, log_fn: Callable[[str], None]) -> 
     engine_cfg = AI_ENGINES.get(engine, AI_ENGINES["gemini"])
     target_url = engine_cfg["url"]
 
+    def _on_existing_thread() -> bool:
+        try:
+            cur_u = (page.url or "").lower()
+        except Exception:
+            cur_u = ""
+        if engine == "chatgpt" and ("/c/" in cur_u or "/g/" in cur_u):
+            return True
+        return False
+
     try:
         before = _inspect_generation_dom(page)
         if (
             not before.get("domError")
+            and not _on_existing_thread()
             and int(before.get("userCount") or 0) == 0
             and int(before.get("assistantCount") or 0) == 0
             and _find_chat_input(page) is not None
@@ -559,23 +569,47 @@ def _start_fresh_chat(page: Any, engine: str, log_fn: Callable[[str], None]) -> 
         clicked_new = bool(
             page.evaluate(
                 """() => {
-                    const selectors = [
+                    const isReady = (el) => Boolean(
+                        el && el.offsetParent !== null && !el.disabled && el.getAttribute('aria-disabled') !== 'true'
+                    );
+                    const exactSelectors = [
                         'button[data-testid="create-new-chat-button"]',
                         'a[data-testid="create-new-chat-button"]',
                         'button[data-test-id="new-chat-button"]',
                         'a[data-test-id="new-chat-button"]',
-                        'button[aria-label*="New chat" i]',
-                        'a[aria-label*="New chat" i]',
-                        'button[aria-label*="Cuộc trò chuyện mới" i]',
-                        'a[aria-label*="Cuộc trò chuyện mới" i]',
+                        'button[aria-label="New chat"]',
+                        'a[aria-label="New chat"]',
+                        'button[aria-label="Cuộc trò chuyện mới"]',
+                        'a[aria-label="Cuộc trò chuyện mới"]'
+                    ];
+                    for (const s of exactSelectors) {
+                        for (const el of document.querySelectorAll(s)) {
+                            if (isReady(el)) {
+                                el.click();
+                                return true;
+                            }
+                        }
+                    }
+                    const textMatches = Array.from(document.querySelectorAll('a, button'));
+                    for (const el of textMatches) {
+                        if (!isReady(el)) continue;
+                        const txt = (el.innerText || '').trim().toLowerCase();
+                        const aria = (el.getAttribute('aria-label') || '').trim().toLowerCase();
+                        if (txt === 'new chat' || txt === 'cuộc trò chuyện mới' || aria === 'new chat' || aria === 'cuộc trò chuyện mới') {
+                            el.click();
+                            return true;
+                        }
+                    }
+                    const fallbackSelectors = [
                         'a[href="/app"]',
                         'a[href="/"]'
                     ];
-                    for (const s of selectors) {
-                        const el = document.querySelector(s);
-                        if (el && el.offsetParent !== null && !el.disabled && el.getAttribute('aria-disabled') !== 'true') {
-                            el.click();
-                            return true;
+                    for (const s of fallbackSelectors) {
+                        for (const el of document.querySelectorAll(s)) {
+                            if (isReady(el)) {
+                                el.click();
+                                return true;
+                            }
                         }
                     }
                     return false;
@@ -592,6 +626,7 @@ def _start_fresh_chat(page: Any, engine: str, log_fn: Callable[[str], None]) -> 
                 cur = _inspect_generation_dom(page)
                 if (
                     not cur.get("domError")
+                    and not _on_existing_thread()
                     and int(cur.get("userCount") or 0) == 0
                     and int(cur.get("assistantCount") or 0) == 0
                     and _find_chat_input(page) is not None
@@ -615,6 +650,7 @@ def _find_chat_input(page: Any) -> Any:
     selectors = [
         "rich-textarea div[contenteditable='true']",
         "div.ql-editor[contenteditable='true']",
+        "div.ProseMirror[contenteditable='true']",
         "textarea#prompt-textarea",
         "div#prompt-textarea[contenteditable='true']",
         "div[contenteditable='true'][role='textbox']",
@@ -623,9 +659,16 @@ def _find_chat_input(page: Any) -> Any:
     ]
     for sel in selectors:
         try:
-            el = page.query_selector(sel)
-            if el and el.is_visible():
-                return el
+            for el in page.query_selector_all(sel):
+                try:
+                    if not el.is_visible():
+                        continue
+                    box = el.bounding_box()
+                    if box and (box.get("width", 0) < 20 or box.get("height", 0) < 10):
+                        continue
+                    return el
+                except Exception:
+                    continue
         except Exception:
             continue
     return None
@@ -820,20 +863,51 @@ def _attach_reference_image(
     _clear_composer_attachments(page)
     payload_bytes, upload_name, mime_type = _prepare_cdp_reference_payload(path_obj)
 
-    # Prefer direct <input type="file"> inside composer form first when available (uses native browser file pipeline without huge JS base64 strings)
+    # Prefer direct <input type="file"> inside active visible composer form first when available (uses native browser file pipeline without huge JS base64 strings)
     tmp_upload_path: Optional[Path] = None
     try:
-        file_inputs = page.query_selector_all('form input[type="file"]') or page.query_selector_all('input[type="file"]')
+        active_form = None
+        for frm in page.query_selector_all("form"):
+            try:
+                fbox = frm.bounding_box()
+                if fbox and fbox.get("width", 0) >= 50 and fbox.get("height", 0) >= 20:
+                    if frm.query_selector('div[contenteditable="true"], textarea'):
+                        active_form = frm
+            except Exception:
+                continue
+        file_inputs = (
+            (active_form.query_selector_all('input[type="file"]') if active_form else [])
+            or page.query_selector_all('form input[type="file"]')
+            or page.query_selector_all('input[type="file"]')
+        )
         chosen_input = None
         for fi in file_inputs:
             try:
                 if fi.is_disabled():
                     continue
-                acc = (fi.get_attribute("accept") or "").lower()
-                if not acc or "image" in acc or ".png" in acc or ".jpg" in acc or "*" in acc:
+                aria_lbl = (fi.get_attribute("aria-label") or "").lower()
+                if any(tok in aria_lbl for tok in ("take a photo", "camera", "chụp ảnh")):
+                    continue
+                acc = (fi.get_attribute("accept") or "").lower().strip()
+                if "attach photos" in aria_lbl or acc == "image/*":
                     chosen_input = fi
+                    break
             except Exception:
                 continue
+        if chosen_input is None:
+            for fi in file_inputs:
+                try:
+                    if fi.is_disabled():
+                        continue
+                    aria_lbl = (fi.get_attribute("aria-label") or "").lower()
+                    if any(tok in aria_lbl for tok in ("take a photo", "camera", "chụp ảnh")):
+                        continue
+                    acc = (fi.get_attribute("accept") or "").lower()
+                    if not acc or "image" in acc or ".png" in acc or ".jpg" in acc or "*" in acc:
+                        chosen_input = fi
+                        break
+                except Exception:
+                    continue
         if chosen_input is None and file_inputs:
             chosen_input = file_inputs[-1]
         if chosen_input is not None:
@@ -876,6 +950,7 @@ def _attach_reference_image(
                 const selectors = [
                     "rich-textarea div[contenteditable='true']",
                     "div.ql-editor[contenteditable='true']",
+                    "div.ProseMirror[contenteditable='true']",
                     "div#prompt-textarea[contenteditable='true']",
                     "textarea#prompt-textarea",
                     "div[contenteditable='true'][role='textbox']",
@@ -883,11 +958,16 @@ def _attach_reference_image(
                 ];
                 let target = document.activeElement;
                 for (const s of selectors) {
-                    const el = document.querySelector(s);
-                    if (el && el.offsetParent !== null) {
-                        target = el;
-                        break;
+                    for (const el of document.querySelectorAll(s)) {
+                        if (el && el.offsetParent !== null) {
+                            const r = el.getBoundingClientRect();
+                            if (r.width >= 20 && r.height >= 10) {
+                                target = el;
+                                break;
+                            }
+                        }
                     }
+                    if (target && target !== document.activeElement) break;
                 }
                 if (!target) return false;
                 target.focus();
@@ -1002,6 +1082,7 @@ def _send_chat_message(page: Any, message: str, has_attachment: bool = False) ->
                     const selectors = [
                         "rich-textarea div[contenteditable='true']",
                         "div.ql-editor[contenteditable='true']",
+                        "div.ProseMirror[contenteditable='true']",
                         "div#prompt-textarea[contenteditable='true']",
                         "textarea#prompt-textarea",
                         "div[contenteditable='true'][role='textbox']",
@@ -1010,11 +1091,16 @@ def _send_chat_message(page: Any, message: str, has_attachment: bool = False) ->
                     ];
                     let el = null;
                     for (const s of selectors) {
-                        const cand = document.querySelector(s);
-                        if (cand && cand.offsetParent !== null) {
-                            el = cand;
-                            break;
+                        for (const cand of document.querySelectorAll(s)) {
+                            if (cand && cand.offsetParent !== null) {
+                                const r = cand.getBoundingClientRect();
+                                if (r.width >= 20 && r.height >= 10) {
+                                    el = cand;
+                                    break;
+                                }
+                            }
                         }
+                        if (el) break;
                     }
                     if (!el) return false;
                     el.focus();
@@ -1074,17 +1160,21 @@ def _send_chat_message(page: Any, message: str, has_attachment: bool = False) ->
                         'button[aria-label="Send"]',
                         'button[aria-label*="Gửi tin nhắn" i]',
                         'button[aria-label*="Gửi" i]',
+                        'form button[type="submit"]',
                         'button[type="submit"]'
                     ];
                     let foundDisabled = false;
                     for (const s of selectors) {
-                        const btn = document.querySelector(s);
-                        if (btn && btn.offsetParent !== null) {
-                            if (!btn.disabled && btn.getAttribute('aria-disabled') !== 'true') {
-                                btn.click();
-                                return 'sent';
+                        for (const btn of document.querySelectorAll(s)) {
+                            if (btn && btn.offsetParent !== null) {
+                                const r = btn.getBoundingClientRect();
+                                if (r.width < 8 || r.height < 8) continue;
+                                if (!btn.disabled && btn.getAttribute('aria-disabled') !== 'true') {
+                                    btn.click();
+                                    return 'sent';
+                                }
+                                foundDisabled = true;
                             }
-                            foundDisabled = true;
                         }
                     }
                     return foundDisabled ? 'disabled' : 'missing';
@@ -1132,7 +1222,8 @@ def _inspect_generation_dom(page: Any) -> Dict[str, Any]:
                 const userSelectors = [
                     'user-query',
                     '.user-query-container',
-                    '[data-message-author-role="user"]'
+                    '[data-message-author-role="user"]',
+                    '[data-content-search-turn-key]'
                 ];
                 let userCount = 0;
                 for (const us of userSelectors) {
@@ -1146,8 +1237,10 @@ def _inspect_generation_dom(page: Any) -> Dict[str, Any]:
                 const turnSelectors = [
                     'model-response',
                     '[data-message-author-role="assistant"]',
+                    '[data-response-body]',
                     '.response-container',
-                    'message-content'
+                    'message-content',
+                    '[data-testid="generated-image-gallery"]'
                 ];
                 let turns = [];
                 for (const ts of turnSelectors) {
@@ -1159,6 +1252,18 @@ def _inspect_generation_dom(page: Any) -> Dict[str, Any]:
                 }
 
                 const lastTurn = turns.length > 0 ? turns[turns.length - 1] : null;
+                const turnRoot = lastTurn
+                    ? (lastTurn.closest('[data-content-search-turn-key]') ||
+                       lastTurn.closest('article[data-testid^="conversation-turn-"]') ||
+                       lastTurn)
+                    : null;
+                const turnStateEl = turnRoot
+                    ? (turnRoot.closest('[data-talvt-turn-state]') ||
+                       turnRoot.querySelector('[data-talvt-turn-state]'))
+                    : null;
+                const turnState = turnStateEl
+                    ? (turnStateEl.getAttribute('data-talvt-turn-state') || '').toLowerCase()
+                    : '';
                 let latestText = '';
                 if (lastTurn) {
                     const msgContent = lastTurn.querySelector('message-content, .model-response-text, .markdown') || lastTurn;
@@ -1182,7 +1287,7 @@ def _inspect_generation_dom(page: Any) -> Dict[str, Any]:
                     }
                 }
 
-                // 2. Check if Send / Mic composer button is back (idle composer state)
+                // 2. Check if Send / Mic / Voice composer button is back (idle composer state)
                 let sendReady = false;
                 if (!stopVisible) {
                     const idleComposerSelectors = [
@@ -1190,6 +1295,8 @@ def _inspect_generation_dom(page: Any) -> Dict[str, Any]:
                         'button.send-button:not(.stop)',
                         'button[aria-label*="Send" i]',
                         'button[aria-label*="Gửi" i]',
+                        'button[aria-label*="Start Voice" i]',
+                        'button[aria-label*="Dictate" i]',
                         'button[aria-label*="Microphone" i]',
                         'button[aria-label*="Micro" i]'
                     ];
@@ -1203,7 +1310,7 @@ def _inspect_generation_dom(page: Any) -> Dict[str, Any]:
                 }
 
                 // 3. Check active spinners/loaders inside the LAST assistant turn only
-                let streaming = stopVisible;
+                let streaming = stopVisible || Boolean(turnState && turnState !== 'complete');
                 if (!streaming && lastTurn) {
                     const loaderSelectors = [
                         'mat-progress-bar',
@@ -1226,14 +1333,19 @@ def _inspect_generation_dom(page: Any) -> Dict[str, Any]:
                     }
                 }
 
-                // 4. Check completion action bar in lastTurn (also check parent conversation-turn article on ChatGPT)
+                // 4. Check completion action bar in lastTurn (supports ChatGPT 2026 turnRoot + Gemini message-actions)
                 let actionBarVisible = false;
                 if (lastTurn && !stopVisible) {
-                    const actionRoot = lastTurn.closest('article[data-testid^="conversation-turn-"]') || lastTurn;
+                    const actionRoot = turnRoot || lastTurn;
                     const actionSelectors = [
                         'message-actions button',
                         'button[data-testid="copy-turn-action-button"]',
                         'button[data-testid="good-response-turn-action-button"]',
+                        'button[aria-label="Copy image"]',
+                        'button[aria-label="Download"]',
+                        'button[aria-label="Copy message"]',
+                        'button[aria-label*="Sao chép hình ảnh" i]',
+                        'button[aria-label*="Tải xuống" i]',
                         'button[aria-label*="Good response" i]',
                         'button[aria-label*="Bad response" i]',
                         'button[aria-label*="Copy" i]',
@@ -1249,6 +1361,9 @@ def _inspect_generation_dom(page: Any) -> Dict[str, Any]:
                             actionBarVisible = true;
                             break;
                         }
+                    }
+                    if (!actionBarVisible && turnState === 'complete') {
+                        actionBarVisible = true;
                     }
                     if (actionBarVisible) {
                         streaming = false;
@@ -1278,10 +1393,11 @@ def _inspect_generation_dom(page: Any) -> Dict[str, Any]:
                 }
 
                 // Scan assistant images only (never collect user query attachments, composer previews, or dialogs)
-                const forbiddenAncestor = 'user-query, user-query-content, user-query-file-preview, .user-query-container, .query-content, .file-preview, .attachment-preview, [data-message-author-role="user"], rich-textarea, uploader, uploader-file-preview, mat-dialog-container, [role="dialog"], header, nav, aside';
-                const assistantWidgetSelector = 'generated-image, single-image, model-response, [data-message-author-role="assistant"], .response-container, [class*="imagegen"], article[data-testid^="conversation-turn-"]:has([data-message-author-role="assistant"])';
+                const forbiddenAncestor = 'user-query, user-query-content, user-query-file-preview, .user-query-container, .query-content, .file-preview, .attachment-preview, [data-message-author-role="user"], rich-textarea, uploader, uploader-file-preview, mat-dialog-container, [role="dialog"]:not([class*="chat-frame"]), header, nav, aside';
+                const assistantWidgetSelector = 'generated-image, single-image, model-response, [data-message-author-role="assistant"], [data-response-body], [data-testid="generated-image-gallery"], [data-testid="generated-image-preview"], .response-container, [class*="imagegen"], article[data-testid^="conversation-turn-"]:has([data-message-author-role="assistant"])';
                 const rawImgs = Array.from(document.querySelectorAll('img'));
                 const images = [];
+                const seenSrcs = new Set();
                 let loadingImagesCount = 0;
                 let blurredLoadingCount = 0;
                 let brokenImagesCount = 0;
@@ -1321,13 +1437,16 @@ def _inspect_generation_dom(page: Any) -> Dict[str, Any]:
                     if (inLastTurn && isBlurred && img.getAttribute('aria-hidden') !== 'true' && rect.width >= 80 && rect.height >= 80) {
                         blurredLoadingCount += 1;
                     } else if (img.complete && nw >= 256 && nh >= 256 && rect.width >= 80 && rect.height >= 80 && !isBlurred) {
-                        images.push({
-                            src,
-                            naturalWidth: nw,
-                            naturalHeight: nh,
-                            width: Math.round(rect.width),
-                            height: Math.round(rect.height)
-                        });
+                        if (!seenSrcs.has(src)) {
+                            seenSrcs.add(src);
+                            images.push({
+                                src,
+                                naturalWidth: nw,
+                                naturalHeight: nh,
+                                width: Math.round(rect.width),
+                                height: Math.round(rect.height)
+                            });
+                        }
                     } else if (inLastTurn && !img.complete && rect.width >= 80 && rect.height >= 80) {
                         loadingImagesCount += 1;
                         streaming = true;
@@ -1351,13 +1470,16 @@ def _inspect_generation_dom(page: Any) -> Dict[str, Any]:
 
                 let composerTextLen = 0;
                 const compInputs = document.querySelectorAll(
-                    "rich-textarea div[contenteditable='true'], div.ql-editor[contenteditable='true'], div#prompt-textarea[contenteditable='true'], textarea#prompt-textarea, textarea"
+                    "rich-textarea div[contenteditable='true'], div.ql-editor[contenteditable='true'], div.ProseMirror[contenteditable='true'], div#prompt-textarea[contenteditable='true'], div[contenteditable='true'][role='textbox'], textarea#prompt-textarea, textarea"
                 );
                 for (const ci of compInputs) {
                     if (ci && ci.offsetParent !== null) {
-                        const rawVal = (ci.value !== undefined ? ci.value : (ci.innerText || '')).trim();
-                        composerTextLen = rawVal.length;
-                        break;
+                        const cr = ci.getBoundingClientRect();
+                        if (cr.width >= 20 && cr.height >= 10) {
+                            const rawVal = (ci.value !== undefined ? ci.value : (ci.innerText || '')).trim();
+                            composerTextLen = rawVal.length;
+                            break;
+                        }
                     }
                 }
 
@@ -1717,8 +1839,8 @@ def _extract_raw_bytes_via_cdp(
                     )
                 return checked
 
-    # 4. Inline browser context navigation (pure `=s0` inline URLs — never triggers OS Downloads)
-    if src.startswith("blob:") or src.startswith("http"):
+    # 4. Inline browser context navigation (pure `=s0` inline URLs for http(s) only — blob: uses step 3 in-page fetch)
+    if src.startswith("http"):
         dl_page = None
         try:
             dl_page = context.new_page()
@@ -1757,10 +1879,13 @@ def _extract_raw_bytes_via_cdp(
             'generated-image button:has(mat-icon[fonticon="download"])',
             'generated-image button[data-test-id="download-generated-image-button"]',
             'single-image button[data-test-id="download-generated-image-button"]',
+            '[data-testid="generated-image-gallery"] button[aria-label*="Download" i]',
+            '[data-testid="generated-image-gallery"] button[aria-label*="Tải xuống" i]',
             '[data-message-author-role="assistant"] button[aria-label*="Download" i]',
             '[data-message-author-role="assistant"] button[aria-label*="Tải xuống" i]',
             'article[data-testid^="conversation-turn-"] button[aria-label*="Download" i]',
             'article[data-testid^="conversation-turn-"] button[aria-label*="Tải xuống" i]',
+            'button[aria-label="Download"]',
         ]
         for d_sel in dl_selectors:
             btns = page.query_selector_all(d_sel)
@@ -2295,6 +2420,18 @@ def generate_image_via_cdp(
         if engine == "gemini":
             _ensure_gemini_fast_mode(page, _log)
             _hb()
+        elif engine == "chatgpt":
+            try:
+                active_model_label = page.evaluate(
+                    """() => {
+                        const btn = document.querySelector('button[aria-label="Select ChatGPT model"]');
+                        return btn ? (btn.innerText || '').trim() : '';
+                    }"""
+                )
+                if active_model_label:
+                    _log(f"ChatGPT active model/effort: {active_model_label}")
+            except Exception:
+                pass
 
         attached_ref = False
         if reference_path and os.path.exists(reference_path):

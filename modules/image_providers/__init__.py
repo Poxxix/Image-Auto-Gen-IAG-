@@ -102,7 +102,7 @@ def generate_image_for_turn(
     if mode == "browser_cdp":
         settings = db.get_settings(include_secrets=False)
         watchdog_sec = max(12.0, float(settings.get("cdp_turn_watchdog_sec") or 30.0))
-        max_wait_sec = 210.0 if engine == "chatgpt" else 150.0
+        max_wait_sec = 240.0 if engine == "chatgpt" else 150.0
         result = run_cdp_image_turn_isolated(
             engine=engine,
             prompt_final=prompt_final,

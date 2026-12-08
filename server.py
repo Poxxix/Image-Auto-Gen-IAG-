@@ -38,6 +38,7 @@ from config import (
     format_picassy_keyword,
     get_effective_reference_profiles,
     get_recommended_realism_mode_for_category,
+    normalize_aspect_ratio_weights,
     normalize_carrier_override,
     normalize_cdp_slots,
     normalize_export_image_format,
@@ -78,6 +79,7 @@ from modules.job_runner import runner
 from modules.metadata_writer import test_metadata_writer_sample, write_generation_metadata
 from modules.prompt_planner import (
     _apply_focus_tier_axes_override,
+    build_aspect_ratio_schedule,
     build_external_master_prompt,
     build_focus_tier_schedule,
     compose_prompt_from_axes,
@@ -172,6 +174,7 @@ class CreateJobRequest(BaseModel):
     session_cap: int = Field(default=20, ge=1, le=1000)
     cycle_references: bool = True
     aspect_ratio: str = "1:1"
+    aspect_ratio_weights: Optional[Dict[str, Any]] = None
     metadata_language: str = "English"
     metadata_export_mode: str = "csv"            # csv | none
     include_prompt_csv: Optional[bool] = None    # None = auto (ON for 'AI Prompts', OFF otherwise)
@@ -207,6 +210,7 @@ class UpdateJobRequest(BaseModel):
     session_cap: Optional[int] = None
     cycle_references: Optional[bool] = None
     aspect_ratio: Optional[str] = None
+    aspect_ratio_weights: Optional[Dict[str, Any]] = None
     metadata_language: Optional[str] = None
     metadata_export_mode: Optional[str] = None
     include_prompt_csv: Optional[bool] = None
@@ -246,6 +250,7 @@ class UpdateGenerationRequest(BaseModel):
     hashtags: Optional[str] = None
     variation_axes: Optional[Dict[str, Any]] = None
     fixed_elements: Optional[Dict[str, Any]] = None
+    aspect_ratio: Optional[str] = None
 
 
 class RetryGenerationRequest(BaseModel):
@@ -719,13 +724,23 @@ def api_create_job(req: CreateJobRequest) -> Dict[str, Any]:
     if req.run_mode == "continuous":
         initial_count = min(initial_count, req.session_cap)
 
+    clean_ratio_weights = normalize_aspect_ratio_weights(
+        req.aspect_ratio_weights,
+        allowed_ratios=model_info.get("supported_aspect_ratios"),
+    )
+    effective_primary_ratio = (
+        max(clean_ratio_weights.items(), key=lambda kv: kv[1])[0]
+        if clean_ratio_weights
+        else (req.aspect_ratio if req.aspect_ratio in ASPECT_RATIOS else "1:1")
+    )
+
     try:
         planned_turns = plan_job_variations(
             theme=req.theme,
             count=initial_count,
             start_index=1,
             base_prompt=req.base_prompt,
-            aspect_ratio=req.aspect_ratio,
+            aspect_ratio=effective_primary_ratio,
             model=req.model,
             reference_mode=req.reference_mode,
             reference_strength=ref_strength,
@@ -739,6 +754,7 @@ def api_create_job(req: CreateJobRequest) -> Dict[str, Any]:
             realism_mode=clean_realism,
             subject_focus=clean_subject_focus,
             subject_focus_weights=clean_focus_weights,
+            aspect_ratio_weights=clean_ratio_weights,
         )
     except ValueError as verr:
         raise HTTPException(status_code=400, detail=str(verr))
@@ -797,7 +813,8 @@ def api_create_job(req: CreateJobRequest) -> Dict[str, Any]:
         batch_size=req.batch_size,
         session_cap=req.session_cap,
         cycle_references=req.cycle_references,
-        aspect_ratio=req.aspect_ratio,
+        aspect_ratio=effective_primary_ratio,
+        aspect_ratio_weights=clean_ratio_weights,
         metadata_language=req.metadata_language,
         metadata_export_mode=export_mode,
         include_prompt_csv=clean_inc_prompt,
@@ -949,6 +966,23 @@ def api_update_job(job_id: int, req: UpdateJobRequest) -> Dict[str, Any]:
             updates["subject_focus_weights"]
         )
 
+    if "aspect_ratio_weights" in updates:
+        target_model_info = PROVIDER_MODELS.get(
+            str(updates.get("model") or existing.get("model") or "")
+        )
+        allowed_r = (
+            target_model_info.get("supported_aspect_ratios")
+            if target_model_info
+            else None
+        )
+        norm_rw = normalize_aspect_ratio_weights(
+            updates["aspect_ratio_weights"],
+            allowed_ratios=allowed_r,
+        )
+        updates["aspect_ratio_weights"] = norm_rw
+        if norm_rw and "aspect_ratio" not in updates:
+            updates["aspect_ratio"] = max(norm_rw.items(), key=lambda kv: kv[1])[0]
+
     replan_unlocked_flag = bool(updates.pop("replan_unlocked", False))
     new_export_root = str(updates.pop("export_root_dir", "") or "").strip()
 
@@ -1073,6 +1107,7 @@ def api_update_job(job_id: int, req: UpdateJobRequest) -> Dict[str, Any]:
                 realism_mode=refreshed.get("realism_mode"),
                 subject_focus=str(refreshed.get("subject_focus") or "balanced"),
                 subject_focus_weights=refreshed.get("subject_focus_weights"),
+                aspect_ratio_weights=refreshed.get("aspect_ratio_weights"),
             )
             db.create_generations_bulk(job_id, new_turns)
         updated = db.get_job(job_id) or refreshed
@@ -1082,6 +1117,7 @@ def api_update_job(job_id: int, req: UpdateJobRequest) -> Dict[str, Any]:
             "theme",
             "base_prompt",
             "aspect_ratio",
+            "aspect_ratio_weights",
             "preset_id",
             "fixed_elements",
             "variation_axes",
@@ -1103,7 +1139,10 @@ def api_update_job(job_id: int, req: UpdateJobRequest) -> Dict[str, Any]:
         job_rm = updated.get("realism_mode")
         job_sf = str(updated.get("subject_focus") or "balanced")
         job_sfw = updated.get("subject_focus_weights")
+        job_ar = str(updated.get("aspect_ratio") or "1:1")
+        job_arw = updated.get("aspect_ratio_weights") or {}
         focus_changed = ("subject_focus" in updates) or ("subject_focus_weights" in updates)
+        ratio_changed = ("aspect_ratio" in updates) or ("aspect_ratio_weights" in updates)
         unlocked_planned = [
             g
             for g in (updated.get("generations") or [])
@@ -1113,6 +1152,12 @@ def api_update_job(job_id: int, req: UpdateJobRequest) -> Dict[str, Any]:
             count=len(unlocked_planned),
             subject_focus=job_sf,
             weights=job_sfw,
+            start_index=1,
+        )
+        recomputed_ratios = build_aspect_ratio_schedule(
+            count=len(unlocked_planned),
+            fallback_ratio=job_ar,
+            weights=job_arw,
             start_index=1,
         )
         for u_pos, gen in enumerate(unlocked_planned):
@@ -1153,10 +1198,17 @@ def api_update_job(job_id: int, req: UpdateJobRequest) -> Dict[str, Any]:
                 elif target_tier != "balanced" and turn_axes.get("custom_axis_label"):
                     turn_label = str(turn_axes["custom_axis_label"])
 
+            shot_ratio = (
+                recomputed_ratios[u_pos]
+                if (ratio_changed or not gen.get("aspect_ratio")) and u_pos < len(recomputed_ratios)
+                else str(gen.get("aspect_ratio") or job_ar)
+            )
+            turn_axes["aspect_ratio"] = shot_ratio
+
             new_prompt = compose_prompt_from_axes(
                 theme=updated["theme"],
                 base_prompt=updated.get("base_prompt") or "",
-                aspect_ratio=updated.get("aspect_ratio") or "1:1",
+                aspect_ratio=shot_ratio,
                 fixed_elements=job_fixed,
                 turn_axes=turn_axes,
                 has_reference=bool(gen.get("reference_id")),
@@ -1172,6 +1224,7 @@ def api_update_job(job_id: int, req: UpdateJobRequest) -> Dict[str, Any]:
             )
             db.update_generation(
                 gen["id"],
+                aspect_ratio=shot_ratio,
                 fixed_elements=job_fixed,
                 variation_axes=turn_axes,
                 prompt_final=new_prompt,
@@ -1270,6 +1323,7 @@ def api_replan_job(job_id: int) -> Dict[str, Any]:
         realism_mode=refreshed.get("realism_mode"),
         subject_focus=str(refreshed.get("subject_focus") or "balanced"),
         subject_focus_weights=refreshed.get("subject_focus_weights"),
+        aspect_ratio_weights=refreshed.get("aspect_ratio_weights"),
     )
 
     db.create_generations_bulk(job_id, new_turns)
@@ -1313,11 +1367,14 @@ def api_add_generation(job_id: int, req: AddGenerationRequest) -> Dict[str, Any]
             realism_mode=job.get("realism_mode"),
             subject_focus=str(job.get("subject_focus") or "balanced"),
             subject_focus_weights=job.get("subject_focus_weights"),
+            aspect_ratio_weights=job.get("aspect_ratio_weights"),
         )[0]
         prompt_final = planned["prompt_final"]
         turn_axes = planned["variation_axes"]
         fixed_el = planned["fixed_elements"]
         ref_id = req.reference_id if req.reference_id is not None else planned["reference_id"]
+        shot_ratio = planned.get("aspect_ratio") or (job.get("aspect_ratio") or "1:1")
+    shot_ratio_final = shot_ratio if not (req.prompt_final and req.prompt_final.strip()) else (job.get("aspect_ratio") or "1:1")
 
     db.create_generation(
         job_id=job_id,
@@ -1327,6 +1384,7 @@ def api_add_generation(job_id: int, req: AddGenerationRequest) -> Dict[str, Any]
         reference_id=ref_id,
         fixed_elements=fixed_el,
         variation_axes=turn_axes,
+        aspect_ratio=shot_ratio_final,
         is_locked=False,
         status="planned",
     )
@@ -1440,6 +1498,14 @@ def api_update_generation(gen_id: int, req: UpdateGenerationRequest) -> Dict[str
         updates["fixed_elements"] = req.fixed_elements
     if req.variation_axes is not None:
         updates["variation_axes"] = req.variation_axes
+    if req.aspect_ratio is not None:
+        clean_ratio = req.aspect_ratio.strip()
+        if clean_ratio not in ASPECT_RATIOS:
+            raise HTTPException(status_code=400, detail=f"Unsupported aspect_ratio '{clean_ratio}'.")
+        updates["aspect_ratio"] = clean_ratio
+        merged_axes = dict(updates.get("variation_axes") or gen.get("variation_axes") or {})
+        merged_axes["aspect_ratio"] = clean_ratio
+        updates["variation_axes"] = merged_axes
 
     if req.prompt_final is not None:
         clean_pf = req.prompt_final.strip()
@@ -1451,15 +1517,23 @@ def api_update_generation(gen_id: int, req: UpdateGenerationRequest) -> Dict[str
         req.variation_axes is not None
         or req.clear_reference
         or req.reference_id is not None
+        or req.aspect_ratio is not None
     ):
-        # Always rebuild prompt_final when the operator explicitly edits this shot's axes or reference (even if locked!)
+        # Always rebuild prompt_final when the operator explicitly edits this shot's axes, ratio, or reference (even if locked!)
         ref_id = updates.get("reference_id", gen.get("reference_id"))
-        turn_axes = req.variation_axes if req.variation_axes is not None else (gen.get("variation_axes") or {})
+        turn_axes = updates.get("variation_axes") or gen.get("variation_axes") or {}
+        eff_shot_ratio = str(
+            updates.get("aspect_ratio")
+            or gen.get("aspect_ratio")
+            or turn_axes.get("aspect_ratio")
+            or job.get("aspect_ratio")
+            or "1:1"
+        )
         job_va = job.get("variation_axes") or {}
         updates["prompt_final"] = compose_prompt_from_axes(
             theme=job["theme"],
             base_prompt=job.get("base_prompt") or "",
-            aspect_ratio=job.get("aspect_ratio") or "1:1",
+            aspect_ratio=eff_shot_ratio,
             fixed_elements=req.fixed_elements or gen.get("fixed_elements") or job.get("fixed_elements") or {},
             turn_axes=turn_axes,
             has_reference=bool(ref_id),

@@ -114,6 +114,7 @@ export interface PlanScreenProps {
       reference_id?: number | null
       clear_reference?: boolean
       is_locked?: boolean
+      aspect_ratio?: string
       variation_axes?: TurnVariationAxes
     }
   ) => Promise<void>
@@ -831,8 +832,14 @@ export function PlanScreen({
               <strong className="font-medium text-[#F5F5F5]">
                 {job.category || "Art"}
               </strong>{" "}
-              · {job.aspect_ratio} ·{" "}
-              {(job.export_image_format || "original").toUpperCase()} ·
+              ·{" "}
+              {job.aspect_ratio_weights &&
+              Object.keys(job.aspect_ratio_weights).length > 1
+                ? `Mix ${Object.entries(job.aspect_ratio_weights)
+                    .map(([k, v]) => `${v}% ${k}`)
+                    .join(" · ")}`
+                : job.aspect_ratio}{" "}
+              · {(job.export_image_format || "original").toUpperCase()} ·
             </span>
             {currentExportMode === "none" ? (
               <span>Images only</span>
@@ -994,13 +1001,38 @@ export function PlanScreen({
 
         {/* 4. Aspect Ratio */}
         <div className="flex flex-col gap-1 rounded border border-[#262626] bg-[#1C1C1C] px-2.5 py-2">
-          <span className="text-[10px] font-medium text-[#8A8A8A]">Aspect ratio</span>
+          <div className="flex items-center justify-between gap-1">
+            <span className="text-[10px] font-medium text-[#8A8A8A]">Aspect ratio</span>
+            {job.aspect_ratio_weights &&
+              Object.keys(job.aspect_ratio_weights).length > 1 && (
+                <span className="rounded border border-[#383838] bg-[#262626] px-1 py-0.2 font-mono-tech text-[9px] text-[#D4D4D4]">
+                  Mix %
+                </span>
+              )}
+          </div>
           <select
-            value={job.aspect_ratio || "1:1"}
-            onChange={(e) => onUpdateJob(job.id, { aspect_ratio: e.target.value })}
+            value={
+              job.aspect_ratio_weights &&
+              Object.keys(job.aspect_ratio_weights).length > 1
+                ? "__mix__"
+                : job.aspect_ratio || "1:1"
+            }
+            onChange={(e) => {
+              const v = e.target.value
+              if (v === "__mix__") return
+              void onUpdateJob(job.id, { aspect_ratio: v, aspect_ratio_weights: {} })
+            }}
             className="h-7 rounded border border-[#2E2E2E] bg-[#262626] px-1.5 font-mono-tech text-xs font-semibold text-[#F5F5F5] outline-none"
           >
-            {["1:1", "4:5", "9:16", "16:9", "3:2"].map((r) => (
+            {job.aspect_ratio_weights &&
+              Object.keys(job.aspect_ratio_weights).length > 1 && (
+                <option value="__mix__">
+                  Mix ({Object.entries(job.aspect_ratio_weights)
+                    .map(([k, w]) => `${w}% ${k}`)
+                    .join(" / ")})
+                </option>
+              )}
+            {["1:1", "4:5", "2:3", "9:16", "16:9", "3:2"].map((r) => (
               <option key={r} value={r}>
                 {r}
               </option>
@@ -2062,6 +2094,28 @@ export function PlanScreen({
                                     : "SCENE"}
                               </span>
                             )}
+                            <select
+                              value={
+                                gen.aspect_ratio ||
+                                gen.variation_axes?.aspect_ratio ||
+                                job.aspect_ratio ||
+                                "1:1"
+                              }
+                              disabled={gen.status === "generating"}
+                              onChange={(e) =>
+                                void onUpdateGeneration(gen.id, {
+                                  aspect_ratio: e.target.value,
+                                })
+                              }
+                              title="Tỷ lệ riêng cho tấm này"
+                              className="h-5 rounded border border-[#383838] bg-[#171717] px-1 font-mono-tech text-[10px] font-semibold text-[#D4D4D4] outline-none cursor-pointer"
+                            >
+                              {["1:1", "4:5", "2:3", "9:16", "16:9", "3:2"].map((r) => (
+                                <option key={r} value={r}>
+                                  {r}
+                                </option>
+                              ))}
+                            </select>
                           </div>
 
                           <div className="flex items-center gap-1">
