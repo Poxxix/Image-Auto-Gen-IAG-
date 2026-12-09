@@ -24,6 +24,7 @@ from config import (
     get_chrome_executable_path,
     get_slot_profile_dir,
     normalize_cdp_slots,
+    normalize_realism_mode,
 )
 from modules.app_logging import logger
 from modules.reference_sources.image_utils import (
@@ -1832,26 +1833,50 @@ def _extract_muse_full_res_via_lightbox(
 ) -> Optional[bytes]:
     """
     Upgrades a Muse chat thumbnail (`~498px`) to its master 2K image (`~1600px` / `~2.5MP`)
-    by opening the `Open generated image` lightbox, waiting for an image distinct from
-    `thumb_src` with full pixel area, and closing the modal cleanly.
+    by opening the image lightbox (via `aria-label` or localized `<button>` ancestor wrapping
+    the thumbnail `<img>`), waiting for the high-res master image, and closing cleanly.
     """
     loc = page.locator('button[aria-label^="Open generated image"]:not([disabled])')
-    ready = False
+    opened = False
     for _ in range(10):
         try:
             if loc.count() > 0:
-                ready = True
+                try:
+                    loc.last.scroll_into_view_if_needed(timeout=2000)
+                except Exception:
+                    pass
+                loc.last.click(timeout=8000)
+                opened = True
+                break
+        except Exception:
+            pass
+        try:
+            clicked_fallback = bool(
+                page.evaluate(
+                    """(thumbSrc) => {
+                        const imgs = Array.from(document.querySelectorAll('img'));
+                        for (const im of imgs) {
+                            if ((im.currentSrc || im.src || '') !== thumbSrc) continue;
+                            const btn = im.closest('button');
+                            if (btn && !btn.disabled) {
+                                btn.scrollIntoView({ block: 'center', inline: 'center' });
+                                btn.click();
+                                return true;
+                            }
+                        }
+                        return false;
+                    }""",
+                    thumb_src,
+                )
+            )
+            if clicked_fallback:
+                opened = True
                 break
         except Exception:
             pass
         time.sleep(0.5)
-    if not ready:
-        return None
-
-    try:
-        loc.last.click(timeout=8000)
-    except Exception as exc:
-        logger.debug("Muse lightbox open click failed: %s", exc)
+    if not opened:
+        logger.debug("Muse lightbox open button not found/clickable for %s", thumb_src[:64])
         return None
 
     try:
@@ -1909,6 +1934,108 @@ def _extract_muse_full_res_via_lightbox(
                 pass
 
 
+_MUSE_FILM_BRAND_RE = re.compile(
+    r"\b(?:kodak\s+portra(?:\s+\d+)?|kodak\s+gold(?:\s+\d+)?|kodak\s+ektar(?:\s+\d+)?|"
+    r"kodak\s+ultramax(?:\s+\d+)?|kodak\s+tri[- ]?x(?:\s+\d+)?|kodak|"
+    r"fujifilm(?:\s+[a-z0-9-]+(?:\s+\d+)?)?|fuji\s+pro(?:\s+\d+)?|"
+    r"cinestill(?:\s+\d+\w*)?|ilford(?:\s+[a-z0-9-]+(?:\s+\d+)?)?)\b",
+    re.IGNORECASE,
+)
+
+_MUSE_STRUCTURED_LABEL_RE = re.compile(
+    r"(?:^|(?<=[.;!?]\s)|(?<=,\s))"
+    r"(?:Subject|Composition|Perspective|angle|Lighting|light|setting|Backdrop|"
+    r"Real-world optics|Material finish|Craft physics|Format|Hero spotlight|"
+    r"Detail focus|nuance|Creative scene staging|[A-Z][A-Za-z0-9 &/'-]{2,34}):\s+",
+    re.IGNORECASE,
+)
+
+_MUSE_REAL_WORLD_REWRITES: tuple[tuple[str, str], ...] = (
+    (r"\bdappled\s+outdoor\s+natural\s+sunlight\b", "soft overcast outdoor daylight"),
+    (r"\bwarm\s+golden[- ]hour\s+directional\s+light\b", "even natural afternoon daylight"),
+    (r"\bgolden[- ]hour\s+(?:directional\s+)?light(?:ing)?\b", "even natural afternoon daylight"),
+    (r"\bhigh[- ]contrast\s+dramatic\s+key\s+light\b", "balanced natural side daylight"),
+    (r"\bcrisp\s+studio\s+rim\s+lighting\b", "even natural ambient light"),
+    (r"\bshallow\s+depth\s+of\s+field\b", "natural f/5.6 depth of focus"),
+    (r"\b(?:soft|creamy|heavy)\s+bokeh\b", "naturally readable background"),
+    (r"\bbokeh\b", "naturally readable background"),
+    (r"\beditorial\s+photography\b", "documentary candid photography"),
+)
+
+
+def _adapt_prompt_for_muse(
+    prompt_final: str,
+    *,
+    realism_mode: str = "real_world",
+    has_reference: bool = False,
+) -> str:
+    """
+    Rewrites structured Studio prompts into clean natural prose tailored for Muse:
+    1. Removes literal film brand names (e.g. Kodak Portra 400) so Muse doesn't draw film borders/text.
+    2. Strips structured key-value labels (`Subject:`, `Composition:`, `Format: ... (#1)`) that
+       trigger Muse's agentic prompt-rewriter to add commercial/CGI sheen.
+    3. When `realism_mode == 'real_world'`, softens bokeh/golden-glow phrases and appends
+       calibrated everyday-photo or matte-2D-craft realism cues (skipped for `creative_fantasy`).
+    """
+    eff_rm = normalize_realism_mode(realism_mode, default="real_world")
+    txt = " ".join(str(prompt_final or "").split()).strip()
+    if not txt:
+        return ""
+
+    # 1. Prevent Muse from rendering literal film rebates or brand labels
+    txt = _MUSE_FILM_BRAND_RE.sub("natural color film", txt)
+    txt = re.sub(r"\bpolaroid\b", "candid snapshot", txt, flags=re.IGNORECASE)
+    txt = re.sub(r"\bnatural color film(?:\s+natural color film)+\b", "natural color film", txt, flags=re.IGNORECASE)
+
+    # 2. Strip turn numbers `(#12)`, semicolons, and robotic key-value labels
+    txt = re.sub(r"\s*\(#\d+\)", "", txt)
+    txt = _MUSE_STRUCTURED_LABEL_RE.sub("", txt)
+    txt = re.sub(r"\s*;\s*", ", ", txt)
+    txt = re.sub(r"\bauthentic unretouched capture,\s*no text,\s*borders,\s*or watermarks\.?", "", txt, flags=re.IGNORECASE)
+    txt = re.sub(r",\s*,+", ", ", txt)
+    txt = re.sub(r"\.\s*\.+", ".", txt)
+    txt = re.sub(r"\s{2,}", " ", txt).strip(" ,;")
+
+    if eff_rm == "real_world":
+        for pat, repl in _MUSE_REAL_WORLD_REWRITES:
+            txt = re.sub(pat, repl, txt, flags=re.IGNORECASE)
+        txt = re.sub(r"\s{2,}", " ", txt).strip(" ,;")
+
+        is_flat_art = bool(
+            re.search(
+                r"\b(?:watercolor|pencil|charcoal|sketch|drawing|acrylic|oil\s+paint|"
+                r"gouache|pastel|flash\s+sheet|illustration|flat\s+2d|tattoo\s+flash)\b",
+                txt,
+                flags=re.IGNORECASE,
+            )
+        )
+        if is_flat_art:
+            grounding = (
+                "Authentic matte hand-crafted pigment on real physical paper or canvas tooth "
+                "under even natural daylight, crisp fine brushwork and linework, zero glossy "
+                "digital airbrush, zero CGI glow, no borders or text."
+            )
+        else:
+            grounding = (
+                "Unedited candid everyday photograph with natural f/5.6 focus so the background "
+                "stays naturally readable (no heavy creamy bokeh), flat real ambient daylight, "
+                "unretouched skin pores and natural imperfections or raw tactile fabric grain, "
+                "zero studio glow, zero beauty retouching, zero glossy AI polish, no borders or text."
+            )
+        if not txt.endswith((".", "!", "?")):
+            txt += "."
+        txt = f"{txt} {grounding}"
+    elif eff_rm == "studio_clean":
+        if not txt.endswith((".", "!", "?")):
+            txt += "."
+        txt = f"{txt} Clean physical textures, zero glossy CGI sheen, no borders or text."
+
+    if not re.match(r"^(?:create|generate|draw|photograph|take)\b", txt, flags=re.IGNORECASE):
+        lead = "Create a visual image using the attached reference: " if has_reference else "Create a visual image: "
+        txt = f"{lead}{txt}"
+    return txt
+
+
 def _extract_raw_bytes_via_cdp(
     context: Any,
     page: Any,
@@ -1941,33 +2068,50 @@ def _extract_raw_bytes_via_cdp(
 
     # 0. Muse (muse.ai): upgrade chat thumbnail blob (`~498px`) to master 2K blob (`~2.5MP`) via lightbox
     if "muse.ai" in (page_referer or "").lower() and src.startswith("blob:"):
+        thumb_w, thumb_h, thumb_area = 0, 0, 0
         try:
-            thumb_area = int(
-                page.evaluate(
-                    """(s) => {
-                        for (const im of document.querySelectorAll('img')) {
-                            if ((im.currentSrc || im.src || '') === s) {
-                                return (im.naturalWidth || 0) * (im.naturalHeight || 0);
-                            }
+            dims = page.evaluate(
+                """(s) => {
+                    for (const im of document.querySelectorAll('img')) {
+                        if ((im.currentSrc || im.src || '') === s) {
+                            const nw = im.naturalWidth || 0;
+                            const nh = im.naturalHeight || 0;
+                            return { w: nw, h: nh, area: nw * nh };
                         }
-                        return 0;
-                    }""",
-                    src,
-                )
-                or 0
-            )
+                    }
+                    return { w: 0, h: 0, area: 0 };
+                }""",
+                src,
+            ) or {}
+            thumb_w = int(dims.get("w") or 0)
+            thumb_h = int(dims.get("h") or 0)
+            thumb_area = int(dims.get("area") or 0)
         except Exception:
-            thumb_area = 0
-        raw_muse = _extract_muse_full_res_via_lightbox(page, src, thumb_area=thumb_area)
-        if raw_muse:
-            checked = _check(raw_muse)
-            if checked:
-                if log_fn:
-                    log_fn(
-                        f"Extracted full-res Muse master {checked['format']} image "
-                        f"({len(raw_muse) // 1024} KB, {checked['width']}x{checked['height']}) via lightbox."
-                    )
-                return checked
+            pass
+        for attempt in range(2):
+            if attempt > 0:
+                time.sleep(0.8)
+            raw_muse = _extract_muse_full_res_via_lightbox(page, src, thumb_area=thumb_area)
+            if raw_muse:
+                checked = _check(raw_muse)
+                if checked:
+                    if log_fn:
+                        log_fn(
+                            f"Extracted full-res Muse master {checked['format']} image "
+                            f"({len(raw_muse) // 1024} KB, {checked['width']}x{checked['height']}) via lightbox."
+                        )
+                    return checked
+        is_low_res_thumb = (
+            (thumb_w > 0 and thumb_h > 0 and min(thumb_w, thumb_h) <= 540)
+            or (0 < thumb_area < 500_000)
+        )
+        if is_low_res_thumb:
+            if log_fn:
+                log_fn(
+                    f"Muse lightbox master extraction failed for {thumb_w}x{thumb_h} chat thumbnail; "
+                    "blocking low-res fallback."
+                )
+            return None
 
     # 1. Try upgrading Gemini googleusercontent preview URLs to full master resolution (=s0) first
     full_res_urls = _build_full_res_googleusercontent_urls(src)
@@ -2616,6 +2760,7 @@ def generate_image_via_cdp(
     slot_id: int = 1,
     reference_strength: str = "balanced",
     soft_similarity_accept: bool = False,
+    realism_mode: str = "real_world",
 ) -> Dict[str, Any]:
     """
     Generates 1 image via Chrome CDP on the slot's `cdp_port` (`:9222..:9225`),
@@ -2731,12 +2876,19 @@ def generate_image_via_cdp(
         tracker = _CdpNetworkTracker()
         tracker.attach(page)
         try:
-            full_prompt = (
-                "Generate a new visual image now (output an image, not text). "
-                f"{prompt_final}"
-                if not prompt_final.lower().startswith(("generate ", "create "))
-                else prompt_final
-            )
+            if engine == "muse":
+                full_prompt = _adapt_prompt_for_muse(
+                    prompt_final,
+                    realism_mode=realism_mode,
+                    has_reference=attached_ref,
+                )
+            else:
+                full_prompt = (
+                    "Generate a new visual image now (output an image, not text). "
+                    f"{prompt_final}"
+                    if not prompt_final.lower().startswith(("generate ", "create "))
+                    else prompt_final
+                )
             _log("Sending visual generation prompt to browser session...")
             _send_chat_message(page, full_prompt, has_attachment=attached_ref)
             _hb()

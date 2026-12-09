@@ -80,6 +80,7 @@ def generate_image_for_turn(
     slot_id: int = 1,
     reference_strength: str = "balanced",
     soft_similarity_accept: bool = False,
+    realism_mode: str = "real_world",
 ) -> Dict[str, Any]:
     """Dispatches a single turn's image generation to the selected provider adapter."""
     from database.db_manager import db
@@ -118,6 +119,7 @@ def generate_image_for_turn(
             slot_id=slot_id,
             reference_strength=reference_strength,
             soft_similarity_accept=soft_similarity_accept,
+            realism_mode=realism_mode,
         )
     elif engine == "gemini_api":
         result = generate_image_via_gemini_api(

@@ -2,7 +2,7 @@ from io import BytesIO
 from typing import Any, Dict, Optional
 import zlib
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageFilter
 
 
 def _encode_pil_image(
@@ -11,10 +11,15 @@ def _encode_pil_image(
     exif_bytes: Optional[bytes] = None,
 ) -> bytes:
     out_buf = BytesIO()
-    fmt = (target_format or "WEBP").upper()
+    fmt = (target_format or "WEBP").strip().upper()
     if fmt in ("JPG", "JPEG"):
         rgb = rgba_or_rgb.convert("RGB")
-        save_kw: Dict[str, Any] = {"format": "JPEG", "quality": 95}
+        save_kw: Dict[str, Any] = {
+            "format": "JPEG",
+            "quality": 95,
+            "subsampling": 0,
+            "optimize": True,
+        }
         if exif_bytes:
             save_kw["exif"] = exif_bytes
         try:
@@ -43,12 +48,16 @@ def apply_natural_realism_finish_bytes(
     raw_bytes: bytes,
     strength: float = 1.0,
     seed: Optional[int] = None,
+    target_format: Optional[str] = None,
+    de_mush: bool = False,
 ) -> bytes:
     """
     Structure 1 Optical Sensor Micro-Grain & Anti-Plastic Tone Roll-off Finisher (~35ms pure PIL + NumPy):
-    1. Gently rolls off harsh clipped digital highlights (>212 luma) and tames synthetic neon oversaturation.
-    2. Injects subtle (~1.2% amplitude) luminance-weighted organic sensor/paper micro-grain concentrated in
+    1. Optionally applies halo-free luminance micro-sharpening (`de_mush=True`) for soft lossy WEBP sources.
+    2. Gently rolls off harsh clipped digital highlights (>212 luma) and tames synthetic neon oversaturation.
+    3. Injects subtle (~1.2% amplitude) luminance-weighted organic sensor/paper micro-grain concentrated in
        smooth midtones (preserving crisp black tattoo/charcoal linework and clean white margins).
+    4. Encodes directly in one pass into `target_format` (or preserves `orig_format` when omitted).
     """
     if not raw_bytes or len(raw_bytes) < 512:
         return raw_bytes
@@ -66,6 +75,16 @@ def apply_natural_realism_finish_bytes(
         return raw_bytes
 
     rgb = arr[:, :, :3].astype(np.float32)
+
+    # 0. Gentle halo-free luminance de-mush for heavily compressed WEBP sources (e.g. Muse)
+    if de_mush:
+        luma_2d = 0.299 * rgb[:, :, 0] + 0.587 * rgb[:, :, 1] + 0.114 * rgb[:, :, 2]
+        luma_im = Image.fromarray(np.clip(np.round(luma_2d), 0.0, 255.0).astype(np.uint8), mode="L")
+        blur_2d = np.array(luma_im.filter(ImageFilter.GaussianBlur(radius=1.1)), dtype=np.float32)
+        detail = luma_2d - blur_2d
+        soft_gate = np.clip((np.abs(detail) - 2.2) / 2.2, 0.0, 1.0)
+        boost = np.clip(detail * soft_gate * 0.42, -16.0, 16.0)[:, :, None]
+        rgb = np.clip(rgb + boost, 0.0, 255.0)
 
     # 1. Compute luminance Y in [0..255]
     luma = (0.299 * rgb[:, :, 0] + 0.587 * rgb[:, :, 1] + 0.114 * rgb[:, :, 2])[:, :, None]
@@ -102,4 +121,12 @@ def apply_natural_realism_finish_bytes(
     else:
         out_im = Image.fromarray(finished_rgb, mode="RGB")
 
-    return _encode_pil_image(out_im, target_format=orig_format, exif_bytes=exif_bytes)
+    norm_target = (target_format or "").strip().upper()
+    if norm_target in ("", "ORIGINAL"):
+        eff_format = orig_format
+    elif norm_target in ("JPG", "JPEG"):
+        eff_format = "JPEG"
+    else:
+        eff_format = norm_target
+
+    return _encode_pil_image(out_im, target_format=eff_format, exif_bytes=exif_bytes)

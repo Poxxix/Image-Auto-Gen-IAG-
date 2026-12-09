@@ -8,9 +8,11 @@ from config import (
     CDP_PORT,
     DEFAULT_PICASSY_CATEGORIES,
     MAX_CDP_SLOTS,
+    get_recommended_realism_mode_for_category,
     normalize_cdp_slots,
     normalize_export_image_format,
     normalize_metadata_export_mode,
+    normalize_realism_mode,
     normalize_reference_strength,
 )
 from database.db_manager import db, now_iso
@@ -839,6 +841,10 @@ class JobRunner:
                 "timeout_sec": 18.0,
             }
 
+        eff_realism_mode = normalize_realism_mode(
+            job.get("realism_mode"),
+            default=get_recommended_realism_mode_for_category(job.get("category")),
+        )
         img_result: Optional[Dict[str, Any]] = None
         try:
             img_result = generate_image_for_turn(
@@ -856,6 +862,7 @@ class JobRunner:
                 slot_id=slot_id,
                 reference_strength=ref_strength,
                 soft_similarity_accept=soft_sim_accept,
+                realism_mode=eff_realism_mode,
             )
             with self._lock:
                 self._slot_turns_since_recycle[slot_id] = (

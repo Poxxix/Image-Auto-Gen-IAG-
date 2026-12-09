@@ -286,6 +286,7 @@ def run_cdp_image_turn_isolated(
     slot_id: int = 1,
     reference_strength: str = "balanced",
     soft_similarity_accept: bool = False,
+    realism_mode: str = "real_world",
 ) -> Dict[str, Any]:
     tmp = tempfile.NamedTemporaryFile(prefix="_studio_cdp_", suffix=".bin", delete=False)
     bytes_path = tmp.name
@@ -303,6 +304,7 @@ def run_cdp_image_turn_isolated(
                 "check_ref_similarity": check_ref_similarity,
                 "reference_strength": reference_strength,
                 "soft_similarity_accept": soft_similarity_accept,
+                "realism_mode": realism_mode,
                 "recycle_tab": recycle_tab,
                 "metadata_request": metadata_request,
                 "cdp_port": cdp_port,
@@ -388,6 +390,7 @@ def _worker_entrypoint() -> None:
                 slot_id=int(payload.get("slot_id") or 1),
                 reference_strength=str(payload.get("reference_strength") or "balanced"),
                 soft_similarity_accept=bool(payload.get("soft_similarity_accept", False)),
+                realism_mode=str(payload.get("realism_mode") or "real_world"),
             )
             raw_bytes = result.pop("raw_bytes")
             result.pop("core_luma20", None)

@@ -221,16 +221,22 @@ def save_generated_image_atomically(
             grain_enabled = True
         should_finish = grain_enabled and (eff_rm == "real_world")
 
+    target_fmt = normalize_export_image_format(preferred_format)
+    is_muse_source = "muse" in str(job.get("model") or "").lower()
     working_bytes = raw_bytes
     working_info = precomputed_info
+    already_encoded_target = False
     if should_finish:
         try:
             working_bytes = apply_natural_realism_finish_bytes(
                 raw_bytes,
                 strength=1.0,
                 seed=int(job.get("id") or 1) * 997 + idx,
+                target_format=(None if target_fmt in ("original", "") else target_fmt),
+                de_mush=is_muse_source,
             )
             working_info = None
+            already_encoded_target = True
         except Exception:
             working_bytes = raw_bytes
 
@@ -242,9 +248,8 @@ def save_generated_image_atomically(
         and working_info.get("md5")
         else inspect_image_bytes(working_bytes)
     )
-    target_fmt = normalize_export_image_format(preferred_format)
 
-    if target_fmt in ("original", "", orig_info["ext"]):
+    if already_encoded_target or target_fmt in ("original", "", orig_info["ext"]):
         final_bytes = working_bytes
         ext = orig_info["ext"]
         final_info = orig_info
@@ -255,7 +260,12 @@ def save_generated_image_atomically(
             if target_fmt == "jpg":
                 ext = "jpg"
                 rgb = im.convert("RGB")
-                save_kw: Dict[str, Any] = {"format": "JPEG", "quality": 95}
+                save_kw: Dict[str, Any] = {
+                    "format": "JPEG",
+                    "quality": 95,
+                    "subsampling": 0,
+                    "optimize": True,
+                }
                 if exif_bytes:
                     save_kw["exif"] = exif_bytes
                 try:
