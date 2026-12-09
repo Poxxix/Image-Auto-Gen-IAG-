@@ -62,6 +62,10 @@ _TOOL_UNAVAILABLE_PATTERNS = (
     "cannot directly generate or render images",
     "cannot directly output a visual image",
     "as a language model, i am not designed to",
+    "i can create more images as soon as your limit resets",
+    "as soon as your limit resets",
+    "reached your image generation limit",
+    "đã đạt giới hạn tạo hình ảnh",
     "không có quyền truy cập vào công cụ tạo",
     "công cụ tạo hình ảnh hiện không khả dụng",
     "là một mô hình ngôn ngữ",
@@ -1671,6 +1675,93 @@ def _inpage_fetch_bytes(page: Any, target_url: str) -> Optional[bytes]:
     return None
 
 
+def _inpage_canvas_extract_bytes(page: Any, target_src: str) -> Optional[bytes]:
+    """
+    Extracts lossless PNG pixels directly from an already-decoded `<img>` in the live DOM
+    at its full `naturalWidth x naturalHeight` via offscreen `<canvas>`.
+    Crucially, this works even when Gemini revokes a `blob:` URL immediately after decode
+    (where `fetch(blobUrl)` throws `TypeError: Failed to fetch`).
+    """
+    if not target_src:
+        return None
+    try:
+        data_url = page.evaluate(
+            """(targetSrc) => {
+                try {
+                    const imgs = Array.from(document.querySelectorAll('img'));
+                    let im = null;
+                    for (let i = imgs.length - 1; i >= 0; i--) {
+                        const cand = imgs[i];
+                        if ((cand.currentSrc || cand.src || '') === targetSrc || (cand.src || '') === targetSrc) {
+                            im = cand;
+                            break;
+                        }
+                    }
+                    if (!im || !im.complete || (im.naturalWidth || 0) < 256 || (im.naturalHeight || 0) < 256) {
+                        return null;
+                    }
+                    const canvas = document.createElement('canvas');
+                    canvas.width = im.naturalWidth;
+                    canvas.height = im.naturalHeight;
+                    const ctx = canvas.getContext('2d');
+                    if (!ctx) return null;
+                    ctx.drawImage(im, 0, 0);
+                    const url = canvas.toDataURL('image/png');
+                    return (url && url.startsWith('data:image/png;base64,')) ? url : null;
+                } catch (e) {
+                    return null;
+                }
+            }""",
+            target_src,
+        )
+        if data_url and isinstance(data_url, str) and "," in data_url:
+            b64_part = data_url.split(",", 1)[1]
+            raw = base64.b64decode(b64_part)
+            if raw and len(raw) >= 4096:
+                return raw
+    except Exception:
+        pass
+    return None
+
+
+def _read_quarantine_download(
+    qdir: Path,
+    before_names: set[str],
+    wait_sec: float = 6.0,
+) -> Optional[bytes]:
+    """
+    Reads a newly downloaded image written into `qdir` by Chrome when CDP
+    `Browser.setDownloadBehavior(allowAndName)` bypasses Playwright's `dl_obj.save_as()`.
+    """
+    deadline = time.time() + max(0.5, float(wait_sec))
+    while time.time() < deadline:
+        try:
+            entries = [p for p in qdir.iterdir() if p.is_file() and p.name not in before_names]
+        except Exception:
+            entries = []
+
+        has_partial = any(
+            p.name.endswith((".crdownload", ".tmp")) for p in entries
+        )
+        finished = [
+            p
+            for p in entries
+            if not p.name.startswith("_studio_dl_")
+            and not p.name.endswith((".crdownload", ".tmp"))
+        ]
+        if finished and not has_partial:
+            finished.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+            for cand in finished:
+                try:
+                    data = cand.read_bytes()
+                    if data and len(data) >= 4096:
+                        return data
+                except Exception:
+                    continue
+        time.sleep(0.2)
+    return None
+
+
 def _context_request_bytes(
     context: Any,
     target_url: str,
@@ -1845,7 +1936,21 @@ def _extract_raw_bytes_via_cdp(
                     )
                 return checked
 
-    # 4. Inline browser context navigation (pure `=s0` inline URLs for http(s) only — blob: uses step 3 in-page fetch)
+    # 3.5 For revoked blob: URLs (e.g. modern Gemini renders 2048x2048 into <img> and revokes the blob URL),
+    # extract lossless PNG pixels straight from the decoded DOM <img> before falling back to UI download buttons.
+    if src.startswith("blob:"):
+        raw_canvas = _inpage_canvas_extract_bytes(page, src)
+        if raw_canvas:
+            checked = _check(raw_canvas)
+            if checked:
+                if log_fn:
+                    log_fn(
+                        f"Extracted full-res {checked['format']} image ({len(raw_canvas) // 1024} KB, "
+                        f"{checked['width']}x{checked['height']}) via lossless canvas read."
+                    )
+                return checked
+
+    # 4. Inline browser context navigation (pure `=s0` inline URLs for http(s) only — blob: uses step 3/3.5)
     if src.startswith("http"):
         dl_page = None
         try:
@@ -1878,6 +1983,18 @@ def _extract_raw_bytes_via_cdp(
                 except Exception:
                     pass
 
+        # 4.5 Last in-page fallback for http(s) images if cross-origin allows canvas read
+        raw_canvas_http = _inpage_canvas_extract_bytes(page, src)
+        if raw_canvas_http:
+            checked = _check(raw_canvas_http)
+            if checked:
+                if log_fn:
+                    log_fn(
+                        f"Extracted full-res {checked['format']} image ({len(raw_canvas_http) // 1024} KB, "
+                        f"{checked['width']}x{checked['height']}) via lossless canvas read."
+                    )
+                return checked
+
     # 5. Last resort: native download button isolated inside CDP quarantine folder (`data/.cdp_downloads_tmp`)
     try:
         dl_selectors = [
@@ -1897,18 +2014,38 @@ def _extract_raw_bytes_via_cdp(
             btns = page.query_selector_all(d_sel)
             if btns and btns[-1].is_visible():
                 qdir = _get_cdp_download_quarantine_dir()
+                before_names = {p.name for p in qdir.iterdir() if p.is_file()}
                 tmp_dl = tempfile.NamedTemporaryFile(
                     prefix="_studio_dl_", suffix=".bin", dir=str(qdir), delete=False
                 )
                 tmp_file = Path(tmp_dl.name)
                 tmp_dl.close()
                 dl_obj = None
+                raw_dl = b""
                 try:
                     with page.expect_download(timeout=22000) as dl_info:
                         btns[-1].click()
                     dl_obj = dl_info.value
-                    dl_obj.save_as(str(tmp_file))
-                    raw_dl = tmp_file.read_bytes()
+                    try:
+                        dl_obj.save_as(str(tmp_file))
+                        raw_dl = tmp_file.read_bytes()
+                    except Exception as save_as_exc:
+                        logger.debug(
+                            "Playwright dl_obj.save_as fallback to quarantine dir: %s",
+                            save_as_exc,
+                        )
+                        raw_dl = b""
+                    if not raw_dl or len(raw_dl) < 4096:
+                        q_bytes = _read_quarantine_download(qdir, before_names, wait_sec=6.0)
+                        if q_bytes:
+                            raw_dl = q_bytes
+                except ReferenceTooSimilarError:
+                    raise
+                except Exception as expect_exc:
+                    logger.debug("expect_download fallback to quarantine dir: %s", expect_exc)
+                    q_bytes = _read_quarantine_download(qdir, before_names, wait_sec=5.0)
+                    if q_bytes:
+                        raw_dl = q_bytes
                 finally:
                     tmp_file.unlink(missing_ok=True)
                     if dl_obj is not None:
@@ -1917,18 +2054,20 @@ def _extract_raw_bytes_via_cdp(
                         except Exception:
                             pass
                     _purge_cdp_download_quarantine()
-                checked = _check(raw_dl)
-                if checked:
-                    if log_fn:
-                        log_fn(
-                            f"Extracted original {checked['format']} image ({len(raw_dl) // 1024} KB, "
-                            f"{checked['width']}x{checked['height']}) via native download."
-                        )
-                    return checked
+                if raw_dl and len(raw_dl) >= 4096:
+                    checked = _check(raw_dl)
+                    if checked:
+                        if log_fn:
+                            log_fn(
+                                f"Extracted original {checked['format']} image ({len(raw_dl) // 1024} KB, "
+                                f"{checked['width']}x{checked['height']}) via native download."
+                            )
+                        return checked
                 break
     except ReferenceTooSimilarError:
         raise
-    except Exception:
+    except Exception as dl_exc:
+        logger.debug("Native download fallback error: %s", dl_exc)
         _purge_cdp_download_quarantine()
 
     return None
@@ -2474,6 +2613,7 @@ def generate_image_via_cdp(
             no_send_polls = 0
             idle_after_finish_polls = 0
             stable_ticks = 0
+            extract_fail_counts: Dict[str, int] = {}
 
             while time.time() - start_ts < max_wait_sec:
                 if should_abort and should_abort():
@@ -2603,6 +2743,18 @@ def generate_image_via_cdp(
                                 if inline_meta:
                                     extracted["inline_meta"] = inline_meta
                             return extracted
+
+                        nat_w = int(cand.get("naturalWidth") or 0)
+                        nat_h = int(cand.get("naturalHeight") or 0)
+                        if nat_w >= 256 and nat_h >= 256:
+                            fails = extract_fail_counts.get(cand_src, 0) + 1
+                            extract_fail_counts[cand_src] = fails
+                            if fails >= 2:
+                                raise RuntimeError(
+                                    f"Rendered image detected in {engine.upper()} DOM ({nat_w}x{nat_h}) "
+                                    "but could not be extracted."
+                                )
+                            continue
                         known_srcs.add(cand_src)
 
                     if last_sim_err is not None and not ignored_echo:
