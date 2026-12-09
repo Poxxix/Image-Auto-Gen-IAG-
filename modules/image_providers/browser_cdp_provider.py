@@ -65,6 +65,7 @@ _TOOL_UNAVAILABLE_PATTERNS = (
     "i can create more images as soon as your limit resets",
     "as soon as your limit resets",
     "reached your image generation limit",
+    "reached your limit",
     "đã đạt giới hạn tạo hình ảnh",
     "không có quyền truy cập vào công cụ tạo",
     "công cụ tạo hình ảnh hiện không khả dụng",
@@ -82,6 +83,9 @@ _TRANSIENT_BACKEND_ERROR_PATTERNS = (
     "unable to complete your request",
     "couldn't generate that image",
     "could not generate that image",
+    "can't generate that image",
+    "cannot generate that image",
+    "against my guidelines",
     "try your request again",
     "gặp lỗi khi thực hiện",
     "gặp sự cố khi thực hiện",
@@ -400,10 +404,6 @@ def _purge_cdp_download_quarantine(max_age_sec: float = 0.0) -> None:
         pass
 
 
-def _kill_port_9222_process() -> None:
-    _kill_port_process(CDP_PORT)
-
-
 def launch_chrome_slot(
     slot_id: int = 1,
     engine: str = "gemini",
@@ -508,14 +508,6 @@ def launch_chrome_slot(
         }
 
 
-def launch_chrome_ai_master(
-    engine: str = "gemini",
-    force_restart: bool = False,
-    slot_id: int = 1,
-) -> Dict[str, Any]:
-    return launch_chrome_slot(slot_id=slot_id, engine=engine, force_restart=force_restart)
-
-
 def _find_or_open_engine_page(
     context: Any,
     engine: str,
@@ -557,6 +549,13 @@ def _start_fresh_chat(page: Any, engine: str, log_fn: Callable[[str], None]) -> 
             cur_u = ""
         if engine == "chatgpt" and ("/c/" in cur_u or "/g/" in cur_u):
             return True
+        if engine == "muse":
+            clean_u = cur_u.rstrip("/")
+            if ("/thread/" in clean_u and not clean_u.endswith("/thread/new")) or clean_u in (
+                "https://muse.ai",
+                "https://www.muse.ai",
+            ):
+                return True
         return False
 
     try:
@@ -575,59 +574,60 @@ def _start_fresh_chat(page: Any, engine: str, log_fn: Callable[[str], None]) -> 
 
     log_fn(f"Opening fresh {engine.capitalize()} New Chat for isolated shot...")
     clicked_new = False
-    try:
-        clicked_new = bool(
-            page.evaluate(
-                """() => {
-                    const isReady = (el) => Boolean(
-                        el && el.offsetParent !== null && !el.disabled && el.getAttribute('aria-disabled') !== 'true'
-                    );
-                    const exactSelectors = [
-                        'button[data-testid="create-new-chat-button"]',
-                        'a[data-testid="create-new-chat-button"]',
-                        'button[data-test-id="new-chat-button"]',
-                        'a[data-test-id="new-chat-button"]',
-                        'button[aria-label="New chat"]',
-                        'a[aria-label="New chat"]',
-                        'button[aria-label="Cuộc trò chuyện mới"]',
-                        'a[aria-label="Cuộc trò chuyện mới"]'
-                    ];
-                    for (const s of exactSelectors) {
-                        for (const el of document.querySelectorAll(s)) {
-                            if (isReady(el)) {
+    if engine != "muse":
+        try:
+            clicked_new = bool(
+                page.evaluate(
+                    """() => {
+                        const isReady = (el) => Boolean(
+                            el && el.offsetParent !== null && !el.disabled && el.getAttribute('aria-disabled') !== 'true'
+                        );
+                        const exactSelectors = [
+                            'button[data-testid="create-new-chat-button"]',
+                            'a[data-testid="create-new-chat-button"]',
+                            'button[data-test-id="new-chat-button"]',
+                            'a[data-test-id="new-chat-button"]',
+                            'button[aria-label="New chat"]',
+                            'a[aria-label="New chat"]',
+                            'button[aria-label="Cuộc trò chuyện mới"]',
+                            'a[aria-label="Cuộc trò chuyện mới"]'
+                        ];
+                        for (const s of exactSelectors) {
+                            for (const el of document.querySelectorAll(s)) {
+                                if (isReady(el)) {
+                                    el.click();
+                                    return true;
+                                }
+                            }
+                        }
+                        const textMatches = Array.from(document.querySelectorAll('a, button'));
+                        for (const el of textMatches) {
+                            if (!isReady(el)) continue;
+                            const txt = (el.innerText || '').trim().toLowerCase();
+                            const aria = (el.getAttribute('aria-label') || '').trim().toLowerCase();
+                            if (txt === 'new chat' || txt === 'cuộc trò chuyện mới' || aria === 'new chat' || aria === 'cuộc trò chuyện mới') {
                                 el.click();
                                 return true;
                             }
                         }
-                    }
-                    const textMatches = Array.from(document.querySelectorAll('a, button'));
-                    for (const el of textMatches) {
-                        if (!isReady(el)) continue;
-                        const txt = (el.innerText || '').trim().toLowerCase();
-                        const aria = (el.getAttribute('aria-label') || '').trim().toLowerCase();
-                        if (txt === 'new chat' || txt === 'cuộc trò chuyện mới' || aria === 'new chat' || aria === 'cuộc trò chuyện mới') {
-                            el.click();
-                            return true;
-                        }
-                    }
-                    const fallbackSelectors = [
-                        'a[href="/app"]',
-                        'a[href="/"]'
-                    ];
-                    for (const s of fallbackSelectors) {
-                        for (const el of document.querySelectorAll(s)) {
-                            if (isReady(el)) {
-                                el.click();
-                                return true;
+                        const fallbackSelectors = [
+                            'a[href="/app"]',
+                            'a[href="/"]'
+                        ];
+                        for (const s of fallbackSelectors) {
+                            for (const el of document.querySelectorAll(s)) {
+                                if (isReady(el)) {
+                                    el.click();
+                                    return true;
+                                }
                             }
                         }
-                    }
-                    return false;
-                }"""
+                        return false;
+                    }"""
+                )
             )
-        )
-    except Exception:
-        clicked_new = False
+        except Exception:
+            clicked_new = False
 
     if clicked_new:
         for _ in range(12):
@@ -664,6 +664,7 @@ def _find_chat_input(page: Any) -> Any:
         "textarea#prompt-textarea",
         "div#prompt-textarea[contenteditable='true']",
         "div[contenteditable='true'][role='textbox']",
+        "textarea[aria-label='Message']",
         "textarea[placeholder]",
         "textarea",
     ]
@@ -694,7 +695,7 @@ def _ensure_authenticated(
     url_lower = (page.url or "").lower()
     if any(
         x in url_lower
-        for x in ("accounts.google.com", "auth0.com", "login", "/auth/", "signin")
+        for x in ("accounts.google.com", "auth0.com", "meta.com/login", "/login", "login", "/auth/", "signin")
     ):
         raise ProviderAuthError(
             f"{label} redirected to sign-in on Slot #{slot_id} (:{cdp_port}) ({page.url}). "
@@ -708,6 +709,14 @@ def _ensure_authenticated(
     ):
         try:
             page.goto(AI_ENGINES["gemini"]["url"], wait_until="domcontentloaded", timeout=25000)
+        except Exception:
+            pass
+
+    if engine == "muse" and any(
+        sub in url_lower for sub in ("/feed", "/ideas", "/goals", "/library")
+    ):
+        try:
+            page.goto(AI_ENGINES["muse"]["url"], wait_until="domcontentloaded", timeout=25000)
         except Exception:
             pass
 
@@ -735,6 +744,7 @@ def _clear_composer_attachments(page: Any) -> None:
                     '.file-preview-container button[aria-label*="Remove" i]',
                     'form button[aria-label*="Remove file" i]',
                     'form button[aria-label*="Remove attachment" i]',
+                    'button[aria-label="Remove attachment"]',
                     'form button[aria-label*="Xóa tệp" i]',
                     '[data-testid*="remove-attachment"]'
                 ];
@@ -767,6 +777,7 @@ def _has_composer_attachment(page: Any) -> bool:
                         '[data-testid*="attachment"]',
                         'form button[aria-label*="Remove file" i]',
                         'form button[aria-label*="Remove attachment" i]',
+                        'button[aria-label="Remove attachment"]',
                         'form button[aria-label*="Xóa tệp" i]',
                         'form img[src^="blob:"]',
                         'form img[src*="oaiusercontent"]',
@@ -819,9 +830,9 @@ def _wait_for_upload_settled(page: Any, timeout_sec: float = 14.0) -> None:
                         const st = window.getComputedStyle(preview);
                         if (parseFloat(st.opacity || '1') < 0.85) return true;
                     }
-                    const sendBtn = document.querySelector('button[data-testid="send-button"]');
+                    const sendBtn = document.querySelector('button[data-testid="send-button"], button[aria-label="Send"]');
                     if (sendBtn && sendBtn.offsetParent !== null && (sendBtn.disabled || sendBtn.getAttribute('aria-disabled') === 'true')) {
-                        const hasImgPreview = Boolean(document.querySelector('form img[src^="blob:"], form button[aria-label*="Remove file" i], form button[aria-label*="Remove attachment" i]'));
+                        const hasImgPreview = Boolean(document.querySelector('form img[src^="blob:"], form button[aria-label*="Remove file" i], form button[aria-label*="Remove attachment" i], button[aria-label="Remove attachment"]'));
                         if (hasImgPreview) return true;
                     }
                     return false;
@@ -1096,6 +1107,7 @@ def _send_chat_message(page: Any, message: str, has_attachment: bool = False) ->
                         "div#prompt-textarea[contenteditable='true']",
                         "textarea#prompt-textarea",
                         "div[contenteditable='true'][role='textbox']",
+                        "textarea[aria-label='Message']",
                         "textarea[placeholder]",
                         "textarea"
                     ];
@@ -1233,6 +1245,7 @@ def _inspect_generation_dom(page: Any) -> Dict[str, Any]:
                     'user-query',
                     '.user-query-container',
                     '[data-message-author-role="user"]',
+                    '[data-message-item="true"][data-message-role="user"]',
                     '[data-content-search-turn-key]'
                 ];
                 let userCount = 0;
@@ -1247,6 +1260,7 @@ def _inspect_generation_dom(page: Any) -> Dict[str, Any]:
                 const turnSelectors = [
                     'model-response',
                     '[data-message-author-role="assistant"]',
+                    '[data-message-item="true"][data-message-role="assistant"]',
                     '[data-response-body]',
                     '.response-container',
                     'message-content',
@@ -1283,6 +1297,7 @@ def _inspect_generation_dom(page: Any) -> Dict[str, Any]:
                 // 1. Check active composer Stop button
                 const stopBtnSelectors = [
                     'button.send-button.stop',
+                    'button[data-testid="hatch-composer-stop-button"]',
                     'button[aria-label*="Stop" i]',
                     'button[aria-label*="Dừng" i]',
                     'button[aria-label*="Ngừng" i]',
@@ -1351,6 +1366,9 @@ def _inspect_generation_dom(page: Any) -> Dict[str, Any]:
                         'message-actions button',
                         'button[data-testid="copy-turn-action-button"]',
                         'button[data-testid="good-response-turn-action-button"]',
+                        'button[aria-label="React"]',
+                        'button[aria-label="Reply"]',
+                        'button[aria-label^="Open generated image"]',
                         'button[aria-label="Copy image"]',
                         'button[aria-label="Download"]',
                         'button[aria-label="Copy message"]',
@@ -1403,8 +1421,8 @@ def _inspect_generation_dom(page: Any) -> Dict[str, Any]:
                 }
 
                 // Scan assistant images only (never collect user query attachments, composer previews, or dialogs)
-                const forbiddenAncestor = 'user-query, user-query-content, user-query-file-preview, .user-query-container, .query-content, .file-preview, .attachment-preview, [data-message-author-role="user"], rich-textarea, uploader, uploader-file-preview, mat-dialog-container, [role="dialog"]:not([class*="chat-frame"]), header, nav, aside';
-                const assistantWidgetSelector = 'generated-image, single-image, model-response, [data-message-author-role="assistant"], [data-response-body], [data-testid="generated-image-gallery"], [data-testid="generated-image-preview"], .response-container, [class*="imagegen"], article[data-testid^="conversation-turn-"]:has([data-message-author-role="assistant"])';
+                const forbiddenAncestor = 'user-query, user-query-content, user-query-file-preview, .user-query-container, .query-content, .file-preview, .attachment-preview, [data-message-author-role="user"], [data-message-item="true"][data-message-role="user"], rich-textarea, uploader, uploader-file-preview, mat-dialog-container, [role="dialog"]:not([class*="chat-frame"]), header, nav, aside';
+                const assistantWidgetSelector = 'generated-image, single-image, model-response, [data-message-author-role="assistant"], [data-message-item="true"][data-message-role="assistant"], button[aria-label^="Open generated image"], [data-response-body], [data-testid="generated-image-gallery"], [data-testid="generated-image-preview"], .response-container, [class*="imagegen"], article[data-testid^="conversation-turn-"]:has([data-message-author-role="assistant"])';
                 const rawImgs = Array.from(document.querySelectorAll('img'));
                 const images = [];
                 const seenSrcs = new Set();
@@ -1480,7 +1498,7 @@ def _inspect_generation_dom(page: Any) -> Dict[str, Any]:
 
                 let composerTextLen = 0;
                 const compInputs = document.querySelectorAll(
-                    "rich-textarea div[contenteditable='true'], div.ql-editor[contenteditable='true'], div.ProseMirror[contenteditable='true'], div#prompt-textarea[contenteditable='true'], div[contenteditable='true'][role='textbox'], textarea#prompt-textarea, textarea"
+                    "rich-textarea div[contenteditable='true'], div.ql-editor[contenteditable='true'], div.ProseMirror[contenteditable='true'], div#prompt-textarea[contenteditable='true'], div[contenteditable='true'][role='textbox'], textarea#prompt-textarea, textarea[aria-label='Message'], textarea"
                 );
                 for (const ci of compInputs) {
                     if (ci && ci.offsetParent !== null) {
@@ -1807,6 +1825,90 @@ def _url_cache_match_key(url: str) -> str:
     return u.split("?")[0].rsplit("=", 1)[0]
 
 
+def _extract_muse_full_res_via_lightbox(
+    page: Any,
+    thumb_src: str,
+    thumb_area: int = 0,
+) -> Optional[bytes]:
+    """
+    Upgrades a Muse chat thumbnail (`~498px`) to its master 2K image (`~1600px` / `~2.5MP`)
+    by opening the `Open generated image` lightbox, waiting for an image distinct from
+    `thumb_src` with full pixel area, and closing the modal cleanly.
+    """
+    loc = page.locator('button[aria-label^="Open generated image"]:not([disabled])')
+    ready = False
+    for _ in range(10):
+        try:
+            if loc.count() > 0:
+                ready = True
+                break
+        except Exception:
+            pass
+        time.sleep(0.5)
+    if not ready:
+        return None
+
+    try:
+        loc.last.click(timeout=8000)
+    except Exception as exc:
+        logger.debug("Muse lightbox open click failed: %s", exc)
+        return None
+
+    try:
+        min_master_area = max(1_100_000, int(thumb_area * 1.8))
+        full_src = ""
+        for _ in range(20):
+            time.sleep(0.5)
+            cand = page.evaluate(
+                """({ thumbSrc, minMasterArea }) => {
+                    const imgs = Array.from(document.querySelectorAll('img'));
+                    const masters = [];
+                    for (const im of imgs) {
+                        if (!im.complete) continue;
+                        const s = im.currentSrc || im.src || '';
+                        if (!s || s === thumbSrc) continue;
+                        const nw = im.naturalWidth || 0;
+                        const nh = im.naturalHeight || 0;
+                        const area = nw * nh;
+                        if (area >= minMasterArea || Math.min(nw, nh) >= 900) {
+                            masters.push({ src: s, area });
+                        }
+                    }
+                    if (!masters.length) return '';
+                    masters.sort((a, b) => b.area - a.area);
+                    return masters[0].src;
+                }""",
+                {"thumbSrc": thumb_src, "minMasterArea": min_master_area},
+            )
+            if cand:
+                full_src = cand
+                break
+
+        if not full_src:
+            return None
+
+        raw = _inpage_fetch_bytes(page, full_src)
+        if not raw or len(raw) < 4096:
+            raw = _inpage_canvas_extract_bytes(page, full_src)
+        return raw if raw and len(raw) >= 4096 else None
+    except Exception as exc:
+        logger.debug("Muse lightbox extraction error: %s", exc)
+        return None
+    finally:
+        try:
+            close_btn = page.locator('button[aria-label="Close"]')
+            if close_btn.count() > 0 and close_btn.first.is_visible():
+                close_btn.first.click(timeout=2500)
+            else:
+                page.keyboard.press("Escape")
+            time.sleep(0.3)
+        except Exception:
+            try:
+                page.keyboard.press("Escape")
+            except Exception:
+                pass
+
+
 def _extract_raw_bytes_via_cdp(
     context: Any,
     page: Any,
@@ -1836,6 +1938,36 @@ def _extract_raw_bytes_via_cdp(
             page_referer = page.url
     except Exception:
         pass
+
+    # 0. Muse (muse.ai): upgrade chat thumbnail blob (`~498px`) to master 2K blob (`~2.5MP`) via lightbox
+    if "muse.ai" in (page_referer or "").lower() and src.startswith("blob:"):
+        try:
+            thumb_area = int(
+                page.evaluate(
+                    """(s) => {
+                        for (const im of document.querySelectorAll('img')) {
+                            if ((im.currentSrc || im.src || '') === s) {
+                                return (im.naturalWidth || 0) * (im.naturalHeight || 0);
+                            }
+                        }
+                        return 0;
+                    }""",
+                    src,
+                )
+                or 0
+            )
+        except Exception:
+            thumb_area = 0
+        raw_muse = _extract_muse_full_res_via_lightbox(page, src, thumb_area=thumb_area)
+        if raw_muse:
+            checked = _check(raw_muse)
+            if checked:
+                if log_fn:
+                    log_fn(
+                        f"Extracted full-res Muse master {checked['format']} image "
+                        f"({len(raw_muse) // 1024} KB, {checked['width']}x{checked['height']}) via lightbox."
+                    )
+                return checked
 
     # 1. Try upgrading Gemini googleusercontent preview URLs to full master resolution (=s0) first
     full_res_urls = _build_full_res_googleusercontent_urls(src)
@@ -2322,14 +2454,20 @@ def _evaluate_cdp_turn_signals(
         and active_img_reqs == 0
         and loading_imgs == 0
     ):
+        min_idle_polls = 10 if engine == "muse" else 2
         if broken_imgs > 0 and idle_after_finish_polls >= 2:
             return "fail_transient", f"{engine.upper()} generated a broken/unloaded image element."
 
-        turn_completed = action_bar or (
-            send_ready
-            and (gen_finished > 0 or assistant_count > prev_assistant_count)
-            and idle_after_finish_polls >= 2
-        )
+        if engine == "muse":
+            turn_completed = (
+                action_bar or (send_ready and assistant_count > prev_assistant_count)
+            ) and idle_after_finish_polls >= min_idle_polls
+        else:
+            turn_completed = action_bar or (
+                send_ready
+                and (gen_finished > 0 or assistant_count > prev_assistant_count)
+                and idle_after_finish_polls >= min_idle_polls
+            )
         if turn_completed:
             if len(latest_text) > 10:
                 snippet = latest_text[:90].replace("\n", " ")
@@ -2347,7 +2485,7 @@ def _evaluate_cdp_turn_signals(
                 if not retried_explicit:
                     return "retry_image_prompt", "Assistant returned text only; requesting explicit image tool invocation..."
                 return "fail_transient", f'{engine.upper()} returned text instead of an image ("{snippet}...").'
-            if idle_after_finish_polls >= 2:
+            if idle_after_finish_polls >= min_idle_polls:
                 return "fail_transient", f"{engine.upper()} finished/stopped the turn without generating an image."
 
     # Silent hang ceiling when sockets/loaders freeze without any state changes
@@ -2674,6 +2812,14 @@ def generate_image_via_cdp(
                             and net["active_img_requests"] == 0
                         )
                     ):
+                        stable_ticks += 2
+                    elif new_imgs and not stop_vis:
+                        stable_ticks += 1
+                    else:
+                        stable_ticks = 0
+                elif engine == "muse":
+                    stop_vis = bool(state.get("stopVisible"))
+                    if new_imgs and not stop_vis and not streaming:
                         stable_ticks += 2
                     elif new_imgs and not stop_vis:
                         stable_ticks += 1

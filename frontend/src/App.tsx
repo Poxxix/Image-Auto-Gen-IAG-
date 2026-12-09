@@ -1081,20 +1081,30 @@ export function App() {
           onUpdateJob={handleUpdateJob}
           onJobSynced={(updatedJob) => updateJobInState(updatedJob)}
           onSkipTurn={handleSkipTurn}
-          onEnableSlot={(slotId) =>
-            handleLaunchCdp(
-              "gemini",
+          onEnableSlot={(slotId) => {
+            const activeModel =
+              activeJob?.model || status?.settings?.default_model || ""
+            const activeCdpEngine = activeModel.startsWith("chrome-cdp/")
+              ? activeModel.split("/")[1] || "gemini"
+              : "gemini"
+            return handleLaunchCdp(
+              activeCdpEngine,
               false,
               slotId || activeJob?.preferred_cdp_slot || 1
             )
-          }
-          onRestartBrowser={(slotId) =>
-            handleLaunchCdp(
-              "gemini",
+          }}
+          onRestartBrowser={(slotId) => {
+            const activeModel =
+              activeJob?.model || status?.settings?.default_model || ""
+            const activeCdpEngine = activeModel.startsWith("chrome-cdp/")
+              ? activeModel.split("/")[1] || "gemini"
+              : "gemini"
+            return handleLaunchCdp(
+              activeCdpEngine,
               true,
               slotId || activeJob?.active_cdp_slot || activeJob?.preferred_cdp_slot || 1
             )
-          }
+          }}
           onRetryMetadata={handleRetryMetadata}
           onDeleteGeneration={handleDeleteGeneration}
           onOpenFolder={handleOpenFolder}

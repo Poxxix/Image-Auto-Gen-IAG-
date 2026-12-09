@@ -1300,20 +1300,6 @@ export async function discoverPinterestReferences(
   })
 }
 
-export async function updateReference(
-  refId: number,
-  title: string
-): Promise<ReferenceItem> {
-  const data = await apiJson<{ reference: ReferenceItem }>(
-    `/api/references/${refId}`,
-    {
-      method: "PATCH",
-      body: JSON.stringify({ title }),
-    }
-  )
-  return data.reference
-}
-
 export async function deleteReference(refId: number): Promise<void> {
   await apiJson(`/api/references/${refId}`, { method: "DELETE" })
 }
@@ -1355,20 +1341,6 @@ export async function pickExportFolder(
     },
     95000
   )
-}
-
-export async function changeJobExportFolder(
-  jobId: number,
-  exportRootDir: string,
-  saveAsDefault = true
-): Promise<{ job: ImageSetJob; settings: StudioSettings }> {
-  return apiJson(`/api/jobs/${jobId}/change-folder`, {
-    method: "POST",
-    body: JSON.stringify({
-      export_root_dir: exportRootDir,
-      save_as_default: saveAsDefault,
-    }),
-  })
 }
 
 export async function launchCdpBrowser(

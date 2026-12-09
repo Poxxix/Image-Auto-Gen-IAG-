@@ -281,10 +281,18 @@ export function SettingsPanel({
     }
   }
 
+  const defaultSlotEngine = React.useMemo(() => {
+    const modelId = form.default_model || settings?.default_model || ""
+    if (modelId.startsWith("chrome-cdp/")) {
+      return modelId.split("/")[1] || "gemini"
+    }
+    return "gemini"
+  }, [form.default_model, settings?.default_model])
+
   const handleLaunchSlot = async (
     slotId = 1,
     forceRestart = false,
-    engine = "gemini"
+    engine = defaultSlotEngine
   ) => {
     setLaunchingSlotId(slotId)
     try {

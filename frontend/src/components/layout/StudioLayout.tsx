@@ -123,7 +123,15 @@ export function StudioLayout({
     )
   }, [jobs, setSearch])
 
-  const handleLaunchClick = async (engine = "gemini", slotId = 1) => {
+  const defaultLaunchEngine = React.useMemo(() => {
+    const modelId = activeJob?.model || status?.settings?.default_model || ""
+    if (modelId.startsWith("chrome-cdp/")) {
+      return modelId.split("/")[1] || "gemini"
+    }
+    return "gemini"
+  }, [activeJob?.model, status?.settings?.default_model])
+
+  const handleLaunchClick = async (engine = defaultLaunchEngine, slotId = 1) => {
     setLaunchingCdp(true)
     try {
       await onLaunchCdp(engine, false, slotId)
@@ -407,7 +415,7 @@ export function StudioLayout({
                   key={slot.slot_id}
                   type="button"
                   disabled={launchingCdp}
-                  onClick={() => handleLaunchClick("gemini", slot.slot_id)}
+                  onClick={() => handleLaunchClick(defaultLaunchEngine, slot.slot_id)}
                   title={`${slot.label} (:${slot.port})${
                     slot.active_job_id
                       ? ` — rendering set #${slot.active_job_id}`
@@ -679,7 +687,7 @@ export function StudioLayout({
                 <StudioButton
                   variant="secondary"
                   loading={launchingCdp}
-                  onClick={() => handleLaunchClick("gemini", 1)}
+                  onClick={() => handleLaunchClick(defaultLaunchEngine, 1)}
                   icon={<Browsers size={14} />}
                   className="w-full justify-center h-8 text-xs"
                 >

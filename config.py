@@ -1055,6 +1055,11 @@ AI_ENGINES: Dict[str, Dict[str, str]] = {
         "url": "https://chatgpt.com/",
         "domain": "chatgpt.com",
     },
+    "muse": {
+        "label": "Muse",
+        "url": "https://muse.ai/thread/new",
+        "domain": "muse.ai",
+    },
     "grok": {
         "label": "Grok",
         "url": "https://grok.com/",
@@ -1091,6 +1096,20 @@ PROVIDER_MODELS: Dict[str, Dict[str, Any]] = {
         "max_concurrency": 1,
         "rate_limit_note": "Sequential browser session · Subject to ChatGPT web generation quota",
         "cost_estimate": "Included in OpenAI account session",
+    },
+    "chrome-cdp/muse": {
+        "id": "chrome-cdp/muse",
+        "label": "Muse · Browser CDP (:9222)",
+        "provider": "chrome-cdp",
+        "engine": "muse",
+        "mode": "browser_cdp",
+        "supports_reference_image": True,
+        "max_reference_images_per_turn": 1,
+        "supported_aspect_ratios": ["1:1", "4:5", "2:3", "9:16", "16:9", "3:2"],
+        "supported_formats": ["original", "png", "jpg", "webp"],
+        "max_concurrency": 1,
+        "rate_limit_note": "Sequential browser session (~2K native, ~15–25s/img) · Requires signed-in muse.ai tab",
+        "cost_estimate": "Included in Muse account session",
     },
     "chrome-cdp/grok": {
         "id": "chrome-cdp/grok",

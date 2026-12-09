@@ -5,6 +5,7 @@ export type BrandIconName =
   | "gemini"
   | "chatgpt"
   | "openai"
+  | "muse"
   | "grok"
   | "pinterest"
   | "chrome"
@@ -14,6 +15,7 @@ const ICON_FILE_MAP: Record<BrandIconName, { file: string; isInkMono?: boolean; 
   gemini: { file: "/icons/gemini.svg", label: "Gemini" },
   chatgpt: { file: "/icons/openai.svg", isInkMono: true, label: "ChatGPT" },
   openai: { file: "/icons/openai.svg", isInkMono: true, label: "OpenAI" },
+  muse: { file: "/icons/muse.svg", isInkMono: true, label: "Muse" },
   grok: { file: "/icons/grok.svg", isInkMono: true, label: "Grok" },
   pinterest: { file: "/icons/pinterest.svg", label: "Pinterest" },
   chrome: { file: "/icons/google-chrome.svg", label: "Google Chrome" },

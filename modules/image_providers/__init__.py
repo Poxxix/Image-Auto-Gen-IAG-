@@ -8,7 +8,6 @@ from modules.image_providers.browser_cdp_provider import (
     check_cdp_status,
     generate_image_via_cdp,
     get_preferred_online_cdp_port,
-    launch_chrome_ai_master,
     launch_chrome_slot,
     list_cdp_slots_status,
 )
@@ -102,7 +101,7 @@ def generate_image_for_turn(
     if mode == "browser_cdp":
         settings = db.get_settings(include_secrets=False)
         watchdog_sec = max(12.0, float(settings.get("cdp_turn_watchdog_sec") or 30.0))
-        max_wait_sec = 240.0 if engine == "chatgpt" else 150.0
+        max_wait_sec = 240.0 if engine == "chatgpt" else (180.0 if engine == "muse" else 150.0)
         result = run_cdp_image_turn_isolated(
             engine=engine,
             prompt_final=prompt_final,
@@ -186,7 +185,6 @@ __all__ = [
     "ProviderToolUnavailableError",
     "ReferenceTooSimilarError",
     "check_cdp_status",
-    "launch_chrome_ai_master",
     "list_available_providers",
     "generate_image_for_turn",
 ]
