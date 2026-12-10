@@ -843,7 +843,9 @@ class JobRunner:
 
         eff_realism_mode = normalize_realism_mode(
             job.get("realism_mode"),
-            default=get_recommended_realism_mode_for_category(job.get("category")),
+            default=get_recommended_realism_mode_for_category(
+                job.get("category"), theme=job.get("theme")
+            ),
         )
         img_result: Optional[Dict[str, Any]] = None
         try:

@@ -211,7 +211,9 @@ def save_generated_image_atomically(
     if should_finish is None:
         eff_rm = normalize_realism_mode(
             job.get("realism_mode"),
-            default=get_recommended_realism_mode_for_category(job.get("category")),
+            default=get_recommended_realism_mode_for_category(
+                job.get("category"), theme=job.get("theme")
+            ),
         )
         try:
             grain_enabled = bool(

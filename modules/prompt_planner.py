@@ -356,6 +356,12 @@ def _scrub_reference_mentions(text: str, theme: str = "") -> str:
         flags=re.IGNORECASE,
     )
     s = re.sub(
+        r"\s+and\s+(?:the\s+)?reference\b",
+        "",
+        s,
+        flags=re.IGNORECASE,
+    )
+    s = re.sub(
         r"\bas the reference suggests\b",
         "naturally",
         s,
@@ -496,6 +502,27 @@ _REAL_WORLD_TRAP_REPLACEMENTS: tuple[tuple[str, str], ...] = (
         "",
     ),
     (
+        r"\b(?:soft\s+)?iridescent\s+prism\s+glow\b",
+        "soft natural daylight",
+    ),
+    (
+        r"\b(?:subtle\s+ambient\s+)?aurora\s+backlight\b",
+        "even ambient daylight",
+    ),
+    (
+        r"\bluminous\s+opal\s+rim\s+glow\b",
+        "gentle natural edge light",
+    ),
+    (
+        r"\bliquid\s+pearl\s+glass\s+waves\b",
+        "subtle matte surface texture",
+    ),
+    (
+        r"\bsilky\s+gradient\s+transitions\b",
+        "natural tonal roll-off",
+    ),
+    (r"\bdreamy\b", "quiet"),
+    (
         r"\b(?:surreal|ethereal|mystical|magical|bioluminescent|otherworldly|artisanal\s+precision|masterpiece|airbrushed)\b",
         "",
     ),
@@ -550,7 +577,7 @@ def _build_craft_physics_clause(
     """
     rm = normalize_realism_mode(
         realism_mode,
-        default=get_recommended_realism_mode_for_category(category),
+        default=get_recommended_realism_mode_for_category(category, theme=theme),
     )
     if rm == "creative_fantasy":
         return ""
@@ -617,11 +644,183 @@ def _build_craft_physics_clause(
             "with real cuticle/skin texture in daylight, zero plastic smoothing."
         )
 
-    # 4. Fashion / Photography / Everyday Real-World
+    # 4. Botanical / Flowers / Nature
+    if any(
+        kw in comb
+        for kw in (
+            "flower",
+            "floral",
+            "botanical",
+            "rose",
+            "daisy",
+            "tulip",
+            "lily",
+            "peony",
+            "chamomile",
+            "lavender",
+            "wildflower",
+            "cosmos",
+            "poppy",
+            "plant",
+            "leaf",
+            "forest",
+            "mountain",
+            "ocean",
+            "beach",
+            "garden",
+            "nature",
+            "hoa",
+            "cây",
+            "rừng",
+            "biển",
+        )
+    ):
+        return (
+            f"Craft physics: {ref_ground}real organic botanical or natural outdoor textures with subtle "
+            "everyday imperfections (slightly uneven stems, matte surfaces, natural daylight), "
+            "zero plastic sheen or glowing AI aura."
+        )
+
+    # 5. Wallpaper / Lockscreen / Screen Background
+    if cat_low == "wallpaper" or any(
+        kw in comb
+        for kw in ("wallpaper", "lockscreen", "homescreen", "background", "hình nền")
+    ):
+        return (
+            f"Craft physics: {ref_ground}full-bleed edge-to-edge tactile physical surface or candid 35mm "
+            "photograph with honest matte grain and calm negative space, zero glossy digital airbrush, "
+            "zero glowing aura or borders."
+        )
+
+    # 6. Interior / Still-life / Food / Architecture / Objects
+    if any(
+        kw in comb
+        for kw in (
+            "room",
+            "bedroom",
+            "cafe",
+            "coffee",
+            "kitchen",
+            "desk",
+            "architecture",
+            "house",
+            "ceramic",
+            "vase",
+            "book",
+            "candle",
+            "interior",
+            "decor",
+            "food",
+            "pastry",
+            "tea",
+            "matcha",
+        )
+    ):
+        return (
+            f"Craft physics: {ref_ground}candid 35mm lived-in natural-light photograph with honest "
+            "wood, ceramic, paper, or stone grain and natural shadow falloff, zero glossy CGI polish."
+        )
+
+    # 7. Fashion / Portraits / Human
+    zone_det = detect_english_subject_zone(theme, category)
+    if (
+        cat_low == "fashions"
+        or zone_det != "generic_hero"
+        or any(
+            kw in comb
+            for kw in (
+                "woman",
+                "man",
+                "girl",
+                "boy",
+                "portrait",
+                "model",
+                "outfit",
+                "hair",
+                "face",
+                "person",
+                "streetwear",
+                "fashion",
+                "makeup",
+            )
+        )
+    ):
+        return (
+            f"Real-world optics: {ref_ground}candid 35mm or smartphone photo, unretouched skin pores, "
+            "wearable sewable fabric drape, natural ambient light, zero waxy AI sheen."
+        )
+
+    # 8. General Real-World Fallback (non-human subjects)
     return (
-        f"Real-world optics: {ref_ground}candid 35mm or smartphone photo, unretouched skin pores, "
-        "wearable sewable fabric drape, natural ambient light, zero waxy AI sheen."
+        f"Real-world optics: {ref_ground}candid unedited 35mm or smartphone photograph with honest "
+        "physical surface grain, natural ambient daylight, and subtle everyday imperfections, "
+        "zero waxy AI polish."
     )
+
+
+_VAGUE_THEME_BUZZWORDS = (
+    "aesthetic",
+    "pretty",
+    "cute",
+    "cozy",
+    "minimalist",
+    "minimal",
+    "vibe",
+    "vibes",
+    "dreamy",
+    "pastel",
+    "wallpaper",
+    "background",
+    "lockscreen",
+    "homescreen",
+    "inspo",
+)
+
+_CONCRETE_STYLE_ANCHORS = (
+    "watercolor",
+    "oil paint",
+    "charcoal",
+    "pencil",
+    "sketch",
+    "tattoo",
+    "nail",
+    "anime",
+    "manga",
+    "3d",
+    "isometric",
+    "cyberpunk",
+    "cardigan",
+    "sweater",
+    "dress",
+    "jeans",
+    "jacket",
+    "boots",
+    "sneakers",
+)
+
+
+def is_vague_aesthetic_theme(theme: str) -> bool:
+    """Returns True when `theme` relies on abstract mood/format words without concrete craft anchors."""
+    low = " ".join(str(theme or "").lower().split())
+    if not low:
+        return False
+    has_vague = any(re.search(rf"\b{re.escape(w)}\b", low) for w in _VAGUE_THEME_BUZZWORDS)
+    if not has_vague:
+        return False
+    has_anchor = any(re.search(rf"\b{re.escape(a)}\b", low) for a in _CONCRETE_STYLE_ANCHORS)
+    return not has_anchor
+
+
+def _strip_vague_buzzwords(theme: str) -> str:
+    """Strips empty mood words (aesthetic/pretty/cute/vibes/dreamy) when composing concrete subjects."""
+    cleaned = re.sub(
+        r"\b(?:aesthetic|pretty|cute|vibes?|dreamy)\b",
+        "",
+        str(theme or ""),
+        flags=re.IGNORECASE,
+    )
+    cleaned = re.sub(r"\s{2,}", " ", cleaned).strip(" ,;-")
+    return cleaned or str(theme or "").strip()
 
 
 # =============================================================================
@@ -1009,9 +1208,10 @@ def compose_prompt_from_axes(
     active_axes = normalize_enabled_axes(raw_enabled=enabled_axes)
     active_fixed = normalize_enabled_fixed(fixed_elements)
     ref_mode = normalize_reference_strength(reference_strength, default="balanced")
+    clean_theme = theme.strip()
     eff_realism = normalize_realism_mode(
         realism_mode,
-        default=get_recommended_realism_mode_for_category(category),
+        default=get_recommended_realism_mode_for_category(category, theme=clean_theme),
     )
     raw_turn_tier = str(turn_axes.get("focus_tier") or "").strip()
     eff_focus = normalize_subject_focus(
@@ -1020,7 +1220,6 @@ def compose_prompt_from_axes(
     )
     if eff_focus == "weighted_mix":
         eff_focus = "hero_spotlight"
-    clean_theme = theme.strip()
 
     def _clean_clause(raw_txt: Any, max_w: int) -> str:
         sanitized = sanitize_ai_slop_terms(str(raw_txt or ""), realism_mode=eff_realism)
@@ -1154,18 +1353,33 @@ def compose_prompt_from_axes(
             segments.append(", ".join(ref_fixed_parts[:2]) + ".")
     else:
         compact_base = _clean_clause(base_prompt, 20)
-        lead = f'"{clean_theme}"'
-        if compact_base:
-            lead = f'{lead} — {compact_base}.'
+        used_fixed_subject_as_lead = False
+        if (
+            eff_realism == "real_world"
+            and is_vague_aesthetic_theme(clean_theme)
+            and active_fixed.get("subject", True)
+            and str(fixed_elements.get("subject") or "").strip()
+        ):
+            concretized_sub = _clean_clause(fixed_elements["subject"], 22)
+            if concretized_sub:
+                lead = f"{concretized_sub} — {compact_base}." if compact_base else f"{concretized_sub}."
+                used_fixed_subject_as_lead = True
+            else:
+                lead = f'"{clean_theme}"'
+                lead = f'{lead} — {compact_base}.' if compact_base else f"Subject: {lead}."
         else:
-            lead = f"Subject: {lead}."
+            lead = f'"{clean_theme}"'
+            if compact_base:
+                lead = f'{lead} — {compact_base}.'
+            else:
+                lead = f"Subject: {lead}."
         segments.append(lead)
 
         if axis_parts:
             segments.append("; ".join(axis_parts) + ".")
 
         fixed_prose_parts: List[str] = []
-        if active_fixed.get("subject", True) and fixed_elements.get("subject"):
+        if not used_fixed_subject_as_lead and active_fixed.get("subject", True) and fixed_elements.get("subject"):
             v = _clean_clause(fixed_elements["subject"], 14)
             if v and v.lower() != clean_theme.lower():
                 fixed_prose_parts.append(v)
@@ -1294,6 +1508,10 @@ def plan_job_variations(
             "Switch to a model with reference support or select 'Prompt Only' mode."
         )
 
+    eff_realism = normalize_realism_mode(
+        realism_mode,
+        default=get_recommended_realism_mode_for_category(category, theme=theme),
+    )
     resolved_fixed, resolved_axes = resolve_axes_and_fixed(
         preset_id=preset_id,
         fixed_elements=fixed_elements,
@@ -1301,6 +1519,30 @@ def plan_job_variations(
         reference_mode=reference_mode,
         reference_strength=reference_strength,
     )
+    is_default_generic_setup = (
+        (preset_id or "").strip() in ("", "auto_universal")
+        and not str(resolved_fixed.get("subject") or "").strip()
+        and str(resolved_fixed.get("style") or "").strip().lower().rstrip(".") in _GENERIC_DEFAULT_STYLE_SNIPPETS
+    )
+    if (
+        not refs
+        and eff_realism == "real_world"
+        and is_vague_aesthetic_theme(theme)
+        and is_default_generic_setup
+    ):
+        synth = _synthesize_contextual_axes(
+            theme=theme,
+            base_prompt=base_prompt,
+            category=category,
+            realism_mode=eff_realism,
+        )
+        resolved_fixed, resolved_axes = resolve_axes_and_fixed(
+            preset_id="",
+            fixed_elements=synth.get("fixed_elements"),
+            variation_axes=synth.get("variation_axes"),
+            reference_mode=reference_mode,
+            reference_strength=reference_strength,
+        )
 
     enabled_axes = resolved_axes.get("enabled_axes") or dict(DEFAULT_ENABLED_AXES)
     angles = resolved_axes["camera_angles"]
@@ -1549,7 +1791,7 @@ def _build_craft_guardrail_instructions(
 ) -> str:
     rm = normalize_realism_mode(
         realism_mode,
-        default=get_recommended_realism_mode_for_category(category),
+        default=get_recommended_realism_mode_for_category(category, theme=theme),
     )
     if rm == "creative_fantasy":
         return (
@@ -1565,7 +1807,8 @@ def _build_craft_guardrail_instructions(
         "- TRAP KEYWORD RULE #1 ('3D Tattoo' / 'Metallic Tattoo'): A real tattoo is 100% FLAT 2D dermal pigment settled under intact human skin pores using trompe-l'oeil drop-shadow shading (`3RL-9RS` needle weights). NEVER describe carved flesh holes (`3D void`, `cavity`, `embedded in skin`), raised 3D metal topography, or glowing LEDs.\n"
         "- TRAP KEYWORD RULE #2 ('3D Pencil Art' / '3D Drawing' / Sketch / Watercolor / Acrylic): Real artwork is 100% FLAT physical graphite/charcoal/paint strokes inside textured paper or canvas tooth on a real desk. NEVER describe objects floating physically off the page, self-luminous glow, or 3D clay renders.\n"
         "- TRAP KEYWORD RULE #3 ('3D Nail' / Fashion): Keep manicures wearable on natural 5-finger hands with real cuticle texture, and outfits sewable/wearable in lived-in everyday light.\n"
-        "- STRICTLY BANNED AI-SLOP WORDS: `hyper-realistic`, `surreal`, `ethereal`, `mystical`, `3D void`, `surface topography`, `raised metallic filigree`, `extreme depth of field`, `creamy bokeh`, `8k`, `octane render`, `artisanal precision`.\n"
+        "- TRAP KEYWORD RULE #4 (Vague / Mood Buzzword Tags like 'Aesthetic flower wallpaper', 'Cute pastel background', 'Cozy minimal aesthetic'): NEVER repeat empty mood words (`aesthetic`, `dreamy`, `pastel vibes`, `luminous`, `iridescent`, `4K retinal clarity`, or generic `'flowers'`). Concretize into real-world botanical species or physical objects + real tactile surface carriers (limewash plaster, seamless full-bleed handmade cotton paper, cold-press watercolor paper, sheer linen) + subtle everyday imperfections + full-bleed edge-to-edge lockscreen negative space (never draw paper borders or deckle-edge tabletop margins). Rotate 6 distinct physical medium × subject archetypes inside `custom_axis`.\n"
+        "- STRICTLY BANNED AI-SLOP WORDS: `hyper-realistic`, `surreal`, `ethereal`, `mystical`, `3D void`, `surface topography`, `raised metallic filigree`, `extreme depth of field`, `creamy bokeh`, `8k`, `octane render`, `artisanal precision`, `iridescent`, `aurora backlight`, `retinal clarity`.\n"
     )
 
 
@@ -1578,7 +1821,7 @@ def build_axes_suggestion_prompt(
 ) -> str:
     eff_rm = normalize_realism_mode(
         realism_mode,
-        default=get_recommended_realism_mode_for_category(category),
+        default=get_recommended_realism_mode_for_category(category, theme=theme),
     )
     ref_note = (
         "Also analyze the attached reference image to extract its exact visual medium, lighting mood, and color palette (grounding any synthetic AI traits into physically real materials). "
@@ -1661,7 +1904,7 @@ def build_external_master_prompt(
     """
     eff_rm = normalize_realism_mode(
         realism_mode,
-        default=get_recommended_realism_mode_for_category(category),
+        default=get_recommended_realism_mode_for_category(category, theme=theme),
     )
     theme_txt = theme.strip() or "<INSERT YOUR TOPIC / SUBJECT HERE — e.g. 3D Tattoo / Charcoal Portraits / Streetwear Outfits>"
     base_txt = base_prompt.strip() or "<Optional style direction, placement, or real-world craft notes>"
@@ -2092,7 +2335,7 @@ def _synthesize_contextual_axes(
     clean_theme = theme.strip()
     eff_rm = normalize_realism_mode(
         realism_mode,
-        default=get_recommended_realism_mode_for_category(category),
+        default=get_recommended_realism_mode_for_category(category, theme=theme),
     )
 
     if eff_rm != "creative_fantasy":
@@ -2351,6 +2594,101 @@ def _synthesize_contextual_axes(
                 },
             }
 
+        # 0E. Grounded Tactile Floral / Botanical Wallpaper (Prompt-Only Concretizer)
+        is_wallpaper_like = cat_low == "wallpaper" or any(
+            kw in combined for kw in ("wallpaper", "lockscreen", "homescreen", "background", "hình nền", "aesthetic")
+        )
+        is_floral_like = any(
+            kw in combined
+            for kw in (
+                "flower",
+                "floral",
+                "botanical",
+                "wildflower",
+                "rose",
+                "daisy",
+                "tulip",
+                "lily",
+                "peony",
+                "chamomile",
+                "lavender",
+                "cosmos",
+                "poppy",
+                "hoa",
+            )
+        )
+        if is_wallpaper_like and is_floral_like:
+            concrete_subject = _strip_vague_buzzwords(clean_theme)
+            return {
+                "fixed_elements": {
+                    "subject": (
+                        f"Full-bleed minimalist botanical wallpaper ({concrete_subject}) "
+                        "featuring specific real wildflowers with honest organic imperfections"
+                    ),
+                    "style": "Unedited 35mm photo or seamless paper scan, matte grain, natural daylight",
+                    "color_palette": "Chalk white, muted sage green, faded ochre, dusty blush, warm stone",
+                    "brand_mood": "Quiet, tactile, unforced botanical simplicity",
+                },
+                "variation_axes": {
+                    "enabled_axes": {
+                        "camera_angles": False,
+                        "compositions": True,
+                        "lighting": True,
+                        "atmospheres": True,
+                        "custom_axis": True,
+                    },
+                    "custom_axis_label": "Botanical Species & Craft",
+                    "camera_angles": [
+                        "Pure straight-on full-bleed lockscreen framing",
+                    ],
+                    "compositions": [
+                        "Lower-third sparse stems rising into open uncluttered upper ground",
+                        "Full-bleed lower border botanical scatter leaving airy open top half",
+                        "Asymmetrical lower-corner floral cluster beneath quiet textured negative space",
+                        "Slender wildflower shadows stretching cleanly toward quiet upper space",
+                        "Off-center wild stems emerging from bottom edge without crowding center",
+                        "Minimalist sparse lower-half arrangement preserving open lockscreen clock space",
+                    ],
+                    "lighting": [
+                        "Diagonal morning sunlight casting crisp leafy shadows across matte grain",
+                        "Even flat overcast window daylight with soft honest tonal roll-off",
+                        "Warm late-afternoon oblique sun wash revealing raw wall or paper grain",
+                        "Cool muted cloudy outdoor daylight preserving restrained natural colors",
+                        "Soft diffused north-facing room daylight without glare or glow",
+                        "Quiet indirect indoor daylight highlighting delicate matte petal edges",
+                    ],
+                    "atmospheres": [
+                        "Matte off-white limewash plaster wall full-bleed edge-to-edge",
+                        "Seamless warm cream handmade cotton paper grain full-bleed edge-to-edge",
+                        "Sheer sun-dappled unbleached white linen fabric full-bleed",
+                        "Pale weathered travertine stone surface in quiet morning light",
+                        "Cold-press textured off-white watercolor paper filling entire frame",
+                        "Calm muted overcast sky backdrop with open minimalist breathing space",
+                    ],
+                    "custom_axis": [
+                        "Wild white chamomile and cream cosmos stems photographed on 35mm film",
+                        "Hand-pressed dried blush poppies, blue forget-me-nots, and flat dry chamomile",
+                        "Matte hand-painted gouache meadow wildflowers with expressive raw brushwork",
+                        "Slender Queen Anne's lace and muted eucalyptus casting crisp sun shadows",
+                        "Two slightly imperfect dusty-peach ranunculus stems with crooked natural leaves",
+                        "Sparse dried lavender spikes and wild oats arranged along bottom edge",
+                        "Rain-speckled white sweet pea blossoms beside quiet misty light",
+                        "Vintage matte botanical ink-and-wash daisies painted loosely on warm paper",
+                    ],
+                },
+            }
+
+        # 0F. Grounded General Aesthetic Wallpaper / Lockscreen
+        if cat_low == "wallpaper" or any(
+            kw in combined for kw in ("wallpaper", "lockscreen", "homescreen", "background", "hình nền")
+        ):
+            wp_preset = next((p for p in STUDIO_PRESETS if p["id"] == "wallpaper_abstract"), None)
+            if wp_preset:
+                concrete_sub = _strip_vague_buzzwords(clean_theme)
+                fe = dict(wp_preset["fixed_elements"])
+                fe["subject"] = f"Full-bleed edge-to-edge tactile surface study of {concrete_sub} with calm upper negative space"
+                return {"fixed_elements": fe, "variation_axes": dict(wp_preset["variation_axes"])}
+
     # 1. Anime / Illustration / 2D / Fantasy / Concept Art
     if cat_low == "anime" or any(
         kw in combined
@@ -2601,7 +2939,15 @@ def _synthesize_contextual_axes(
             },
         }
 
-    # 5. Nature / Wildlife / Landscape / Botanical / Travel
+    # 5. Wallpaper / Lockscreen / Screen Background (checked BEFORE general Nature so flower/nature wallpapers keep lockscreen framing!)
+    if cat_low == "wallpaper" or any(kw in combined for kw in ("wallpaper", "lockscreen", "homescreen", "background", "hình nền", "desktop art")):
+        wp_preset = next((p for p in STUDIO_PRESETS if p["id"] == "wallpaper_abstract"), None)
+        if wp_preset:
+            fe = dict(wp_preset["fixed_elements"])
+            fe["subject"] = _strip_vague_buzzwords(clean_theme)
+            return {"fixed_elements": fe, "variation_axes": dict(wp_preset["variation_axes"])}
+
+    # 5B. Nature / Wildlife / Landscape / Botanical / Travel
     if any(
         kw in combined
         for kw in (
@@ -2666,14 +3012,6 @@ def _synthesize_contextual_axes(
                 ],
             },
         }
-
-    # 5B. Wallpaper / Lockscreen / Screen Background (disables awkward camera rotation)
-    if any(kw in combined for kw in ("wallpaper", "lockscreen", "homescreen", "background", "hình nền", "desktop art")):
-        wp_preset = next((p for p in STUDIO_PRESETS if p["id"] == "wallpaper_abstract"), None)
-        if wp_preset:
-            fe = dict(wp_preset["fixed_elements"])
-            fe["subject"] = clean_theme
-            return {"fixed_elements": fe, "variation_axes": dict(wp_preset["variation_axes"])}
 
     # 5C. Traditional Painting / Charcoal / Sketch / Watercolor / Oil / Ink (disables 3D camera angles)
     if any(
@@ -2766,7 +3104,7 @@ def suggest_axes_for_theme(
 
     eff_rm = normalize_realism_mode(
         realism_mode,
-        default=get_recommended_realism_mode_for_category(category),
+        default=get_recommended_realism_mode_for_category(category, theme=theme),
     )
 
     from config import split_api_keys

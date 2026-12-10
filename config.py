@@ -224,11 +224,39 @@ def normalize_realism_mode(
     return default
 
 
-def get_recommended_realism_mode_for_category(category: Optional[str]) -> str:
+def get_recommended_realism_mode_for_category(
+    category: Optional[str],
+    theme: Optional[str] = None,
+) -> str:
     low = (category or "").strip().lower()
-    if low == "anime" or "anime" in low:
+    comb = f"{low} {(theme or '').strip().lower()}".strip()
+    if any(
+        kw in comb
+        for kw in (
+            "anime",
+            "manga",
+            "ghibli",
+            "fantasy",
+            "dragon",
+            "cyberpunk",
+            "sci-fi",
+            "scifi",
+            "neon",
+            "gojo",
+            "naruto",
+            "luffy",
+            "goku",
+            "spiderman",
+            "joker",
+            "stitch",
+            "sasuke",
+            "3d render",
+            "octane",
+            "isometric",
+        )
+    ):
         return "creative_fantasy"
-    if low in ("posters & visuals", "wallpaper") or "wallpaper" in low or "poster" in low:
+    if low == "posters & visuals" or ("poster" in low and "wallpaper" not in low):
         return "studio_clean"
     return "real_world"
 
@@ -1164,7 +1192,7 @@ STUDIO_PRESETS: List[Dict[str, Any]] = [
         "fixed_elements": {
             "subject": "",
             "style": "High-resolution editorial photography, crisp focus, authentic texture",
-            "color_palette": "Harmonious tones faithful to the theme and reference",
+            "color_palette": "Harmonious natural tones faithful to the theme",
             "brand_mood": "Refined, clean, cohesive visual storytelling",
         },
         "variation_axes": {
@@ -1484,40 +1512,40 @@ STUDIO_PRESETS: List[Dict[str, Any]] = [
     {
         "id": "wallpaper_abstract",
         "label": "Wallpaper & Screen Art",
-        "description": "Phone/desktop wallpapers, flowing abstracts & tranquil scenes. Camera Angles disabled by default for clean edge-to-edge fill.",
+        "description": "Phone/desktop wallpapers, tactile surfaces & calm lockscreen scenes. Camera Angles disabled by default for clean edge-to-edge fill.",
         "fixed_elements": {
-            "subject": "Edge-to-edge aesthetic wallpaper composition with tranquil negative space",
-            "style": "Ultra-crisp digital wallpaper illustration, silky gradient transitions, 4K retinal clarity",
-            "color_palette": "Luminous pastel sage, pearl cream, misty slate blue, soft champagne highlights",
-            "brand_mood": "Calm, mesmerizing, clean lockscreen visual harmony",
+            "subject": "Full-bleed edge-to-edge tactile wallpaper with calm upper negative space",
+            "style": "Candid 35mm film and real physical surface photography, honest matte grain, natural daylight",
+            "color_palette": "Muted chalky bone white, soft sage, faded ochre, warm raw stone neutrals",
+            "brand_mood": "Calm, organic, understated lockscreen simplicity",
         },
         "variation_axes": {
             "camera_angles": [
                 "Pure straight-on full-bleed wallpaper framing",
             ],
             "lighting": [
-                "Soft iridescent prism glow sweeping diagonally across the canvas",
-                "Subtle ambient aurora backlight with velvet gradient falloff",
-                "Warm morning window light wash without harsh highlights",
-                "Luminous opal rim glow separating layered translucent planes",
-                "Serene pastel twilight gradient illumination",
-                "Minimalist studio softbox sheen across matte pigment textures",
+                "Diagonal morning window sunbeam casting soft natural shadows across the surface",
+                "Even flat overcast daylight revealing crisp matte surface grain",
+                "Warm late-afternoon slant sunlight with gentle natural shadow falloff",
+                "Quiet north-facing window wash without harsh specular highlights",
+                "Muted cloudy outdoor natural light preserving honest subtle tones",
+                "Gentle indirect indoor daylight with soft ambient tonal depth",
             ],
             "compositions": [
-                "Upper clean breathing negative space ideal for lockscreen clock widgets",
-                "Flowing diagonal ribbon motif sweeping from bottom-left to top-right",
-                "Centered floating organic sculptural form surrounded by air",
-                "Layered misty horizon bands from dark base to airy crown",
-                "Minimalist asymmetrical balance concentrated in lower third",
-                "Seamless organic wave ripples radiating softly outward",
+                "Upper 55% calm negative space for lockscreen clock with subject rising from lower third",
+                "Minimal asymmetrical lower-corner anchor with clean open upper frame",
+                "Gentle diagonal natural shadow sweep across open matte ground",
+                "Sparse organic arrangement settled neatly along the bottom third",
+                "Quiet low horizon band transitioning into airy uncluttered upper half",
+                "Full-bleed edge-to-edge tactile surface study with balanced breathing space",
             ],
             "atmospheres": [
-                "Translucent frosted glass & botanical silhouette veil",
-                "Liquid silk wave backdrop with fine film pearl grain",
-                "Calm alpine dawn mist fading into pearl sky",
-                "Sunlit rippled water caustic pattern on sand-toned backdrop",
-                "Abstract mineral marble vein texture with matte depth",
-                "Dreamy botanical petal shadow overlay on limewash ground",
+                "Matte off-white limewash plaster wall full-bleed",
+                "Seamless raw warm cream handmade cotton paper grain full-bleed",
+                "Sunlit sheer natural white linen fabric with soft folds",
+                "Pale weathered travertine stone with soft natural leaf shadows",
+                "Cold-press textured rag paper full-bleed in soft window light",
+                "Calm overcast pale sky backdrop with understated natural depth",
             ],
             "enabled_axes": {
                 "camera_angles": False,
@@ -1526,14 +1554,14 @@ STUDIO_PRESETS: List[Dict[str, Any]] = [
                 "atmospheres": True,
                 "custom_axis": True,
             },
-            "custom_axis_label": "Color Flow & Visual Motif",
+            "custom_axis_label": "Tactile Medium & Visual Archetype",
             "custom_axis": [
-                "Translucent layered botanical silhouettes drifting gently",
-                "Sculpted organic sand dunes with soft matte ripple gradients",
-                "Liquid pearl glass waves refracting pale pastel light",
-                "Minimalist celestial crescent arcs against textured linen wash",
-                "Flowing ink-in-water wisps suspended in calm negative space",
-                "Geometric Bauhaus soft arches with tactile paper grain",
+                "Candid 35mm sun-shadow plaster wall snapshot with quiet organic detail",
+                "Full-bleed flat scan of pressed botanicals on seamless handmade cotton paper",
+                "Matte hand-painted gouache study filling cold-press watercolor paper",
+                "Quiet morning window-light still life against sheer natural linen",
+                "Misty overcast outdoor 35mm film photograph with generous airy space",
+                "Soft natural sun-cast silhouette shadows across raw matte travertine stone",
             ],
         },
     },

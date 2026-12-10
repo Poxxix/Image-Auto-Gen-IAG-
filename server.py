@@ -709,7 +709,9 @@ def api_create_job(req: CreateJobRequest) -> Dict[str, Any]:
     try:
         clean_realism = normalize_realism_mode(
             req.realism_mode,
-            default=get_recommended_realism_mode_for_category(clean_category),
+            default=get_recommended_realism_mode_for_category(
+                clean_category, theme=req.theme
+            ),
             strict=req.realism_mode is not None and bool(str(req.realism_mode).strip()),
         )
         clean_subject_focus = normalize_subject_focus(
