@@ -44,6 +44,26 @@ _EDITORIAL_COPY_ANGLES: List[str] = [
 ]
 
 
+def _sanitize_seo_caption_instruction(raw_instr: str) -> str:
+    """
+    Replaces legacy caption prompts requesting `6-10 Hashtags` or `2-3 sentence` hooks
+    with clean Search-Intent Picassy copy guidance so SEO prompts never contradict themselves.
+    """
+    s = " ".join(str(raw_instr or "").split()).strip()
+    if not s:
+        return (
+            "Write natural, search-intent Picassy SEO metadata grounded in the exact visual scene "
+            "using long-tail discovery keywords that real searchers type."
+        )
+    low = s.lower()
+    if "6-10" in low or "hashtags" in low or "2-3 sentence" in low or "social hook" in low:
+        return (
+            "Write natural, search-intent Picassy SEO metadata grounded in the visible subject, "
+            "materials, colors, and style using realistic discovery keywords (no hashtags)."
+        )
+    return s
+
+
 def build_metadata_prompt(
     theme: str,
     prompt_final: str,
@@ -55,10 +75,11 @@ def build_metadata_prompt(
     available_categories: Optional[List[str]] = None,
     include_visual_context: bool = True,
     recent_examples: Optional[List[Dict[str, str]]] = None,
+    vision_in_thread: bool = False,
 ) -> str:
     keyword = format_picassy_keyword(primary_tag or theme) or (primary_tag or theme).strip()
     kw_prose = format_picassy_keyword_prose(keyword) or keyword.lower()
-    custom_instruction = (caption_prompt or DEFAULT_CAPTION_PROMPT).strip()
+    custom_instruction = _sanitize_seo_caption_instruction(caption_prompt or DEFAULT_CAPTION_PROMPT)
     context_note = f" Visual context: {prompt_final}." if (include_visual_context and prompt_final) else ""
     cat_line = ""
     if not category and available_categories:
@@ -66,6 +87,14 @@ def build_metadata_prompt(
         cat_line = f'  "category": "Pick exact 1 item from: {cats_joined}",\n'
 
     angle_directive = _EDITORIAL_COPY_ANGLES[(max(1, int(index_num)) - 1) % len(_EDITORIAL_COPY_ANGLES)]
+
+    vision_directive = (
+        "VISION CHECK (CRITICAL): Look directly at the generated image shown just above in this chat — "
+        "base EVERY detail (exact colors, flower/car/nail/garment details, material texture, lighting, and setting) "
+        "on what is actually visible in that image, not guesswork.\n"
+        if vision_in_thread
+        else ""
+    )
 
     anti_repeat_block = ""
     if recent_examples:
@@ -84,19 +113,20 @@ def build_metadata_prompt(
             )
 
     return (
-        f"Write fresh, human-sounding SEO image metadata in {metadata_language} for item #{index_num}. "
+        f"Write fresh, search-intent human SEO image metadata in {metadata_language} for item #{index_num}. "
         f'Core primary keyword: "{keyword}" (write as "{kw_prose}" inside sentences). '
         f"Editorial angle for this specific shot (#{index_num}): {angle_directive} "
         f"{custom_instruction}{context_note}\n"
+        f"{vision_directive}"
         f"{anti_repeat_block}"
-        "STRICT PICASSY SCHEMA RULES (never keyword-stuff; vary sentence structure naturally):\n"
-        f'1. "title": MAX 60 characters total. MUST start directly with exact Title-Case keyword "{keyword}", followed by a specific, non-generic descriptor unique to this shot.\n'
-        f'2. "description": MAX 160 characters total. Sentence case ONLY (capitalize ONLY the first letter of each sentence — do NOT Title-Case "{kw_prose}" mid-sentence). Vary where "{kw_prose}" appears (early, middle, or end of sentence). NO hashtags (#).\n'
-        f'3. "alt_text": STRICTLY 100 to 125 characters (count characters carefully!). Sentence case ONLY (capitalize ONLY the first letter of the sentence). Concrete visual description for screen readers naturally containing "{kw_prose}" with a different opening from description. NO hashtags.\n'
+        "STRICT PICASSY SEARCH-INTENT SCHEMA RULES (write like a human curator for Pinterest & Google Images; NEVER keyword-stuff):\n"
+        f'1. "title": MAX 60 characters total. MUST start directly with exact Title-Case keyword "{keyword}", followed by concrete search-intent long-tail modifiers seen on the image (e.g. "Silver DB5 Night Lockscreen", "Short Milky Squoval Gel Idea", "Pressed Wildflower Cotton Paper"). STRICTLY BANNED empty filler tails: "in Balanced Natural Daylight", "Featuring Clean Proportions", "in Everyday Candid Framing", "Framed with Breathing Space", "with Refined Line and Form", "for Effortless Appeal".\n'
+        f'2. "description": MAX 160 characters total, complete finished grammar (NEVER end mid-clause). Sentence case ONLY (capitalize ONLY the first letter of each sentence — do NOT Title-Case "{kw_prose}" mid-sentence). Blend "{kw_prose}" with 2-3 natural related search keywords (LSI terms like phone lockscreen, vertical background, salon manicure idea, botanical wall art, everyday knit outfit). Vary where "{kw_prose}" appears. ZERO hashtags (#).\n'
+        f'3. "alt_text": STRICTLY 100 to 125 characters (count carefully!). Sentence case ONLY. Concrete literal visual description for screen readers & Google Images describing visible colors, subject, texture, and lighting while naturally containing "{kw_prose}", with a different opening from description. ZERO hashtags.\n'
         "Reply with a single valid JSON object ONLY:\n"
         "{\n"
         f'  "title": "{keyword} ...",\n'
-        f'  "description": "Sentence-case visual description naturally containing {kw_prose} (<=160 chars, no #).",\n'
+        f'  "description": "Sentence-case complete SEO sentence naturally containing {kw_prose} and search modifiers (<=160 chars, no #).",\n'
         f"{cat_line}"
         f'  "alt_text": "Sentence-case 100-125 character literal visual description naturally containing {kw_prose}."\n'
         "}"
@@ -114,7 +144,7 @@ def build_batch_metadata_prompt(
 ) -> str:
     keyword = format_picassy_keyword(primary_tag or theme) or (primary_tag or theme).strip()
     kw_prose = format_picassy_keyword_prose(keyword) or keyword.lower()
-    custom_instruction = (caption_prompt or DEFAULT_CAPTION_PROMPT).strip()
+    custom_instruction = _sanitize_seo_caption_instruction(caption_prompt or DEFAULT_CAPTION_PROMPT)
 
     shot_lines: List[str] = []
     for pos, it in enumerate(items):
@@ -127,16 +157,16 @@ def build_batch_metadata_prompt(
         )
 
     return (
-        f"You are writing a diverse, non-repetitive Picassy SEO CSV batch in {metadata_language} for {len(items)} distinct images.\n"
+        f"You are writing a diverse, non-repetitive Picassy Search-Intent SEO CSV batch in {metadata_language} for {len(items)} distinct images.\n"
         f'Primary keyword: "{keyword}" (inside sentences write lowercase "{kw_prose}").\n'
         f'Category: "{category or "Visual Art"}". Guidance: {custom_instruction}\n\n'
-        "CRITICAL DIVERSITY REQUIREMENT:\n"
-        "- Every item MUST use a DIFFERENT sentence structure, DIFFERENT opening 3 words, DIFFERENT main verb, and a DIFFERENT specific title suffix.\n"
-        "- NEVER repeat stock templates like 'showcased through', 'Explore ... framed in', 'Thoughtfully composed', or 'View of ... framed from'.\n"
-        f'- Vary the position of "{kw_prose}" across items (beginning, middle clause, or closing clause) so the CSV reads like curated human copywriting.\n\n'
+        "CRITICAL DIVERSITY & SEARCH-INTENT REQUIREMENTS:\n"
+        "- Every item MUST use a DIFFERENT sentence structure, DIFFERENT opening 3 words, DIFFERENT main verb, and a DIFFERENT specific search-intent title tail (actual object, color, finish, mood, or setting details).\n"
+        "- STRICTLY BANNED filler title tails & stock templates: 'in Balanced Natural Daylight', 'Featuring Clean Proportions', 'in Everyday Candid Framing', 'Framed with Breathing Space', 'with Refined Line and Form', 'showcased through', 'Explore ... framed in', 'Thoughtfully composed'.\n"
+        f'- Blend "{kw_prose}" with 2-3 natural long-tail LSI search keywords in description and vary the position of "{kw_prose}" across items so the CSV reads like curated human copywriting.\n\n'
         "STRICT PICASSY CHARACTER & CASE RULES FOR EVERY ITEM:\n"
-        f'1. "title": <= 60 chars. MUST start with exact Title-Case "{keyword}" + unique visual detail.\n'
-        f'2. "description": <= 160 chars. Sentence case ONLY (only first letter of sentence capitalized). Natural complete sentence including "{kw_prose}". Zero hashtags.\n'
+        f'1. "title": <= 60 chars. MUST start with exact Title-Case "{keyword}" + unique search-intent visual modifier.\n'
+        f'2. "description": <= 160 chars, complete finished sentence(s). Sentence case ONLY (only first letter of sentence capitalized). Naturally includes "{kw_prose}". Zero hashtags.\n'
         f'3. "alt_text": STRICTLY 100 to 125 chars inclusive. Sentence case ONLY. Literal screen-reader visual description including "{kw_prose}", phrased differently from description. Zero hashtags.\n\n'
         "ITEMS TO WRITE:\n"
         + "\n".join(shot_lines)

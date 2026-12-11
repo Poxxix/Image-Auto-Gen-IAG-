@@ -367,6 +367,39 @@ def run_cdp_metadata_turn_isolated(
     return meta if isinstance(meta, dict) else None
 
 
+def run_cdp_batch_metadata_turn_isolated(
+    *,
+    engine: str,
+    batch_prompt: str,
+    cdp_port: Optional[int] = None,
+    timeout_sec: float = 35.0,
+    should_abort: Optional[Callable[[], bool]] = None,
+) -> Dict[int, Dict[str, str]]:
+    done = run_cdp_worker_task(
+        {
+            "task": "batch_metadata_turn",
+            "engine": engine,
+            "batch_prompt": batch_prompt,
+            "cdp_port": cdp_port,
+            "timeout_sec": timeout_sec,
+        },
+        watchdog_sec=30.0,
+        hard_timeout_sec=max(48.0, timeout_sec + 15.0),
+        should_abort=should_abort,
+    )
+    raw_map = done.get("meta_map")
+    if not isinstance(raw_map, dict):
+        return {}
+    out: Dict[int, Dict[str, str]] = {}
+    for k, v in raw_map.items():
+        if isinstance(v, dict):
+            try:
+                out[int(k)] = v
+            except Exception:
+                continue
+    return out
+
+
 def _worker_entrypoint() -> None:
     _emit("heartbeat")
     raw_in = sys.stdin.read()
@@ -417,6 +450,19 @@ def _worker_entrypoint() -> None:
                 available_categories=payload.get("available_categories"),
             )
             _emit("done", meta=meta)
+            return
+
+        if task == "batch_metadata_turn":
+            from modules.metadata_writer import _generate_batch_via_cdp_turn
+
+            meta_map = _generate_batch_via_cdp_turn(
+                engine=payload["engine"],
+                batch_prompt=payload["batch_prompt"],
+                timeout_sec=float(payload.get("timeout_sec") or 35.0),
+                heartbeat_fn=lambda: _emit("heartbeat"),
+                cdp_port=payload.get("cdp_port"),
+            )
+            _emit("done", meta_map={str(k): v for k, v in (meta_map or {}).items()})
             return
 
         raise RuntimeError(f"Unknown CDP worker task: {task}")

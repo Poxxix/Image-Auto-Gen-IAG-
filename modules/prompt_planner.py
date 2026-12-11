@@ -71,6 +71,24 @@ DEFAULT_ATMOSPHERES = [
     "Serene atmospheric sanctuary with soft ambient reflections",
 ]
 
+DEFAULT_COLOR_PALETTES = [
+    "Chalk white, muted sage green, and warm raw linen",
+    "Warm oat cream, terracotta clay, and faded charcoal",
+    "Pale dusty blue, weathered stone grey, and soft ivory",
+    "Muted buttercream, olive moss, and aged driftwood",
+    "Deep espresso brown, warm taupe, and bone white",
+    "Sun-washed blush clay, soft ochre, and natural travertine",
+]
+
+DEFAULT_SURFACE_MEDIUMS = [
+    "Unedited 35mm natural daylight film photograph with subtle grain",
+    "Matte hand-painted gouache on textured cold-press cotton paper",
+    "Seamless flat scan of tactile handmade natural-fiber paper",
+    "Quiet candid indoor daylight snapshot on matte plaster surface",
+    "Delicate botanical ink-and-wash study on warm unbleached rag paper",
+    "Soft natural-light still life against unbleached linen weave",
+]
+
 # Carrier-Safe Motif & Internal Layout Axes (used when Preset is OFF in Reference Mode: `preset_id == 'reference_adaptive'`)
 REFERENCE_SAFE_COMPOSITIONS = [
     "Re-arranged primary motif silhouette with balanced asymmetrical flow",
@@ -109,6 +127,8 @@ DEFAULT_ENABLED_AXES: Dict[str, bool] = {
     "compositions": True,
     "lighting": True,
     "atmospheres": True,
+    "color_palettes": False,
+    "surface_mediums": False,
     "custom_axis": False,
 }
 
@@ -149,15 +169,30 @@ def normalize_enabled_axes(
     raw_enabled: Any = None,
     preset_enabled: Any = None,
     has_custom_pool: bool = False,
+    has_color_palettes: bool = False,
+    has_surface_mediums: bool = False,
 ) -> Dict[str, bool]:
     out = dict(DEFAULT_ENABLED_AXES)
     for src in (preset_enabled, raw_enabled):
         if isinstance(src, dict):
-            for k in ("camera_angles", "compositions", "lighting", "atmospheres", "custom_axis"):
+            for k in (
+                "camera_angles",
+                "compositions",
+                "lighting",
+                "atmospheres",
+                "color_palettes",
+                "surface_mediums",
+                "custom_axis",
+            ):
                 if k in src and src[k] is not None:
                     out[k] = bool(src[k])
-    if not raw_enabled and not preset_enabled and has_custom_pool:
-        out["custom_axis"] = True
+    if not raw_enabled and not preset_enabled:
+        if has_custom_pool:
+            out["custom_axis"] = True
+        if has_color_palettes:
+            out["color_palettes"] = True
+        if has_surface_mediums:
+            out["surface_mediums"] = True
     return out
 
 
@@ -229,6 +264,8 @@ def resolve_axes_and_fixed(
             "compositions": True,
             "lighting": True,
             "atmospheres": False,
+            "color_palettes": False,
+            "surface_mediums": False,
             "custom_axis": True,
         }
         enabled_axes = normalize_enabled_axes(
@@ -260,6 +297,14 @@ def resolve_axes_and_fixed(
             "atmospheres": _clean_list(
                 raw_axes.get("atmospheres"),
                 ["Preserve the exact surface medium and background carrier of the reference image"],
+            ),
+            "color_palettes": _clean_list(
+                raw_axes.get("color_palettes"),
+                DEFAULT_COLOR_PALETTES,
+            ),
+            "surface_mediums": _clean_list(
+                raw_axes.get("surface_mediums"),
+                DEFAULT_SURFACE_MEDIUMS,
             ),
             "custom_axis": custom_pool,
             "custom_axis_label": custom_label,
@@ -296,10 +341,18 @@ def resolve_axes_and_fixed(
         or "Custom Variation Axis"
     ).strip() or "Custom Variation Axis"
 
+    has_palettes_in_input = bool(
+        _clean_list(raw_axes.get("color_palettes") if "color_palettes" in raw_axes else preset_axes.get("color_palettes"), [])
+    )
+    has_mediums_in_input = bool(
+        _clean_list(raw_axes.get("surface_mediums") if "surface_mediums" in raw_axes else preset_axes.get("surface_mediums"), [])
+    )
     enabled_axes = normalize_enabled_axes(
         raw_enabled=raw_axes.get("enabled_axes"),
         preset_enabled=preset_axes.get("enabled_axes"),
         has_custom_pool=bool(custom_pool),
+        has_color_palettes=has_palettes_in_input,
+        has_surface_mediums=has_mediums_in_input,
     )
 
     def _resolve_axis_pool(axis_key: str, fallback_pool: List[str]) -> List[str]:
@@ -314,6 +367,8 @@ def resolve_axes_and_fixed(
         "lighting": _resolve_axis_pool("lighting", DEFAULT_LIGHTING),
         "compositions": _resolve_axis_pool("compositions", DEFAULT_COMPOSITIONS),
         "atmospheres": _resolve_axis_pool("atmospheres", DEFAULT_ATMOSPHERES),
+        "color_palettes": _resolve_axis_pool("color_palettes", DEFAULT_COLOR_PALETTES),
+        "surface_mediums": _resolve_axis_pool("surface_mediums", DEFAULT_SURFACE_MEDIUMS),
         "custom_axis": custom_pool,
         "custom_axis_label": custom_label,
         "enabled_axes": enabled_axes,
@@ -1231,7 +1286,22 @@ def compose_prompt_from_axes(
         )
 
     # Build cohesive Turn Variation flow up front (Sentence #2)
-    dense_axes = sum(1 for k in ("camera_angles", "compositions", "lighting", "atmospheres", "custom_axis") if active_axes.get(k)) >= 4
+    dense_axes = (
+        sum(
+            1
+            for k in (
+                "camera_angles",
+                "compositions",
+                "lighting",
+                "atmospheres",
+                "color_palettes",
+                "surface_mediums",
+                "custom_axis",
+            )
+            if active_axes.get(k)
+        )
+        >= 4
+    )
     ax_cap = 12 if dense_axes else 14
     axis_parts: List[str] = []
     if active_axes.get("compositions", True) and turn_axes.get("composition"):
@@ -1250,6 +1320,20 @@ def compose_prompt_from_axes(
         ax = _clean_clause(turn_axes["atmosphere"], ax_cap - 2)
         if ax:
             axis_parts.append(f"setting: {ax}" if axis_parts else f"Backdrop: {ax}")
+    has_rotating_medium = bool(active_axes.get("surface_mediums", False) and turn_axes.get("surface_medium"))
+    if has_rotating_medium:
+        ax = _clean_clause(turn_axes["surface_medium"], ax_cap)
+        if ax:
+            axis_parts.append(f"medium: {ax}")
+        else:
+            has_rotating_medium = False
+    has_rotating_palette = bool(active_axes.get("color_palettes", False) and turn_axes.get("color_palette"))
+    if has_rotating_palette:
+        ax = _clean_clause(turn_axes["color_palette"], ax_cap - 1)
+        if ax:
+            axis_parts.append(f"palette: {ax}")
+        else:
+            has_rotating_palette = False
     if turn_axes.get("custom_axis") and (active_axes.get("custom_axis", False) or "custom_axis" in turn_axes):
         lbl = str(turn_axes.get("custom_axis_label") or custom_axis_label or "Technique").strip()
         ax = _clean_clause(turn_axes["custom_axis"], ax_cap)
@@ -1339,6 +1423,10 @@ def compose_prompt_from_axes(
 
         ref_fixed_parts: List[str] = []
         for field_key in ("subject", "style", "color_palette"):
+            if field_key == "style" and has_rotating_medium:
+                continue
+            if field_key == "color_palette" and has_rotating_palette:
+                continue
             if not active_fixed.get(field_key, True):
                 continue
             raw_val = str(fixed_elements.get(field_key) or "").strip()
@@ -1383,11 +1471,11 @@ def compose_prompt_from_axes(
             v = _clean_clause(fixed_elements["subject"], 14)
             if v and v.lower() != clean_theme.lower():
                 fixed_prose_parts.append(v)
-        if active_fixed.get("style", True) and fixed_elements.get("style"):
+        if not has_rotating_medium and active_fixed.get("style", True) and fixed_elements.get("style"):
             v = _clean_clause(fixed_elements["style"], 14)
             if v:
                 fixed_prose_parts.append(v)
-        if active_fixed.get("color_palette", True) and fixed_elements.get("color_palette"):
+        if not has_rotating_palette and active_fixed.get("color_palette", True) and fixed_elements.get("color_palette"):
             v = _clean_clause(fixed_elements["color_palette"], 12)
             if v:
                 fixed_prose_parts.append(f"palette of {v}" if not v.lower().startswith("palette") else v)
@@ -1519,10 +1607,18 @@ def plan_job_variations(
         reference_mode=reference_mode,
         reference_strength=reference_strength,
     )
+    raw_va = variation_axes if isinstance(variation_axes, dict) else {}
+    raw_ea = raw_va.get("enabled_axes") if isinstance(raw_va.get("enabled_axes"), dict) else {}
+    has_explicit_custom_axes = bool(
+        (raw_ea.get("color_palettes") and raw_va.get("color_palettes"))
+        or (raw_ea.get("surface_mediums") and raw_va.get("surface_mediums"))
+        or (raw_ea.get("custom_axis") and raw_va.get("custom_axis"))
+    )
     is_default_generic_setup = (
         (preset_id or "").strip() in ("", "auto_universal")
         and not str(resolved_fixed.get("subject") or "").strip()
         and str(resolved_fixed.get("style") or "").strip().lower().rstrip(".") in _GENERIC_DEFAULT_STYLE_SNIPPETS
+        and not has_explicit_custom_axes
     )
     if (
         not refs
@@ -1549,6 +1645,8 @@ def plan_job_variations(
     lights = resolved_axes["lighting"]
     comps = resolved_axes["compositions"]
     atmos = resolved_axes["atmospheres"]
+    palettes_pool = resolved_axes.get("color_palettes") or []
+    mediums_pool = resolved_axes.get("surface_mediums") or []
     custom_pool = resolved_axes.get("custom_axis") or []
     custom_label = resolved_axes.get("custom_axis_label") or "Custom Variation Axis"
 
@@ -1562,6 +1660,10 @@ def plan_job_variations(
         raw_capacity *= len(lights)
     if enabled_axes.get("atmospheres", True) and atmos:
         raw_capacity *= len(atmos)
+    if enabled_axes.get("color_palettes", False) and palettes_pool:
+        raw_capacity *= len(palettes_pool)
+    if enabled_axes.get("surface_mediums", False) and mediums_pool:
+        raw_capacity *= len(mediums_pool)
     if enabled_axes.get("custom_axis", False) and custom_pool:
         raw_capacity *= len(custom_pool)
 
@@ -1619,6 +1721,10 @@ def plan_job_variations(
                 "lighting": lights[(step // max(1, n_angles * max(1, n_comps)) + step * 3 + 2 + attempt * 2) % n_lights] if (enabled_axes.get("lighting", True) and n_lights > 0) else "",
                 "atmosphere": atmos[(step * 5 + 3 + attempt * 3 + (step // max(1, n_lights))) % n_atmos] if (enabled_axes.get("atmospheres", True) and n_atmos > 0) else "",
             }
+            if enabled_axes.get("color_palettes", False) and palettes_pool:
+                turn_axes["color_palette"] = palettes_pool[(step * 11 + attempt + cycle_tier * 3) % len(palettes_pool)]
+            if enabled_axes.get("surface_mediums", False) and mediums_pool:
+                turn_axes["surface_medium"] = mediums_pool[(step * 13 + 1 + attempt + cycle_tier * 5) % len(mediums_pool)]
             if enabled_axes.get("custom_axis", False) and custom_pool:
                 x_idx = (step * 7 + attempt + cycle_tier) % len(custom_pool)
                 turn_axes["custom_axis"] = custom_pool[x_idx]
@@ -1702,6 +1808,8 @@ def mutate_generation_variation(
     lights = resolved_axes["lighting"]
     comps = resolved_axes["compositions"]
     atmos = resolved_axes["atmospheres"]
+    palettes_pool = resolved_axes.get("color_palettes") or []
+    mediums_pool = resolved_axes.get("surface_mediums") or []
     custom_pool = resolved_axes.get("custom_axis") or []
     custom_label = resolved_axes.get("custom_axis_label") or "Custom Variation Axis"
 
@@ -1720,8 +1828,12 @@ def mutate_generation_variation(
             "lighting": lights[(step + shift * 5) % len(lights)] if (enabled_axes.get("lighting", True) and lights) else "",
             "atmosphere": atmos[(step + shift * 7) % len(atmos)] if (enabled_axes.get("atmospheres", True) and atmos) else "",
         }
+        if enabled_axes.get("color_palettes", False) and palettes_pool:
+            new_axes["color_palette"] = palettes_pool[(step + shift * 11) % len(palettes_pool)]
+        if enabled_axes.get("surface_mediums", False) and mediums_pool:
+            new_axes["surface_medium"] = mediums_pool[(step + shift * 13) % len(mediums_pool)]
         if enabled_axes.get("custom_axis", False) and custom_pool:
-            new_axes["custom_axis"] = custom_pool[(step + shift * 11) % len(custom_pool)]
+            new_axes["custom_axis"] = custom_pool[(step + shift * 17) % len(custom_pool)]
             new_axes["custom_axis_label"] = custom_label
 
         saved_tier = str(current_axes.get("focus_tier") or job.get("subject_focus") or "balanced")
@@ -1864,9 +1976,11 @@ def build_axes_suggestion_prompt(
         '      "compositions": true,\n'
         '      "lighting": true,\n'
         '      "atmospheres": true,\n'
+        '      "color_palettes": true,\n'
+        '      "surface_mediums": true,\n'
         '      "custom_axis": true\n'
         "    },\n"
-        '    "custom_axis_label": "Optional 5th Domain Axis (e.g. Needle Shading & Placement, Pencil Stroke, Outfit Mix)",\n'
+        '    "custom_axis_label": "Optional Subject/Motif Axis (e.g. Botanical Species, Needle Placement, Outfit Cut)",\n'
         '    "camera_angles": [\n'
         '      "6 distinct natural camera angles (or 1 straight-on rule if disabled)"\n'
         "    ],\n"
@@ -1879,8 +1993,14 @@ def build_axes_suggestion_prompt(
         '    "atmospheres": [\n'
         '      "6 distinct real-world settings, skin placements, or paper/canvas grounds"\n'
         "    ],\n"
+        '    "color_palettes": [\n'
+        '      "6 distinct curated 2-4 tone natural colorways to rotate across the batch"\n'
+        "    ],\n"
+        '    "surface_mediums": [\n'
+        '      "6 distinct real-world media or material finishes (35mm photo, pressed paper, matte gouache, linen, sheer gel...)"\n'
+        "    ],\n"
         '    "custom_axis": [\n'
-        '      "6 distinct craft/motif/styling variations physically real for this theme"\n'
+        '      "6 distinct subject/motif/styling variations physically real for this theme"\n'
         "    ]\n"
         "  }\n"
         "}\n"
@@ -1949,9 +2069,11 @@ def build_external_master_prompt(
                 "compositions": True,
                 "lighting": True,
                 "atmospheres": True,
+                "color_palettes": True,
+                "surface_mediums": True,
                 "custom_axis": True,
             },
-            "custom_axis_label": "Craft Technique, Motif & Placement",
+            "custom_axis_label": "Subject / Motif / Craft Variation",
             "camera_angles": [
                 "Provide 6-8 natural camera angles if camera_angles is true, or keep empty [] if disabled"
             ],
@@ -1963,6 +2085,12 @@ def build_external_master_prompt(
             ],
             "atmospheres": [
                 "Option 1...", "Option 2...", "Option 3...", "Option 4...", "Option 5...", "Option 6..."
+            ],
+            "color_palettes": [
+                "Optional rotating colorway 1...", "Colorway 2...", "Colorway 3...", "Colorway 4...", "Colorway 5...", "Colorway 6..."
+            ],
+            "surface_mediums": [
+                "Optional rotating physical medium/finish 1...", "Medium 2...", "Medium 3...", "Medium 4...", "Medium 5...", "Medium 6..."
             ],
             "custom_axis": [
                 "Option 1...", "Option 2...", "Option 3...", "Option 4...", "Option 5...", "Option 6..."
@@ -2040,6 +2168,8 @@ def parse_external_axes_import(text: str) -> Optional[Dict[str, Any]]:
             comps = _extract_list_alias(source_va, "compositions", "composition", "framing", "layouts")
             lights = _extract_list_alias(source_va, "lighting", "lighting_setups", "light")
             atmos = _extract_list_alias(source_va, "atmospheres", "atmosphere", "settings", "backgrounds", "environments")
+            color_palettes = _extract_list_alias(source_va, "color_palettes", "color_palette", "palettes", "colorways")
+            surface_mediums = _extract_list_alias(source_va, "surface_mediums", "surface_medium", "mediums", "materials", "styles")
             custom_axis = _extract_list_alias(source_va, "custom_axis", "custom", "motif_variations", "style_variations")
             custom_label = str(
                 source_va.get("custom_axis_label")
@@ -2048,19 +2178,34 @@ def parse_external_axes_import(text: str) -> Optional[Dict[str, Any]]:
             ).strip() or "Custom Variation Axis"
 
             # Must have at least 2 options in at least ONE axis to be a valid axes config
-            total_options = len(angles) + len(comps) + len(lights) + len(atmos) + len(custom_axis)
+            total_options = (
+                len(angles)
+                + len(comps)
+                + len(lights)
+                + len(atmos)
+                + len(color_palettes)
+                + len(surface_mediums)
+                + len(custom_axis)
+            )
             if total_options < 2 and not fe:
                 continue
 
             raw_enabled = source_va.get("enabled_axes") or parsed.get("enabled_axes")
             if isinstance(raw_enabled, dict):
-                enabled_axes = normalize_enabled_axes(raw_enabled=raw_enabled, has_custom_pool=bool(custom_axis))
+                enabled_axes = normalize_enabled_axes(
+                    raw_enabled=raw_enabled,
+                    has_custom_pool=bool(custom_axis),
+                    has_color_palettes=bool(color_palettes),
+                    has_surface_mediums=bool(surface_mediums),
+                )
             else:
                 enabled_axes = {
                     "camera_angles": len(angles) > 0,
                     "compositions": len(comps) > 0 or total_options == 0,
                     "lighting": len(lights) > 0 or total_options == 0,
                     "atmospheres": len(atmos) > 0 or total_options == 0,
+                    "color_palettes": len(color_palettes) > 0,
+                    "surface_mediums": len(surface_mediums) > 0,
                     "custom_axis": len(custom_axis) > 0,
                 }
 
@@ -2085,6 +2230,8 @@ def parse_external_axes_import(text: str) -> Optional[Dict[str, Any]]:
                     "compositions": [clean_fn(x) for x in (comps or [])[:24] if clean_fn(x)],
                     "lighting": [clean_fn(x) for x in (lights or [])[:24] if clean_fn(x)],
                     "atmospheres": [clean_fn(x) for x in (atmos or [])[:24] if clean_fn(x)],
+                    "color_palettes": [clean_fn(x) for x in (color_palettes or [])[:24] if clean_fn(x)],
+                    "surface_mediums": [clean_fn(x) for x in (surface_mediums or [])[:24] if clean_fn(x)],
                     "custom_axis": [clean_fn(x) for x in (custom_axis or [])[:24] if clean_fn(x)],
                     "custom_axis_label": custom_label,
                     "enabled_axes": enabled_axes,
@@ -2506,9 +2653,11 @@ def _synthesize_contextual_axes(
                         "compositions": True,
                         "lighting": True,
                         "atmospheres": True,
+                        "color_palettes": True,
+                        "surface_mediums": True,
                         "custom_axis": True,
                     },
-                    "custom_axis_label": "Nail Shape & Salon Finish",
+                    "custom_axis_label": "Nail Shape & Design",
                     "camera_angles": [
                         "Natural close-up hand photo in soft window daylight",
                         "Relaxed three-quarter finger pose against casual knit sleeve",
@@ -2541,13 +2690,29 @@ def _synthesize_contextual_axes(
                         "Relaxed home window-side light with zero studio staging",
                         "Soft neutral stone counter in diffused daylight",
                     ],
+                    "color_palettes": [
+                        "Sheer milky white and pale nude base on natural skin",
+                        "Deep espresso brown, warm caramel, and cream accent",
+                        "Dusty rose jelly, champagne sheen, and soft ivory",
+                        "Muted matcha sage, chalk white, and natural warm beige",
+                        "Classic burgundy wine, sheer blush, and fine gold foil",
+                        "Pale baby blue, glazed pearl white, and warm almond",
+                    ],
+                    "surface_mediums": [
+                        "High-gloss clear salon gel topcoat with natural edge curve",
+                        "Translucent sheer jelly glaze showing subtle natural nail bed",
+                        "Velvet magnetic cat-eye shimmer in soft daylight",
+                        "Soft satin matte topcoat paired with raised clear micro-drops",
+                        "Fine hand-painted micro-liner brushwork under clear builder gel",
+                        "Subtle pearlescent glazed chrome sheen on natural salon tips",
+                    ],
                     "custom_axis": [
                         "Short wearable almond gel shape with fine hand-painted accent nails",
                         "Natural squoval salon length with clean sheer base and micro-detail",
                         "Medium oval manicure mixing solid tone and subtle French tip",
                         "Practical low-profile salon charm accent on ring finger only",
-                        "Glossy salon topcoat paired with delicate fine-liner brushwork",
-                        "Subtle magnetic cat-eye or sheer jelly glaze in realistic salon layers",
+                        "Clean micro-French manicure with ultra-thin organic tip contour",
+                        "Minimalist botanical or tortoiseshell accent paired with solid nails",
                     ],
                 },
             }
@@ -2634,10 +2799,12 @@ def _synthesize_contextual_axes(
                         "camera_angles": False,
                         "compositions": True,
                         "lighting": True,
-                        "atmospheres": True,
+                        "atmospheres": False,
+                        "color_palettes": True,
+                        "surface_mediums": True,
                         "custom_axis": True,
                     },
-                    "custom_axis_label": "Botanical Species & Craft",
+                    "custom_axis_label": "Botanical Species",
                     "camera_angles": [
                         "Pure straight-on full-bleed lockscreen framing",
                     ],
@@ -2665,15 +2832,31 @@ def _synthesize_contextual_axes(
                         "Cold-press textured off-white watercolor paper filling entire frame",
                         "Calm muted overcast sky backdrop with open minimalist breathing space",
                     ],
+                    "color_palettes": [
+                        "Chalk white, muted sage green, and warm raw plaster",
+                        "Warm oat cream, faded blush clay, and soft charcoal stems",
+                        "Pale dusty cornflower blue, bone ivory, and weathered stone",
+                        "Muted buttercream yellow, dry olive moss, and aged parchment",
+                        "Soft peach apricot, dusty eucalyptus, and unbleached linen white",
+                        "Faded lavender grey, warm sand taupe, and dry grass beige",
+                    ],
+                    "surface_mediums": [
+                        "Unedited 35mm film snapshot against matte limewash plaster wall full-bleed",
+                        "Full-bleed flat scan of hand-pressed dried botanicals on handmade cotton paper",
+                        "Matte hand-painted gouache study brushed loosely across cold-press watercolor paper",
+                        "Candid window-light botanical still life against sheer unbleached white linen",
+                        "Natural morning sun-cast shadow study across pale weathered travertine stone",
+                        "Vintage matte botanical ink-and-wash painted edge-to-edge on warm ivory rag paper",
+                    ],
                     "custom_axis": [
-                        "Wild white chamomile and cream cosmos stems photographed on 35mm film",
-                        "Hand-pressed dried blush poppies, blue forget-me-nots, and flat dry chamomile",
-                        "Matte hand-painted gouache meadow wildflowers with expressive raw brushwork",
-                        "Slender Queen Anne's lace and muted eucalyptus casting crisp sun shadows",
-                        "Two slightly imperfect dusty-peach ranunculus stems with crooked natural leaves",
-                        "Sparse dried lavender spikes and wild oats arranged along bottom edge",
-                        "Rain-speckled white sweet pea blossoms beside quiet misty light",
-                        "Vintage matte botanical ink-and-wash daisies painted loosely on warm paper",
+                        "Wild white chamomile and cream cosmos stems with tiny dry petal edges",
+                        "Flattened blush poppy petals, tiny forget-me-nots, and dried chamomile blooms",
+                        "Slender Queen Anne's lace and eucalyptus sprigs with natural organic leaves",
+                        "Two slightly imperfect dusty-peach garden ranunculus stems with crooked stems",
+                        "Sparse dried lavender spikes and wild oat stalks arranged lightly",
+                        "Rain-speckled white sweet pea blossoms with delicate curling tendrils",
+                        "Wild buttercups and shepherd's purse meadow stems in natural asymmetry",
+                        "Minimalist Japanese anemone blossoms on thin curving stems",
                     ],
                 },
             }

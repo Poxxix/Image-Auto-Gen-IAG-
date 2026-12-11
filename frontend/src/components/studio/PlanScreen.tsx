@@ -211,6 +211,8 @@ export function PlanScreen({
     compositions: "",
     lighting: "",
     atmospheres: "",
+    color_palettes: "",
+    surface_mediums: "",
     custom_axis: "",
   })
   const [customAxisLabelDraft, setCustomAxisLabelDraft] = React.useState(
@@ -221,6 +223,8 @@ export function PlanScreen({
     compositions: true,
     lighting: true,
     atmospheres: true,
+    color_palettes: false,
+    surface_mediums: false,
     custom_axis: false,
   })
   const [savingJob, setSavingJob] = React.useState(false)
@@ -327,6 +331,8 @@ export function PlanScreen({
       compositions: (job.variation_axes?.compositions || []).join("\n"),
       lighting: (job.variation_axes?.lighting || []).join("\n"),
       atmospheres: (job.variation_axes?.atmospheres || []).join("\n"),
+      color_palettes: (job.variation_axes?.color_palettes || []).join("\n"),
+      surface_mediums: (job.variation_axes?.surface_mediums || []).join("\n"),
       custom_axis: (job.variation_axes?.custom_axis || []).join("\n"),
     })
     setCustomAxisLabelDraft(
@@ -337,6 +343,12 @@ export function PlanScreen({
       compositions: job.variation_axes?.enabled_axes?.compositions ?? true,
       lighting: job.variation_axes?.enabled_axes?.lighting ?? true,
       atmospheres: job.variation_axes?.enabled_axes?.atmospheres ?? true,
+      color_palettes:
+        job.variation_axes?.enabled_axes?.color_palettes ??
+        Boolean(job.variation_axes?.color_palettes?.length),
+      surface_mediums:
+        job.variation_axes?.enabled_axes?.surface_mediums ??
+        Boolean(job.variation_axes?.surface_mediums?.length),
       custom_axis:
         job.variation_axes?.enabled_axes?.custom_axis ??
         Boolean(job.variation_axes?.custom_axis?.length),
@@ -400,6 +412,12 @@ export function PlanScreen({
         "Warm atmospheric setting",
         "Natural daylight context",
       ]
+  const poolPalettes = job.variation_axes?.color_palettes?.length
+    ? job.variation_axes.color_palettes
+    : []
+  const poolMediums = job.variation_axes?.surface_mediums?.length
+    ? job.variation_axes.surface_mediums
+    : []
   const poolCustom = job.variation_axes?.custom_axis?.length
     ? job.variation_axes.custom_axis
     : []
@@ -408,6 +426,12 @@ export function PlanScreen({
     compositions: job.variation_axes?.enabled_axes?.compositions ?? true,
     lighting: job.variation_axes?.enabled_axes?.lighting ?? true,
     atmospheres: job.variation_axes?.enabled_axes?.atmospheres ?? true,
+    color_palettes:
+      job.variation_axes?.enabled_axes?.color_palettes ??
+      Boolean(poolPalettes.length),
+    surface_mediums:
+      job.variation_axes?.enabled_axes?.surface_mediums ??
+      Boolean(poolMediums.length),
     custom_axis:
       job.variation_axes?.enabled_axes?.custom_axis ?? Boolean(poolCustom.length),
   }
@@ -438,6 +462,8 @@ export function PlanScreen({
       (draftAxes.composition || "") !== (origAxes.composition || "") ||
       (draftAxes.lighting || "") !== (origAxes.lighting || "") ||
       (draftAxes.atmosphere || "") !== (origAxes.atmosphere || "") ||
+      (draftAxes.color_palette || "") !== (origAxes.color_palette || "") ||
+      (draftAxes.surface_medium || "") !== (origAxes.surface_medium || "") ||
       (draftAxes.custom_axis || "") !== (origAxes.custom_axis || "")
     if (!changed) return
     setSavingGenId(gen.id)
@@ -455,6 +481,8 @@ export function PlanScreen({
     | "composition"
     | "lighting"
     | "atmosphere"
+    | "color_palette"
+    | "surface_medium"
     | "custom_axis"
 
   const handleCycleSingleAxis = async (
@@ -466,6 +494,8 @@ export function PlanScreen({
       composition: poolComps,
       lighting: poolLights,
       atmosphere: poolAtmos,
+      color_palette: poolPalettes,
+      surface_medium: poolMediums,
       custom_axis: poolCustom,
     }
     const list = poolMap[axisKey]
@@ -502,19 +532,22 @@ export function PlanScreen({
         color_palette: false,
         brand_mood: false,
       })
-      setAxesPoolDraft({
+      setAxesPoolDraft((prev) => ({
+        ...prev,
         camera_angles: REFERENCE_SAFE_AXES_DEFAULTS.camera_angles.join("\n"),
         compositions: REFERENCE_SAFE_AXES_DEFAULTS.compositions.join("\n"),
         lighting: REFERENCE_SAFE_AXES_DEFAULTS.lighting.join("\n"),
         atmospheres: REFERENCE_SAFE_AXES_DEFAULTS.atmospheres.join("\n"),
         custom_axis: REFERENCE_SAFE_AXES_DEFAULTS.custom_axis.join("\n"),
-      })
+      }))
       setCustomAxisLabelDraft(REFERENCE_SAFE_AXES_DEFAULTS.custom_axis_label)
       setEnabledAxesDraft({
         camera_angles: false,
         compositions: true,
         lighting: true,
         atmospheres: false,
+        color_palettes: false,
+        surface_mediums: false,
         custom_axis: true,
       })
     } else {
@@ -546,6 +579,8 @@ export function PlanScreen({
         compositions: (found.variation_axes.compositions || []).join("\n"),
         lighting: (found.variation_axes.lighting || []).join("\n"),
         atmospheres: (found.variation_axes.atmospheres || []).join("\n"),
+        color_palettes: (found.variation_axes.color_palettes || []).join("\n"),
+        surface_mediums: (found.variation_axes.surface_mediums || []).join("\n"),
         custom_axis: (found.variation_axes.custom_axis || []).join("\n"),
       })
       setCustomAxisLabelDraft(
@@ -556,6 +591,12 @@ export function PlanScreen({
         compositions: found.variation_axes.enabled_axes?.compositions ?? true,
         lighting: found.variation_axes.enabled_axes?.lighting ?? true,
         atmospheres: found.variation_axes.enabled_axes?.atmospheres ?? true,
+        color_palettes:
+          found.variation_axes.enabled_axes?.color_palettes ??
+          Boolean(found.variation_axes.color_palettes?.length),
+        surface_mediums:
+          found.variation_axes.enabled_axes?.surface_mediums ??
+          Boolean(found.variation_axes.surface_mediums?.length),
         custom_axis:
           found.variation_axes.enabled_axes?.custom_axis ??
           Boolean(found.variation_axes.custom_axis?.length),
@@ -594,6 +635,8 @@ export function PlanScreen({
       compositions: (res.variation_axes?.compositions || []).join("\n"),
       lighting: (res.variation_axes?.lighting || []).join("\n"),
       atmospheres: (res.variation_axes?.atmospheres || []).join("\n"),
+      color_palettes: (res.variation_axes?.color_palettes || []).join("\n"),
+      surface_mediums: (res.variation_axes?.surface_mediums || []).join("\n"),
       custom_axis: (res.variation_axes?.custom_axis || []).join("\n"),
     })
     if (res.variation_axes?.custom_axis_label) {
@@ -605,6 +648,10 @@ export function PlanScreen({
       compositions: ea?.compositions ?? true,
       lighting: ea?.lighting ?? true,
       atmospheres: ea?.atmospheres ?? true,
+      color_palettes:
+        ea?.color_palettes ?? Boolean(res.variation_axes?.color_palettes?.length),
+      surface_mediums:
+        ea?.surface_mediums ?? Boolean(res.variation_axes?.surface_mediums?.length),
       custom_axis: ea?.custom_axis ?? Boolean(res.variation_axes?.custom_axis?.length),
     })
   }
@@ -665,6 +712,8 @@ export function PlanScreen({
           compositions: splitLines(axesPoolDraft.compositions),
           lighting: splitLines(axesPoolDraft.lighting),
           atmospheres: splitLines(axesPoolDraft.atmospheres),
+          color_palettes: splitLines(axesPoolDraft.color_palettes || ""),
+          surface_mediums: splitLines(axesPoolDraft.surface_mediums || ""),
           custom_axis: splitLines(axesPoolDraft.custom_axis),
           custom_axis_label: customAxisLabelDraft.trim() || "Custom Variation Axis",
           enabled_axes: enabledAxesDraft,
@@ -703,6 +752,18 @@ export function PlanScreen({
         atmosphere: jobEnabledAxes.atmospheres
           ? pickDifferent(poolAtmos, gen.variation_axes?.atmosphere)
           : "",
+      }
+      if (jobEnabledAxes.color_palettes && poolPalettes.length) {
+        nextAxes.color_palette = pickDifferent(
+          poolPalettes,
+          gen.variation_axes?.color_palette
+        )
+      }
+      if (jobEnabledAxes.surface_mediums && poolMediums.length) {
+        nextAxes.surface_medium = pickDifferent(
+          poolMediums,
+          gen.variation_axes?.surface_medium
+        )
       }
       if (jobEnabledAxes.custom_axis && poolCustom.length) {
         nextAxes.custom_axis = pickDifferent(
@@ -1704,6 +1765,70 @@ export function PlanScreen({
                     className="rounded-md border border-[#2E2E2E] bg-[#121212] p-2 font-mono-tech text-[11px] text-[#F5F5F5]"
                   />
                 </div>
+
+                <div
+                  className={cn(
+                    "sm:col-span-2 flex flex-col gap-1.5 rounded-md border border-[#2E2E2E] bg-[#171717] p-3",
+                    !(enabledAxesDraft.color_palettes ?? false) && "opacity-55"
+                  )}
+                >
+                  <div className="flex items-center justify-between text-xs text-[#A3A3A3]">
+                    <span className="inline-flex items-center gap-1.5 font-medium text-[#F5F5F5]">
+                      <Sliders size={13} className="text-[#A3A3A3]" /> Rotating colorways
+                    </span>
+                    <Switch
+                      checked={enabledAxesDraft.color_palettes ?? false}
+                      onCheckedChange={(v) =>
+                        setEnabledAxesDraft((ea) => ({ ...ea, color_palettes: v }))
+                      }
+                    />
+                  </div>
+                  <textarea
+                    rows={2}
+                    disabled={!(enabledAxesDraft.color_palettes ?? false)}
+                    value={axesPoolDraft.color_palettes || ""}
+                    onChange={(e) =>
+                      setAxesPoolDraft((a) => ({
+                        ...a,
+                        color_palettes: e.target.value,
+                      }))
+                    }
+                    placeholder="Optional rotating color palettes (1 per line; replaces fixed palette)…"
+                    className="rounded-md border border-[#2E2E2E] bg-[#121212] p-2 font-mono-tech text-[11px] text-[#F5F5F5]"
+                  />
+                </div>
+
+                <div
+                  className={cn(
+                    "sm:col-span-2 flex flex-col gap-1.5 rounded-md border border-[#2E2E2E] bg-[#171717] p-3",
+                    !(enabledAxesDraft.surface_mediums ?? false) && "opacity-55"
+                  )}
+                >
+                  <div className="flex items-center justify-between text-xs text-[#A3A3A3]">
+                    <span className="inline-flex items-center gap-1.5 font-medium text-[#F5F5F5]">
+                      <MagicWand size={13} className="text-[#A3A3A3]" /> Surface &amp; medium
+                    </span>
+                    <Switch
+                      checked={enabledAxesDraft.surface_mediums ?? false}
+                      onCheckedChange={(v) =>
+                        setEnabledAxesDraft((ea) => ({ ...ea, surface_mediums: v }))
+                      }
+                    />
+                  </div>
+                  <textarea
+                    rows={2}
+                    disabled={!(enabledAxesDraft.surface_mediums ?? false)}
+                    value={axesPoolDraft.surface_mediums || ""}
+                    onChange={(e) =>
+                      setAxesPoolDraft((a) => ({
+                        ...a,
+                        surface_mediums: e.target.value,
+                      }))
+                    }
+                    placeholder="Optional rotating materials/mediums (1 per line; replaces fixed style)…"
+                    className="rounded-md border border-[#2E2E2E] bg-[#121212] p-2 font-mono-tech text-[11px] text-[#F5F5F5]"
+                  />
+                </div>
               </div>
             </div>
 
@@ -2037,6 +2162,24 @@ export function PlanScreen({
                           key: "atmosphere" as const,
                           label: "Setting",
                           icon: <Wind size={12} className="text-[#737373]" />,
+                        },
+                      ]
+                    : []),
+                  ...(jobEnabledAxes.surface_mediums || axesVal.surface_medium
+                    ? [
+                        {
+                          key: "surface_medium" as const,
+                          label: "Medium",
+                          icon: <MagicWand size={12} className="text-[#737373]" />,
+                        },
+                      ]
+                    : []),
+                  ...(jobEnabledAxes.color_palettes || axesVal.color_palette
+                    ? [
+                        {
+                          key: "color_palette" as const,
+                          label: "Colorway",
+                          icon: <Sliders size={12} className="text-[#737373]" />,
                         },
                       ]
                     : []),

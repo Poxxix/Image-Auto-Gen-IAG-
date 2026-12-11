@@ -2,6 +2,7 @@ import base64
 from io import BytesIO
 from pathlib import Path
 import threading
+import time
 from typing import Any, Callable, Dict, List, Optional
 from PIL import Image
 import requests
@@ -361,6 +362,90 @@ def _generate_via_cdp_turn(
             should_abort=should_abort,
             heartbeat_fn=heartbeat_fn,
         )
+
+
+def _generate_batch_via_cdp_turn(
+    engine: str,
+    batch_prompt: str,
+    timeout_sec: float = 35.0,
+    should_abort: Optional[Callable[[], bool]] = None,
+    heartbeat_fn: Optional[Callable[[], None]] = None,
+    cdp_port: Optional[int] = None,
+) -> Dict[int, Dict[str, str]]:
+    from playwright.sync_api import sync_playwright
+    from modules.image_providers.browser_cdp_provider import (
+        _clear_composer_attachments,
+        _ensure_authenticated,
+        _inspect_generation_dom,
+        _send_chat_message,
+        _start_fresh_chat,
+    )
+
+    target_port = int(cdp_port or get_preferred_online_cdp_port() or CDP_PORT)
+    if not check_cdp_status(cdp_port=target_port).get("connected"):
+        return {}
+    if heartbeat_fn:
+        heartbeat_fn()
+
+    endpoint = f"http://127.0.0.1:{target_port}"
+    with sync_playwright() as p:
+        if heartbeat_fn:
+            heartbeat_fn()
+        browser = p.chromium.connect_over_cdp(endpoint, timeout=8000)
+        if heartbeat_fn:
+            heartbeat_fn()
+        context = browser.contexts[0] if browser.contexts else browser.new_context()
+        page = _find_or_open_engine_page(context, engine)
+        try:
+            page.set_default_timeout(12000)
+        except Exception:
+            pass
+        page = _ensure_authenticated(
+            page,
+            engine,
+            cdp_port=target_port,
+            context=context,
+            heartbeat_fn=heartbeat_fn,
+        )
+        page = _start_fresh_chat(page, engine, lambda _m: None, heartbeat_fn=heartbeat_fn)
+        _clear_composer_attachments(page)
+        before = _inspect_generation_dom(page)
+        prev_count = int(before.get("assistantCount") or 0)
+        prev_text = str(before.get("latestText") or "").strip()
+
+        _send_chat_message(page, batch_prompt)
+        if heartbeat_fn:
+            heartbeat_fn()
+
+        start = time.time()
+        saw_new_turn = False
+        last_seen_text = ""
+        stable_ticks = 0
+        while time.time() - start < timeout_sec:
+            if should_abort and should_abort():
+                return {}
+            time.sleep(0.5)
+            if heartbeat_fn:
+                heartbeat_fn()
+            state = _inspect_generation_dom(page)
+            if state.get("domError"):
+                return {}
+            streaming = bool(state.get("streaming"))
+            curr_count = int(state.get("assistantCount") or 0)
+            latest_text = str(state.get("latestText") or "").strip()
+            if curr_count > prev_count or (latest_text and latest_text != prev_text):
+                saw_new_turn = True
+            if saw_new_turn and latest_text and latest_text != prev_text:
+                if latest_text == last_seen_text:
+                    stable_ticks += 1
+                else:
+                    last_seen_text = latest_text
+                    stable_ticks = 0
+                if not streaming or stable_ticks >= 2:
+                    parsed_map = parse_batch_metadata_json(latest_text)
+                    if parsed_map:
+                        return parsed_map
+    return {}
 
 
 # Diverse grammatical synthesis templates complying strictly with Picassy Title (<=60, starts with keyword),
@@ -793,7 +878,7 @@ def write_batch_job_metadata(
         return {}
     settings = db.get_settings(include_secrets=True)
     provider_pref = str(settings.get("metadata_provider") or "auto").strip().lower()
-    if provider_pref in ("template", "browser_cdp"):
+    if provider_pref == "template":
         return {}
 
     theme = job["theme"]
@@ -803,6 +888,10 @@ def write_batch_job_metadata(
     metadata_language = job.get("metadata_language") or "English"
     caption_prompt = job.get("caption_prompt") or DEFAULT_CAPTION_PROMPT
     available_categories = settings.get("picassy_categories") or list(DEFAULT_PICASSY_CATEGORIES)
+    job_model_low = str(job.get("model") or "").lower()
+    cdp_engine = job_model_low.split("/")[-1] if "/" in job_model_low else "muse"
+    if cdp_engine not in AI_ENGINES:
+        cdp_engine = "muse"
 
     results: Dict[int, Dict[str, str]] = {}
     chunk_size = 16
@@ -816,14 +905,38 @@ def write_batch_job_metadata(
             caption_prompt=caption_prompt,
             items=chunk,
         )
-        raw_reply = _invoke_small_metadata_model(
-            settings=settings,
-            prompt_text=batch_prompt,
-            image_path="",
-            use_vision=False,
-            log_fn=log_fn,
+        raw_reply = (
+            None
+            if provider_pref == "browser_cdp"
+            else _invoke_small_metadata_model(
+                settings=settings,
+                prompt_text=batch_prompt,
+                image_path="",
+                use_vision=False,
+                log_fn=log_fn,
+            )
         )
         parsed_map = parse_batch_metadata_json(raw_reply or "")
+        if not parsed_map and (provider_pref == "browser_cdp" or "muse" in job_model_low):
+            try:
+                from modules.image_providers.cdp_worker import run_cdp_batch_metadata_turn_isolated
+
+                pref_slot = int(job.get("active_cdp_slot") or job.get("preferred_cdp_slot") or 0)
+                cdp_port = get_preferred_online_cdp_port(preferred_slot=pref_slot)
+                if cdp_port:
+                    if log_fn:
+                        log_fn(
+                            f"Batch SEO Rewrite via {cdp_engine.capitalize()} browser (:{cdp_port}) "
+                            f"for {len(chunk)} shot(s)..."
+                        )
+                    parsed_map = run_cdp_batch_metadata_turn_isolated(
+                        engine=cdp_engine,
+                        batch_prompt=batch_prompt,
+                        cdp_port=cdp_port,
+                        timeout_sec=35.0,
+                    )
+            except Exception as b_cdp_exc:
+                logger.debug("Batch CDP metadata fallback note: %s", b_cdp_exc)
         for gen in chunk:
             gid = int(gen["id"])
             raw_row = parsed_map.get(gid)

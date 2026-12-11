@@ -458,6 +458,8 @@ export function CreateScreen({
     lighting: (presets[0]?.variation_axes?.lighting || []).join("\n"),
     compositions: (presets[0]?.variation_axes?.compositions || []).join("\n"),
     atmospheres: (presets[0]?.variation_axes?.atmospheres || []).join("\n"),
+    color_palettes: (presets[0]?.variation_axes?.color_palettes || []).join("\n"),
+    surface_mediums: (presets[0]?.variation_axes?.surface_mediums || []).join("\n"),
     custom_axis: (presets[0]?.variation_axes?.custom_axis || []).join("\n"),
   })
   const [customAxisLabel, setCustomAxisLabel] = React.useState<string>(
@@ -468,6 +470,8 @@ export function CreateScreen({
     compositions: presets[0]?.variation_axes?.enabled_axes?.compositions ?? true,
     lighting: presets[0]?.variation_axes?.enabled_axes?.lighting ?? true,
     atmospheres: presets[0]?.variation_axes?.enabled_axes?.atmospheres ?? true,
+    color_palettes: presets[0]?.variation_axes?.enabled_axes?.color_palettes ?? false,
+    surface_mediums: presets[0]?.variation_axes?.enabled_axes?.surface_mediums ?? false,
     custom_axis: presets[0]?.variation_axes?.enabled_axes?.custom_axis ?? false,
   })
 
@@ -523,7 +527,8 @@ export function CreateScreen({
         color_palette: false,
         brand_mood: false,
       })
-      setAxesText({
+      setAxesText((prev) => ({
+        ...prev,
         camera_angles: REFERENCE_SAFE_AXES_DEFAULTS.camera_angles.join("\n"),
         lighting: (prof?.lighting || REFERENCE_SAFE_AXES_DEFAULTS.lighting).join("\n"),
         compositions: (
@@ -533,7 +538,7 @@ export function CreateScreen({
         custom_axis: (
           prof?.custom_axis || REFERENCE_SAFE_AXES_DEFAULTS.custom_axis
         ).join("\n"),
-      })
+      }))
       setCustomAxisLabel(
         prof?.custom_axis_label || REFERENCE_SAFE_AXES_DEFAULTS.custom_axis_label
       )
@@ -542,6 +547,8 @@ export function CreateScreen({
         compositions: true,
         lighting: true,
         atmospheres: false,
+        color_palettes: false,
+        surface_mediums: false,
         custom_axis: true,
       })
     },
@@ -642,6 +649,8 @@ export function CreateScreen({
       lighting: (editingJob.variation_axes?.lighting || []).join("\n"),
       compositions: (editingJob.variation_axes?.compositions || []).join("\n"),
       atmospheres: (editingJob.variation_axes?.atmospheres || []).join("\n"),
+      color_palettes: (editingJob.variation_axes?.color_palettes || []).join("\n"),
+      surface_mediums: (editingJob.variation_axes?.surface_mediums || []).join("\n"),
       custom_axis: (editingJob.variation_axes?.custom_axis || []).join("\n"),
     })
     setCustomAxisLabel(
@@ -652,6 +661,12 @@ export function CreateScreen({
       compositions: editingJob.variation_axes?.enabled_axes?.compositions ?? true,
       lighting: editingJob.variation_axes?.enabled_axes?.lighting ?? true,
       atmospheres: editingJob.variation_axes?.enabled_axes?.atmospheres ?? true,
+      color_palettes:
+        editingJob.variation_axes?.enabled_axes?.color_palettes ??
+        Boolean(editingJob.variation_axes?.color_palettes?.length),
+      surface_mediums:
+        editingJob.variation_axes?.enabled_axes?.surface_mediums ??
+        Boolean(editingJob.variation_axes?.surface_mediums?.length),
       custom_axis:
         editingJob.variation_axes?.enabled_axes?.custom_axis ??
         Boolean(editingJob.variation_axes?.custom_axis?.length),
@@ -724,9 +739,9 @@ export function CreateScreen({
       if (typeof d.usePresetInRef === "boolean") setUsePresetInRef(d.usePresetInRef)
       if (d.fixedElements) setFixedElements(d.fixedElements)
       if (d.enabledFixed) setEnabledFixed(d.enabledFixed)
-      if (d.axesText) setAxesText(d.axesText)
+      if (d.axesText) setAxesText((prev) => ({ ...prev, ...d.axesText }))
       if (d.customAxisLabel) setCustomAxisLabel(d.customAxisLabel)
-      if (d.enabledAxes) setEnabledAxes(d.enabledAxes)
+      if (d.enabledAxes) setEnabledAxes((prev) => ({ ...prev, ...d.enabledAxes }))
     } catch {
       // ignore invalid session draft
     }
@@ -789,6 +804,8 @@ export function CreateScreen({
         lighting: (found.variation_axes.lighting || []).join("\n"),
         compositions: (found.variation_axes.compositions || []).join("\n"),
         atmospheres: (found.variation_axes.atmospheres || []).join("\n"),
+        color_palettes: (found.variation_axes.color_palettes || []).join("\n"),
+        surface_mediums: (found.variation_axes.surface_mediums || []).join("\n"),
         custom_axis: (found.variation_axes.custom_axis || []).join("\n"),
       })
       setCustomAxisLabel(found.variation_axes.custom_axis_label || "Custom Variation Axis")
@@ -797,6 +814,12 @@ export function CreateScreen({
         compositions: found.variation_axes.enabled_axes?.compositions ?? true,
         lighting: found.variation_axes.enabled_axes?.lighting ?? true,
         atmospheres: found.variation_axes.enabled_axes?.atmospheres ?? true,
+        color_palettes:
+          found.variation_axes.enabled_axes?.color_palettes ??
+          Boolean(found.variation_axes.color_palettes?.length),
+        surface_mediums:
+          found.variation_axes.enabled_axes?.surface_mediums ??
+          Boolean(found.variation_axes.surface_mediums?.length),
         custom_axis:
           found.variation_axes.enabled_axes?.custom_axis ??
           Boolean(found.variation_axes.custom_axis?.length),
@@ -871,6 +894,8 @@ export function CreateScreen({
       lighting: (res.variation_axes?.lighting || []).join("\n"),
       compositions: (res.variation_axes?.compositions || []).join("\n"),
       atmospheres: (res.variation_axes?.atmospheres || []).join("\n"),
+      color_palettes: (res.variation_axes?.color_palettes || []).join("\n"),
+      surface_mediums: (res.variation_axes?.surface_mediums || []).join("\n"),
       custom_axis: (res.variation_axes?.custom_axis || []).join("\n"),
     })
     if (res.variation_axes?.custom_axis_label) {
@@ -882,6 +907,10 @@ export function CreateScreen({
       compositions: ea?.compositions ?? true,
       lighting: ea?.lighting ?? true,
       atmospheres: ea?.atmospheres ?? true,
+      color_palettes:
+        ea?.color_palettes ?? Boolean(res.variation_axes?.color_palettes?.length),
+      surface_mediums:
+        ea?.surface_mediums ?? Boolean(res.variation_axes?.surface_mediums?.length),
       custom_axis: ea?.custom_axis ?? Boolean(res.variation_axes?.custom_axis?.length),
     })
     setShowAxesConfig(true)
@@ -975,6 +1004,8 @@ export function CreateScreen({
       lighting: splitLines(axesText.lighting),
       compositions: splitLines(axesText.compositions),
       atmospheres: splitLines(axesText.atmospheres),
+      color_palettes: splitLines(axesText.color_palettes || ""),
+      surface_mediums: splitLines(axesText.surface_mediums || ""),
       custom_axis: splitLines(axesText.custom_axis),
       custom_axis_label: customAxisLabel.trim() || "Custom Variation Axis",
       enabled_axes: enabledAxes,
@@ -1130,6 +1161,8 @@ export function CreateScreen({
   const parsedLighting = splitLines(axesText.lighting)
   const parsedComps = splitLines(axesText.compositions)
   const parsedAtmos = splitLines(axesText.atmospheres)
+  const parsedPalettes = splitLines(axesText.color_palettes || "")
+  const parsedMediums = splitLines(axesText.surface_mediums || "")
   const parsedCustom = splitLines(axesText.custom_axis)
 
   const isRefPresetOff =
@@ -2222,6 +2255,14 @@ export function CreateScreen({
                       const atmos =
                         parsedAtmos[(idx * 5 + 3) % Math.max(1, parsedAtmos.length)] ||
                         "Authentic ground"
+                      const paletteVal =
+                        parsedPalettes[
+                          (idx * 11) % Math.max(1, parsedPalettes.length)
+                        ] || ""
+                      const mediumVal =
+                        parsedMediums[
+                          (idx * 13 + 1) % Math.max(1, parsedMediums.length)
+                        ] || ""
                       const customVal =
                         parsedCustom[(idx * 7) % Math.max(1, parsedCustom.length)] || ""
                       const pairedRefId =
@@ -2274,6 +2315,16 @@ export function CreateScreen({
                             {(enabledAxes.atmospheres ?? true) && (
                               <span className="truncate" title={atmos}>
                                 • {atmos}
+                              </span>
+                            )}
+                            {(enabledAxes.surface_mediums ?? false) && mediumVal && (
+                              <span className="truncate text-[#D4D4D4]" title={mediumVal}>
+                                • Medium: {mediumVal}
+                              </span>
+                            )}
+                            {(enabledAxes.color_palettes ?? false) && paletteVal && (
+                              <span className="truncate text-[#D4D4D4]" title={paletteVal}>
+                                • Palette: {paletteVal}
                               </span>
                             )}
                             {(enabledAxes.custom_axis ?? false) && customVal && (
@@ -2543,6 +2594,82 @@ export function CreateScreen({
                               }))
                             }
                             placeholder="Optional 5th axis variations (1 per line)…"
+                            className="rounded border border-[#2E2E2E] bg-[#121212] p-2 font-mono-tech text-[11px] text-[#F5F5F5]"
+                          />
+                        </div>
+
+                        <div
+                          className={cn(
+                            "flex flex-col gap-1.5 rounded-md border border-[#2E2E2E] bg-[#171717] p-2.5",
+                            !(enabledAxes.color_palettes ?? false) && "opacity-55"
+                          )}
+                        >
+                          <div className="flex items-center justify-between text-xs">
+                            <span className="inline-flex items-center gap-1.5 font-medium text-[#F5F5F5]">
+                              <Sliders size={13} className="text-[#A3A3A3]" /> Rotating colorways{" "}
+                              <span className="font-mono-tech text-[10px] text-[#737373]">
+                                ({parsedPalettes.length})
+                              </span>
+                            </span>
+                            <Switch
+                              checked={enabledAxes.color_palettes ?? false}
+                              onCheckedChange={(v) =>
+                                setEnabledAxes((ea) => ({ ...ea, color_palettes: v }))
+                              }
+                            />
+                          </div>
+                          <p className="text-[10px] text-[#737373]">
+                            Bật để xoay màu từng ảnh (tự thay thế Color palette cố định).
+                          </p>
+                          <textarea
+                            rows={2}
+                            disabled={!(enabledAxes.color_palettes ?? false)}
+                            value={axesText.color_palettes || ""}
+                            onChange={(e) =>
+                              setAxesText((a) => ({
+                                ...a,
+                                color_palettes: e.target.value,
+                              }))
+                            }
+                            placeholder="Chalk white & sage green&#10;Warm oat cream & blush clay..."
+                            className="rounded border border-[#2E2E2E] bg-[#121212] p-2 font-mono-tech text-[11px] text-[#F5F5F5]"
+                          />
+                        </div>
+
+                        <div
+                          className={cn(
+                            "flex flex-col gap-1.5 rounded-md border border-[#2E2E2E] bg-[#171717] p-2.5",
+                            !(enabledAxes.surface_mediums ?? false) && "opacity-55"
+                          )}
+                        >
+                          <div className="flex items-center justify-between text-xs">
+                            <span className="inline-flex items-center gap-1.5 font-medium text-[#F5F5F5]">
+                              <MagicWand size={13} className="text-[#A3A3A3]" /> Surface &amp; medium{" "}
+                              <span className="font-mono-tech text-[10px] text-[#737373]">
+                                ({parsedMediums.length})
+                              </span>
+                            </span>
+                            <Switch
+                              checked={enabledAxes.surface_mediums ?? false}
+                              onCheckedChange={(v) =>
+                                setEnabledAxes((ea) => ({ ...ea, surface_mediums: v }))
+                              }
+                            />
+                          </div>
+                          <p className="text-[10px] text-[#737373]">
+                            Bật để xoay chất liệu/medium thật (tự nhường chỗ Visual style cố định).
+                          </p>
+                          <textarea
+                            rows={2}
+                            disabled={!(enabledAxes.surface_mediums ?? false)}
+                            value={axesText.surface_mediums || ""}
+                            onChange={(e) =>
+                              setAxesText((a) => ({
+                                ...a,
+                                surface_mediums: e.target.value,
+                              }))
+                            }
+                            placeholder="35mm photo on matte plaster&#10;Hand-pressed flowers on cotton paper..."
                             className="rounded border border-[#2E2E2E] bg-[#121212] p-2 font-mono-tech text-[11px] text-[#F5F5F5]"
                           />
                         </div>

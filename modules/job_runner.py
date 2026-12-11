@@ -14,6 +14,7 @@ from config import (
     normalize_metadata_export_mode,
     normalize_realism_mode,
     normalize_reference_strength,
+    split_api_keys,
 )
 from database.db_manager import db, now_iso
 from modules.app_logging import logger
@@ -60,6 +61,7 @@ class JobRunner:
         self._drop_ref_generations: set[int] = set()
         self._sim_failures: Dict[int, int] = {}
         self._slot_tool_fail_streak: Dict[int, int] = {}
+        self._slot_page_fail_streak: Dict[int, int] = {}
         self._gen_tool_fail_counts: Dict[int, int] = {}
         self._slot_turns_since_recycle: Dict[int, int] = {}
         self._slot_recycle_next: Dict[int, bool] = {}
@@ -819,14 +821,35 @@ class JobRunner:
         )
         use_browser_turn_pref = bool(job.get("use_ai_caption_prompt", True))
         metadata_provider = str(settings.get("metadata_provider") or "auto").strip().lower()
-        # Option 1A: Browser CDP handles ONLY Prompt #1 (image generation) unless user explicitly picks `browser_cdp`
+        has_meta_api_key = bool(
+            split_api_keys(settings.get("metadata_api_key"))
+            or split_api_keys(settings.get("gemini_api_key"))
+            or split_api_keys(settings.get("openai_api_key"))
+            or str(settings.get("metadata_api_base_url") or "").strip()
+        )
+        enable_muse_vision_seo = (
+            model_id == "chrome-cdp/muse"
+            and metadata_provider == "auto"
+            and not has_meta_api_key
+        )
         metadata_req: Optional[Dict[str, Any]] = None
         if (
             model_id.startswith("chrome-cdp/")
             and export_mode_pref != "none"
             and use_browser_turn_pref
-            and metadata_provider == "browser_cdp"
+            and (metadata_provider == "browser_cdp" or enable_muse_vision_seo)
         ):
+            recent_examples: List[Dict[str, str]] = []
+            for sib in (job.get("generations") or []):
+                if sib.get("id") == gen_id:
+                    continue
+                st_title = str(sib.get("title") or "").strip()
+                st_desc = str(sib.get("description") or "").strip()
+                st_alt = str(sib.get("alt_text") or "").strip()
+                if st_title and st_desc:
+                    recent_examples.append(
+                        {"title": st_title, "description": st_desc, "alt_text": st_alt}
+                    )
             metadata_req = {
                 "theme": job["theme"],
                 "prompt_final": active_prompt,
@@ -838,7 +861,10 @@ class JobRunner:
                 "available_categories": None
                 if job.get("category")
                 else (settings.get("picassy_categories") or list(DEFAULT_PICASSY_CATEGORIES)),
-                "timeout_sec": 18.0,
+                "include_visual_context": True,
+                "recent_examples": recent_examples[-8:],
+                "vision_in_thread": model_id == "chrome-cdp/muse",
+                "timeout_sec": 20.0 if model_id == "chrome-cdp/muse" else 18.0,
             }
 
         eff_realism_mode = normalize_realism_mode(
@@ -872,6 +898,7 @@ class JobRunner:
                 )
                 self._slot_recycle_next[slot_id] = False
                 self._slot_tool_fail_streak[slot_id] = 0
+                self._slot_page_fail_streak[slot_id] = 0
         except ProviderAuthError as auth_err:
             with self._lock:
                 self._slot_recycle_next[slot_id] = True
@@ -974,13 +1001,50 @@ class JobRunner:
             sync_job_manifest(job_id, rewrite_all_sidecars=False)
             return True
         except Exception as exc:
+            err_msg = str(exc)
+            low_err = err_msg.lower()
+            is_page_load_err = (
+                "failed to load chat composer" in low_err
+                or "tab unresponsive" in low_err
+            )
+            page_streak = 0
             with self._lock:
                 self._slot_recycle_next[slot_id] = True
+                if is_page_load_err:
+                    page_streak = self._slot_page_fail_streak.get(slot_id, 0) + 1
+                    self._slot_page_fail_streak[slot_id] = page_streak
+                    if page_streak >= 5:
+                        self._paused_jobs.add(job_id)
+                        self._slot_page_fail_streak[slot_id] = 0
+                else:
+                    self._slot_page_fail_streak[slot_id] = 0
             interrupted = self._resolve_interrupted_turn(job_id, gen)
             if interrupted is not None:
                 return interrupted
 
-            err_msg = str(exc)
+            if is_page_load_err and page_streak >= 5:
+                pause_msg = (
+                    f"Auto-paused on Slot #{slot_id} (:{cdp_port}) after 5 consecutive page load failures "
+                    f"({err_msg}). Check your network / browser tab and click Resume."
+                )
+                db.update_generation(gen_id, status="planned", error=err_msg)
+                db.update_job(
+                    job_id,
+                    status="paused",
+                    active_cdp_slot=0,
+                    error=pause_msg,
+                    current_step=pause_msg,
+                )
+                db.log_activity(
+                    pause_msg,
+                    level="WARN",
+                    stage="AUTH",
+                    job_id=job_id,
+                    generation_id=gen_id,
+                )
+                sync_job_manifest(job_id, rewrite_all_sidecars=False)
+                return False
+
             retryable = self._is_retryable_turn_error(exc)
             note = (
                 f"Deferred ({err_msg}) — will retry at end of set."

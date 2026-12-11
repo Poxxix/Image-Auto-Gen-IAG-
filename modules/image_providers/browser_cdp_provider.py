@@ -535,7 +535,12 @@ def _find_or_open_engine_page(
     return page
 
 
-def _start_fresh_chat(page: Any, engine: str, log_fn: Callable[[str], None]) -> Any:
+def _start_fresh_chat(
+    page: Any,
+    engine: str,
+    log_fn: Callable[[str], None],
+    heartbeat_fn: Optional[Callable[[], None]] = None,
+) -> Any:
     """
     Opens a clean New Chat thread in the current engine tab (via SPA button first,
     falling back to direct URL navigation) so prior turns/reference attachments cannot bias this shot.
@@ -648,8 +653,15 @@ def _start_fresh_chat(page: Any, engine: str, log_fn: Callable[[str], None]) -> 
                 break
 
     # Fallback: clean navigation to engine home URL
-    page.goto(target_url, wait_until="domcontentloaded", timeout=30000)
+    if heartbeat_fn:
+        heartbeat_fn()
+    try:
+        page.goto(target_url, wait_until="domcontentloaded", timeout=30000)
+    except Exception as exc:
+        logger.debug("_start_fresh_chat goto note for %s: %s", engine, exc)
     for _ in range(15):
+        if heartbeat_fn:
+            heartbeat_fn()
         if _find_chat_input(page) is not None:
             break
         time.sleep(0.3)
@@ -686,18 +698,117 @@ def _find_chat_input(page: Any) -> Any:
     return None
 
 
+def _is_login_screen(page: Any, engine: str) -> bool:
+    """
+    Returns True only when the page is genuinely at a sign-in / login screen
+    (URL matches login/auth endpoints OR DOM shows an unauthenticated sign-in prompt
+    without logged-in composer/navigation controls).
+    """
+    try:
+        if page.is_closed():
+            return False
+    except Exception:
+        return False
+
+    try:
+        url_lower = (page.url or "").lower()
+    except Exception:
+        url_lower = ""
+
+    if any(
+        x in url_lower
+        for x in (
+            "accounts.google.com",
+            "auth0.com",
+            "meta.com/login",
+            "/login",
+            "/log-in",
+            "/auth/",
+            "signin",
+        )
+    ):
+        return True
+
+    try:
+        return bool(
+            page.evaluate(
+                """() => {
+                    const txt = (document.body?.innerText || '').slice(0, 2000).toLowerCase();
+                    const hasComposerOrAuthedNav = Boolean(
+                        document.querySelector(
+                            'textarea[aria-label="Message"], rich-textarea, div#prompt-textarea, ' +
+                            'button[aria-label="Settings"], button[data-testid="hatch-dock-more"], ' +
+                            'a[href="/library/artifacts"]'
+                        )
+                    );
+                    if (hasComposerOrAuthedNav) return false;
+
+                    const btns = Array.from(document.querySelectorAll('a, button'));
+                    for (const el of btns) {
+                        if (!el || el.offsetParent === null) continue;
+                        const label = ((el.innerText || '') + ' ' + (el.getAttribute('aria-label') || '')).trim().toLowerCase();
+                        if (
+                            label === 'log in' ||
+                            label === 'sign in' ||
+                            label === 'đăng nhập' ||
+                            label.includes('continue with google') ||
+                            label.includes('continue with meta') ||
+                            label.includes('sign in with google') ||
+                            label.includes('log in with meta')
+                        ) {
+                            return true;
+                        }
+                    }
+                    if (/\\b(sign in|log in)\\s+to\\s+continue\\b/i.test(txt)) {
+                        return true;
+                    }
+                    return false;
+                }"""
+            )
+        )
+    except Exception:
+        return False
+
+
 def _ensure_authenticated(
     page: Any,
     engine: str,
     slot_id: int = 1,
     cdp_port: int = CDP_PORT,
-) -> None:
+    *,
+    context: Any = None,
+    log_fn: Optional[Callable[[str], None]] = None,
+    heartbeat_fn: Optional[Callable[[], None]] = None,
+) -> Any:
+    """
+    Ensures the target engine tab is authenticated and has a live chat composer.
+    If the SPA renders blank/stalls without redirecting to login, automatically tries:
+      1) page.reload()
+      2) opening a fresh tab at the engine URL and closing the broken tab
+    Raises `ProviderAuthError` ONLY when genuinely on a login screen, and `RuntimeError`
+    when the page fails transiently so the job can continue smoothly without pausing.
+    """
     label = AI_ENGINES.get(engine, AI_ENGINES["gemini"])["label"]
-    url_lower = (page.url or "").lower()
-    if any(
-        x in url_lower
-        for x in ("accounts.google.com", "auth0.com", "meta.com/login", "/login", "login", "/auth/", "signin")
-    ):
+    target_url = AI_ENGINES.get(engine, AI_ENGINES["gemini"])["url"]
+
+    def _hb() -> None:
+        if heartbeat_fn:
+            heartbeat_fn()
+
+    def _wait_input(target_page: Any, max_seconds: int) -> bool:
+        for _ in range(max_seconds):
+            _hb()
+            if _find_chat_input(target_page) is not None:
+                return True
+            time.sleep(1.0)
+        return False
+
+    try:
+        url_lower = (page.url or "").lower()
+    except Exception:
+        url_lower = ""
+
+    if _is_login_screen(page, engine):
         raise ProviderAuthError(
             f"{label} redirected to sign-in on Slot #{slot_id} (:{cdp_port}) ({page.url}). "
             f"Sign into {label} in Chrome Slot #{slot_id} (:{cdp_port}) and click Resume."
@@ -709,6 +820,7 @@ def _ensure_authenticated(
         for sub in ("/usage", "/saved-info", "/gems", "/extensions", "/updates", "/mystuff", "/sharing")
     ):
         try:
+            _hb()
             page.goto(AI_ENGINES["gemini"]["url"], wait_until="domcontentloaded", timeout=25000)
         except Exception:
             pass
@@ -717,18 +829,78 @@ def _ensure_authenticated(
         sub in url_lower for sub in ("/feed", "/ideas", "/goals", "/library")
     ):
         try:
+            _hb()
             page.goto(AI_ENGINES["muse"]["url"], wait_until="domcontentloaded", timeout=25000)
         except Exception:
             pass
 
-    for _ in range(10):
-        if _find_chat_input(page) is not None:
-            return
-        time.sleep(1.0)
+    if _wait_input(page, 8):
+        return page
 
-    raise ProviderAuthError(
-        f"No active chat input found on {label} Slot #{slot_id} (:{cdp_port}) ({page.url}). "
-        f"Please sign into {label} in Chrome Slot #{slot_id} (:{cdp_port}) and click Resume."
+    if _is_login_screen(page, engine):
+        raise ProviderAuthError(
+            f"No active chat input found on {label} Slot #{slot_id} (:{cdp_port}) ({page.url}). "
+            f"Please sign into {label} in Chrome Slot #{slot_id} (:{cdp_port}) and click Resume."
+        )
+
+    # Auto-Recovery Step 1: Reload current tab cleanly
+    try:
+        cur_url = page.url or target_url
+    except Exception:
+        cur_url = target_url
+    if log_fn:
+        log_fn(f"{label} composer missing on Slot #{slot_id} ({cur_url}); auto-reloading page...")
+    _hb()
+    try:
+        if not page.is_closed():
+            page.reload(wait_until="domcontentloaded", timeout=30000)
+    except Exception as exc:
+        logger.debug("Auto-reload note for %s Slot #%s: %s", engine, slot_id, exc)
+
+    if _wait_input(page, 8):
+        if log_fn:
+            log_fn(f"{label} page recovered after auto-reload on Slot #{slot_id}.")
+        return page
+
+    if _is_login_screen(page, engine):
+        raise ProviderAuthError(
+            f"{label} requires sign-in after reload on Slot #{slot_id} (:{cdp_port}). "
+            f"Please sign into {label} in Chrome Slot #{slot_id} (:{cdp_port}) and click Resume."
+        )
+
+    # Auto-Recovery Step 2: Open fresh tab at engine URL & close broken tab
+    if context is not None:
+        if log_fn:
+            log_fn(f"{label} page still unresponsive after reload on Slot #{slot_id}; opening fresh tab...")
+        _hb()
+        new_page = context.new_page()
+        try:
+            new_page.set_default_timeout(15000)
+        except Exception:
+            pass
+        try:
+            new_page.goto(target_url, wait_until="domcontentloaded", timeout=35000)
+        except Exception as exc:
+            logger.debug("Fresh tab goto note for %s Slot #%s: %s", engine, slot_id, exc)
+        try:
+            if not page.is_closed():
+                page.close()
+        except Exception:
+            pass
+
+        if _wait_input(new_page, 10):
+            if log_fn:
+                log_fn(f"{label} recovered in a fresh tab on Slot #{slot_id}.")
+            return new_page
+
+        if _is_login_screen(new_page, engine):
+            raise ProviderAuthError(
+                f"{label} redirected to sign-in on fresh tab in Slot #{slot_id} (:{cdp_port}). "
+                f"Please sign into {label} in Chrome Slot #{slot_id} (:{cdp_port}) and click Resume."
+            )
+
+    raise RuntimeError(
+        f"{label} page failed to load chat composer after auto-reload and fresh tab on Slot #{slot_id} (:{cdp_port})."
     )
 
 
@@ -2654,6 +2826,8 @@ def _collect_metadata_on_open_page(
     category: str = "",
     available_categories: Optional[List[str]] = None,
     include_visual_context: bool = False,
+    recent_examples: Optional[List[Dict[str, str]]] = None,
+    vision_in_thread: bool = False,
     timeout_sec: float = 18.0,
     should_abort: Optional[Callable[[], bool]] = None,
     heartbeat_fn: Optional[Callable[[], None]] = None,
@@ -2686,6 +2860,8 @@ def _collect_metadata_on_open_page(
             category=category,
             available_categories=available_categories,
             include_visual_context=include_visual_context,
+            recent_examples=recent_examples,
+            vision_in_thread=vision_in_thread,
         )
         _send_chat_message(page, prompt)
         if heartbeat_fn:
@@ -2839,11 +3015,27 @@ def generate_image_via_cdp(
         except Exception:
             pass
 
-        _ensure_authenticated(page, engine, slot_id=slot_id, cdp_port=target_port)
+        page = _ensure_authenticated(
+            page,
+            engine,
+            slot_id=slot_id,
+            cdp_port=target_port,
+            context=context,
+            log_fn=_log,
+            heartbeat_fn=_hb,
+        )
         _hb()
         if new_chat:
-            page = _start_fresh_chat(page, engine, _log)
-            _ensure_authenticated(page, engine, slot_id=slot_id, cdp_port=target_port)
+            page = _start_fresh_chat(page, engine, _log, heartbeat_fn=_hb)
+            page = _ensure_authenticated(
+                page,
+                engine,
+                slot_id=slot_id,
+                cdp_port=target_port,
+                context=context,
+                log_fn=_log,
+                heartbeat_fn=_hb,
+            )
             _hb()
         if engine == "gemini":
             _ensure_gemini_fast_mode(page, _log)
@@ -3034,7 +3226,15 @@ def generate_image_via_cdp(
                                     metadata_language=str(metadata_request.get("metadata_language") or "English"),
                                     index_num=idx_num,
                                     caption_prompt=str(metadata_request.get("caption_prompt") or ""),
-                                    timeout_sec=float(metadata_request.get("timeout_sec") or 12.0),
+                                    primary_tag=str(metadata_request.get("primary_tag") or ""),
+                                    category=str(metadata_request.get("category") or ""),
+                                    available_categories=metadata_request.get("available_categories"),
+                                    include_visual_context=bool(metadata_request.get("include_visual_context", True)),
+                                    recent_examples=metadata_request.get("recent_examples"),
+                                    vision_in_thread=bool(
+                                        metadata_request.get("vision_in_thread", engine == "muse")
+                                    ),
+                                    timeout_sec=float(metadata_request.get("timeout_sec") or 18.0),
                                     should_abort=should_abort,
                                     heartbeat_fn=_hb,
                                 )

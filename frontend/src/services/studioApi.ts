@@ -640,6 +640,8 @@ export interface EnabledAxes {
   compositions?: boolean
   lighting?: boolean
   atmospheres?: boolean
+  color_palettes?: boolean
+  surface_mediums?: boolean
   custom_axis?: boolean
 }
 
@@ -650,6 +652,8 @@ export interface TurnVariationAxes {
   composition?: string
   lighting?: string
   atmosphere?: string
+  color_palette?: string
+  surface_medium?: string
   custom_axis?: string
   custom_axis_label?: string
   focus_tier?: "balanced" | "hero_spotlight" | "detail_flatlay"
@@ -661,6 +665,8 @@ export interface JobVariationAxesPool {
   compositions?: string[]
   lighting?: string[]
   atmospheres?: string[]
+  color_palettes?: string[]
+  surface_mediums?: string[]
   custom_axis?: string[]
   custom_axis_label?: string
   enabled_axes?: EnabledAxes
