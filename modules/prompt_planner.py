@@ -1,9 +1,12 @@
 import base64
+import hashlib
 import json
+import math
 from pathlib import Path
+import random
 import re
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 import requests
 
 from config import (
@@ -482,10 +485,17 @@ def _compact_prompt_clause(
         return merged
 
     clipped = " ".join(words[:max_words]).rstrip(" ,;:-")
-    # Remove trailing dangling prepositions/conjunctions
-    while clipped and clipped.split()[-1].lower() in {
-        "and", "or", "with", "in", "on", "of", "to", "for", "from", "by", "the", "a", "an", "while", "so", "soft", "added"
-    }:
+    # Remove trailing dangling prepositions/conjunctions/modifiers
+    dangling = {
+        "and", "or", "with", "in", "on", "of", "to", "for", "from", "by",
+        "the", "a", "an", "while", "so", "soft", "added",
+        "at", "near", "under", "over", "into", "onto", "through", "across",
+        "behind", "beside", "around", "during", "late", "early", "very",
+        "quite", "featuring", "showing", "capturing", "highlighting",
+        "against", "between", "within", "without", "beneath", "above",
+        "below", "along", "toward", "towards", "its", "their", "as",
+    }
+    while clipped and clipped.split()[-1].lower().strip(",;:-") in dangling:
         parts = clipped.split()[:-1]
         if not parts:
             break
@@ -623,9 +633,10 @@ def _build_craft_physics_clause(
     realism_mode: str = "real_world",
     has_reference: bool = False,
     carrier_override: str = "auto",
+    variation_number: int = 1,
 ) -> str:
     """
-    Structure 2 Craft Physics & Reference Reality Grounding Engine (~16-22 words):
+    Structure 2 Craft Physics & Reference Reality Grounding Engine (~12-20 words):
     Enforces real-world material physics per craft domain (flat dermal ink in skin pores for Tattoos,
     flat graphite/pigment in paper tooth for Art, wearable gel on natural 5-finger hands for Nail,
     candid 35mm/smartphone optics & sewable fabric for Fashion/Photo) and grounds synthetic reference traits.
@@ -636,8 +647,16 @@ def _build_craft_physics_clause(
     )
     if rm == "creative_fantasy":
         return ""
+    v_slot = abs(int(variation_number or 1) - 1) % 3
     if rm == "studio_clean":
-        return "Material finish: clean physical textures and natural highlight roll-off without plastic CGI sheen."
+        if has_reference:
+            return "Material finish: clean physical textures and natural highlight roll-off without plastic CGI sheen."
+        variants = (
+            "Crisp tactile surface detail with natural highlight roll-off, zero plastic CGI sheen.",
+            "Honest material grain and smooth tonal depth without synthetic render gloss.",
+            "Clean physical textures and believable light transition, free of 3D plastic polish.",
+        )
+        return variants[v_slot]
 
     comb = f"{category} {theme}".lower()
     cat_low = (category or "").strip().lower()
@@ -658,10 +677,17 @@ def _build_craft_physics_clause(
                 f"Craft physics: {ref_ground}strictly flat 2D dermal tattoo ink in intact skin pores "
                 "using drop-shadow shading—no carved flesh holes, raised metal, or CGI glow."
             )
-        return (
-            f"Craft physics: {ref_ground}real matte tattoo pigment settled under natural skin pores, "
-            "authentic needle linework, ordinary indoor light, zero waxy CGI."
+        if has_reference:
+            return (
+                f"Craft physics: {ref_ground}real matte tattoo pigment settled under natural skin pores, "
+                "authentic needle linework, ordinary indoor light, zero waxy CGI."
+            )
+        variants = (
+            "Matte tattoo pigment settled naturally under real skin grain and needle linework, zero waxy CGI.",
+            "Genuine dermal tattoo ink with subtle skin pore texture and everyday lighting, never airbrushed.",
+            "Authentic inked skin showing real pore structure and hand-pulled needle shading without artificial gloss.",
         )
+        return variants[v_slot]
 
     # 2. Art / Drawings / Paintings (including trap themes like "3D Pencil Art")
     if cat_low == "art" or any(
@@ -685,19 +711,33 @@ def _build_craft_physics_clause(
                 f"Craft physics: {ref_ground}strictly flat graphite/pigment marks inside real sketchbook "
                 "paper tooth on a desk—2D anamorphic shading only, nothing floating off paper."
             )
-        return (
-            f"Craft physics: {ref_ground}hand-applied strokes on real paper/canvas tooth, "
-            "natural matte pigment, unstaged daylight, zero digital airbrush or glow."
+        if has_reference:
+            return (
+                f"Craft physics: {ref_ground}hand-applied strokes on real paper/canvas tooth, "
+                "natural matte pigment, unstaged daylight, zero digital airbrush or glow."
+            )
+        variants = (
+            "Hand-applied matte pigment over real cold-press paper or canvas tooth, zero digital airbrush glow.",
+            "Visible physical brushwork, graphite drag, and honest rag fiber grain with no CGI sheen.",
+            "Raw physical art medium showing real paper tooth and pigment variation, free of synthetic airbrushing.",
         )
+        return variants[v_slot]
 
     # 3. Nail / Manicure
     if cat_low == "nail" or any(
         kw in comb for kw in ("nail", "manicure", "pedicure", "móng")
     ):
-        return (
-            f"Craft physics: {ref_ground}wearable salon manicure on natural five-finger hand anatomy "
-            "with real cuticle/skin texture in daylight, zero plastic smoothing."
+        if has_reference:
+            return (
+                f"Craft physics: {ref_ground}wearable salon manicure on natural five-finger hand anatomy "
+                "with real cuticle/skin texture in daylight, zero plastic smoothing."
+            )
+        variants = (
+            "Wearable salon manicure over natural five-finger hands showing real cuticle texture, zero plastic polish.",
+            "Real manicure finish on unretouched hands with natural knuckle creases and honest salon gel gloss.",
+            "Everyday real-life nail work showing genuine cuticle grain and believable anatomy without skin airbrushing.",
         )
+        return variants[v_slot]
 
     # 4. Botanical / Flowers / Nature
     if any(
@@ -730,51 +770,60 @@ def _build_craft_physics_clause(
             "biển",
         )
     ):
-        return (
-            f"Craft physics: {ref_ground}real organic botanical or natural outdoor textures with subtle "
-            "everyday imperfections (slightly uneven stems, matte surfaces, natural daylight), "
-            "zero plastic sheen or glowing AI aura."
+        if has_reference:
+            return (
+                f"Craft physics: {ref_ground}real organic botanical or natural outdoor textures with subtle "
+                "everyday imperfections (slightly uneven stems, matte surfaces, natural daylight), "
+                "zero plastic sheen or glowing AI aura."
+            )
+        variants = (
+            "Real botanical textures showing uneven petals, stray leaf veins, and muted organic surfaces with zero glow.",
+            "Unedited outdoor nature capture with honest organic imperfections and matte foliage grain.",
+            "Genuine natural plant fibers and weathered petals without artificial mist or synthetic luster.",
         )
+        return variants[v_slot]
 
-    # 5. Wallpaper / Lockscreen / Screen Background
+    # 5. Vehicles / Automotive / Architecture / Interiors / Wallpaper
+    is_vehicle_or_arch = any(
+        kw in comb
+        for kw in (
+            "car", "jdm", "gtr", "gt-r", "skyline", "supra", "rx-7", "rx7", "nsx", "audi",
+            "porsche", "bmw", "civic", "evo", "sti", "miata", "automotive", "motorsport",
+            "architecture", "architectural", "building", "brutalist", "concrete", "facade",
+            "room", "bedroom", "cafe", "coffee", "kitchen", "desk", "house", "ceramic",
+            "vase", "book", "candle", "interior", "decor", "food", "pastry", "tea", "matcha",
+        )
+    )
+    if is_vehicle_or_arch:
+        if has_reference:
+            return (
+                f"Craft physics: {ref_ground}candid 35mm real-location photograph with honest metal, asphalt, "
+                "concrete, glass, or timber grain and true shadow falloff, zero CGI gloss."
+            )
+        variants = (
+            "Candid on-location capture showing real painted steel, worn asphalt, concrete pores, or glass reflections.",
+            "Authentic physical camera depth with believable material wear and zero CGI render gloss.",
+            "Unretouched architectural and surface grain recorded cleanly on location without synthetic sheen.",
+        )
+        return variants[v_slot]
+
+    # 6. Wallpaper / Lockscreen / Screen Background (generic non-car/non-arch)
     if cat_low == "wallpaper" or any(
         kw in comb
         for kw in ("wallpaper", "lockscreen", "homescreen", "background", "hình nền")
     ):
-        return (
-            f"Craft physics: {ref_ground}full-bleed edge-to-edge tactile physical surface or candid 35mm "
-            "photograph with honest matte grain and calm negative space, zero glossy digital airbrush, "
-            "zero glowing aura or borders."
+        if has_reference:
+            return (
+                f"Craft physics: {ref_ground}full-bleed edge-to-edge tactile physical surface or candid 35mm "
+                "photograph with honest matte grain and calm negative space, zero glossy digital airbrush, "
+                "zero glowing aura or borders."
+            )
+        variants = (
+            "Edge-to-edge candid physical texture with subtle film grain and breathable negative space, zero borders.",
+            "Full-frame authentic material grain with balanced contrast and no synthetic glow or frame.",
+            "Clean full-bleed documentary capture keeping crisp surface realism and zero decorative margins.",
         )
-
-    # 6. Interior / Still-life / Food / Architecture / Objects
-    if any(
-        kw in comb
-        for kw in (
-            "room",
-            "bedroom",
-            "cafe",
-            "coffee",
-            "kitchen",
-            "desk",
-            "architecture",
-            "house",
-            "ceramic",
-            "vase",
-            "book",
-            "candle",
-            "interior",
-            "decor",
-            "food",
-            "pastry",
-            "tea",
-            "matcha",
-        )
-    ):
-        return (
-            f"Craft physics: {ref_ground}candid 35mm lived-in natural-light photograph with honest "
-            "wood, ceramic, paper, or stone grain and natural shadow falloff, zero glossy CGI polish."
-        )
+        return variants[v_slot]
 
     # 7. Fashion / Portraits / Human
     zone_det = detect_english_subject_zone(theme, category)
@@ -800,17 +849,31 @@ def _build_craft_physics_clause(
             )
         )
     ):
-        return (
-            f"Real-world optics: {ref_ground}candid 35mm or smartphone photo, unretouched skin pores, "
-            "wearable sewable fabric drape, natural ambient light, zero waxy AI sheen."
+        if has_reference:
+            return (
+                f"Real-world optics: {ref_ground}candid 35mm or smartphone photo, unretouched skin pores, "
+                "wearable sewable fabric drape, natural ambient light, zero waxy AI sheen."
+            )
+        variants = (
+            "Candid 35mm lookbook capture preserving unretouched skin pores and authentic textile drape.",
+            "Unedited street-fashion optics with natural hair flyaways, crisp seam weight, and zero waxy smoothing.",
+            "Everyday photographic realism keeping true skin micro-texture and breathable woven fabric grain.",
         )
+        return variants[v_slot]
 
     # 8. General Real-World Fallback (non-human subjects)
-    return (
-        f"Real-world optics: {ref_ground}candid unedited 35mm or smartphone photograph with honest "
-        "physical surface grain, natural ambient daylight, and subtle everyday imperfections, "
-        "zero waxy AI polish."
+    if has_reference:
+        return (
+            f"Real-world optics: {ref_ground}candid unedited 35mm or smartphone photograph with honest "
+            "physical surface grain, natural ambient daylight, and subtle everyday imperfections, "
+            "zero waxy AI polish."
+        )
+    variants = (
+        "Candid unedited 35mm capture showing honest physical grain and subtle real-world imperfections.",
+        "Genuine documentary optics keeping natural tonal contrast and crisp surface texture, no AI polish.",
+        "Everyday unretouched photograph with believable environmental depth and raw tactile materials.",
     )
+    return variants[v_slot]
 
 
 _VAGUE_THEME_BUZZWORDS = (
@@ -1285,7 +1348,7 @@ def compose_prompt_from_axes(
             theme=clean_theme,
         )
 
-    # Build cohesive Turn Variation flow up front (Sentence #2)
+    # Build cleaned axis clauses
     dense_axes = (
         sum(
             1
@@ -1302,47 +1365,44 @@ def compose_prompt_from_axes(
         )
         >= 4
     )
-    ax_cap = 12 if dense_axes else 14
-    axis_parts: List[str] = []
-    if active_axes.get("compositions", True) and turn_axes.get("composition"):
-        ax = _clean_clause(turn_axes["composition"], ax_cap)
-        if ax:
-            axis_parts.append(f"Composition: {ax}")
-    if active_axes.get("camera_angles", True) and turn_axes.get("camera_angle"):
-        ax = _clean_clause(turn_axes["camera_angle"], ax_cap - 1)
-        if ax:
-            axis_parts.append(f"angle: {ax}" if axis_parts else f"Perspective: {ax}")
-    if active_axes.get("lighting", True) and turn_axes.get("lighting"):
-        ax = _clean_clause(turn_axes["lighting"], ax_cap - 1)
-        if ax:
-            axis_parts.append(f"light: {ax}" if axis_parts else f"Lighting: {ax}")
-    if active_axes.get("atmospheres", True) and turn_axes.get("atmosphere"):
-        ax = _clean_clause(turn_axes["atmosphere"], ax_cap - 2)
-        if ax:
-            axis_parts.append(f"setting: {ax}" if axis_parts else f"Backdrop: {ax}")
+    ax_cap = 16 if dense_axes else 18
+    c_comp = _clean_clause(turn_axes.get("composition"), ax_cap) if active_axes.get("compositions", True) and turn_axes.get("composition") else ""
+    c_angle = _clean_clause(turn_axes.get("camera_angle"), ax_cap - 1) if active_axes.get("camera_angles", True) and turn_axes.get("camera_angle") else ""
+    c_light = _clean_clause(turn_axes.get("lighting"), ax_cap - 1) if active_axes.get("lighting", True) and turn_axes.get("lighting") else ""
+    c_atmos = _clean_clause(turn_axes.get("atmosphere"), ax_cap) if active_axes.get("atmospheres", True) and turn_axes.get("atmosphere") else ""
     has_rotating_medium = bool(active_axes.get("surface_mediums", False) and turn_axes.get("surface_medium"))
-    if has_rotating_medium:
-        ax = _clean_clause(turn_axes["surface_medium"], ax_cap)
-        if ax:
-            axis_parts.append(f"medium: {ax}")
-        else:
-            has_rotating_medium = False
+    c_medium = _clean_clause(turn_axes.get("surface_medium"), ax_cap) if has_rotating_medium else ""
+    has_rotating_medium = bool(c_medium)
     has_rotating_palette = bool(active_axes.get("color_palettes", False) and turn_axes.get("color_palette"))
-    if has_rotating_palette:
-        ax = _clean_clause(turn_axes["color_palette"], ax_cap - 1)
-        if ax:
-            axis_parts.append(f"palette: {ax}")
-        else:
-            has_rotating_palette = False
+    c_palette = _clean_clause(turn_axes.get("color_palette"), ax_cap) if has_rotating_palette else ""
+    has_rotating_palette = bool(c_palette)
+    c_custom = ""
+    c_custom_lbl = str(turn_axes.get("custom_axis_label") or custom_axis_label or "Technique").strip()
     if turn_axes.get("custom_axis") and (active_axes.get("custom_axis", False) or "custom_axis" in turn_axes):
-        lbl = str(turn_axes.get("custom_axis_label") or custom_axis_label or "Technique").strip()
-        ax = _clean_clause(turn_axes["custom_axis"], ax_cap)
-        if ax:
-            axis_parts.append(f"{lbl}: {ax}")
+        c_custom = _clean_clause(turn_axes.get("custom_axis"), ax_cap)
+    c_nuance = ""
     if nuance_tag:
         clean_nuance = sanitize_ai_slop_terms(nuance_tag.rstrip("."), realism_mode=eff_realism)
         if clean_nuance:
-            axis_parts.append(f"nuance: {clean_nuance}")
+            c_nuance = clean_nuance
+
+    axis_parts: List[str] = []
+    if c_comp:
+        axis_parts.append(f"Composition: {c_comp}")
+    if c_angle:
+        axis_parts.append(f"angle: {c_angle}" if axis_parts else f"Perspective: {c_angle}")
+    if c_light:
+        axis_parts.append(f"light: {c_light}" if axis_parts else f"Lighting: {c_light}")
+    if c_atmos:
+        axis_parts.append(f"setting: {c_atmos}" if axis_parts else f"Backdrop: {c_atmos}")
+    if c_medium:
+        axis_parts.append(f"medium: {c_medium}")
+    if c_palette:
+        axis_parts.append(f"palette: {c_palette}")
+    if c_custom:
+        axis_parts.append(f"{c_custom_lbl}: {c_custom}")
+    if c_nuance:
+        axis_parts.append(f"nuance: {c_nuance}")
 
     segments: List[str] = []
 
@@ -1440,56 +1500,225 @@ def compose_prompt_from_axes(
         if ref_fixed_parts:
             segments.append(", ".join(ref_fixed_parts[:2]) + ".")
     else:
-        compact_base = _clean_clause(base_prompt, 20)
-        used_fixed_subject_as_lead = False
-        if (
-            eff_realism == "real_world"
-            and is_vague_aesthetic_theme(clean_theme)
-            and active_fixed.get("subject", True)
-            and str(fixed_elements.get("subject") or "").strip()
-        ):
-            concretized_sub = _clean_clause(fixed_elements["subject"], 22)
-            if concretized_sub:
-                lead = f"{concretized_sub} — {compact_base}." if compact_base else f"{concretized_sub}."
-                used_fixed_subject_as_lead = True
-            else:
-                lead = f'"{clean_theme}"'
-                lead = f'{lead} — {compact_base}.' if compact_base else f"Subject: {lead}."
+        compact_base = _clean_clause(base_prompt, 14)
+        c_fixed_sub = (
+            _clean_clause(fixed_elements.get("subject"), 14)
+            if active_fixed.get("subject", True) and fixed_elements.get("subject")
+            else ""
+        )
+        c_fixed_style = (
+            _clean_clause(fixed_elements.get("style"), 12)
+            if not has_rotating_medium and active_fixed.get("style", True) and fixed_elements.get("style")
+            else ""
+        )
+        c_fixed_pal = (
+            _clean_clause(fixed_elements.get("color_palette"), 11)
+            if not has_rotating_palette and active_fixed.get("color_palette", True) and fixed_elements.get("color_palette")
+            else ""
+        )
+        c_fixed_mood = (
+            _clean_clause(fixed_elements.get("brand_mood"), 9)
+            if eff_realism != "real_world" and active_fixed.get("brand_mood", True) and fixed_elements.get("brand_mood")
+            else ""
+        )
+
+        def _cap_sentence(txt: str) -> str:
+            s = " ".join(str(txt or "").split()).strip(" ,;.")
+            if not s:
+                return ""
+            return s[0].upper() + s[1:] + "."
+
+        def _lower_head(txt: str) -> str:
+            s = str(txt or "").strip(" ,;.")
+            if len(s) >= 2 and s[0].isupper() and not s[:2].isupper():
+                # Preserve proper-looking brand/car names (Nissan, Audi, Porsche, Brutalist -> ok to keep if acronym/proper, lower articles/adjectives)
+                first_w = s.split()[0].rstrip(",:;-")
+                keep_caps = {
+                    "Nissan", "Toyota", "Honda", "Mazda", "Subaru", "Mitsubishi", "Audi", "Porsche",
+                    "BMW", "Ferrari", "Mercedes", "Lamborghini", "Brutalist", "Japanese", "Nordic",
+                    "European", "Mediterranean", "Gothic", "Kodak", "Polaroid", "JDM",
+                }
+                if first_w not in keep_caps:
+                    return s[0].lower() + s[1:]
+            return s
+
+        vague_real = eff_realism == "real_world" and is_vague_aesthetic_theme(clean_theme)
+        # Choose a specific, lead-first star subject rather than repeating a generic header across 200 turns
+        if c_custom:
+            lead_subject = c_custom
+        elif vague_real and c_fixed_sub:
+            lead_subject = c_fixed_sub
+        elif c_fixed_sub and c_fixed_sub.lower() != clean_theme.lower():
+            lead_subject = c_fixed_sub
         else:
-            lead = f'"{clean_theme}"'
-            if compact_base:
-                lead = f'{lead} — {compact_base}.'
+            lead_subject = _strip_vague_buzzwords(clean_theme) if vague_real else clean_theme
+
+        eff_medium = c_medium or c_fixed_style
+        eff_palette = c_palette or c_fixed_pal
+        tmpl_idx = (max(1, int(variation_number or 1)) - 1) % 5
+        rich_custom_lead = bool(c_custom and len(c_custom.split()) >= 5)
+        compact_base_short = _clean_clause(base_prompt, 9 if rich_custom_lead else 14)
+
+        context_tag = ""
+        if compact_base_short and compact_base_short.lower() not in lead_subject.lower():
+            # When every turn already leads with a detailed 5+ word custom subject, sprinkle base_prompt context only on alternating templates instead of repeating it 200/200 times
+            if not rich_custom_lead or tmpl_idx in (0, 3):
+                context_tag = compact_base_short
+        elif not vague_real and clean_theme:
+            core_words = [w for w in re.findall(r"[a-z0-9]+", clean_theme.lower()) if len(w) > 2 and w not in {"wallpaper", "photography"}]
+            lead_low = lead_subject.lower()
+            if core_words and not any(w in lead_low for w in core_words):
+                context_tag = clean_theme
+
+        body_sents: List[str] = []
+
+        if tmpl_idx == 0:
+            # Template 0: Subject + Composition Lead
+            p1 = lead_subject
+            if c_comp and c_angle:
+                p1 += f", framed using {_lower_head(c_comp)} from {_lower_head(c_angle)}"
+            elif c_comp:
+                p1 += f" in {_lower_head(c_comp)}"
+            elif c_angle:
+                p1 += f" from {_lower_head(c_angle)}"
+            body_sents.append(_cap_sentence(p1))
+
+            p2_bits = []
+            if c_atmos:
+                p2_bits.append(f"Set within {_lower_head(c_atmos)}")
+            if c_light:
+                p2_bits.append(f"lit by {_lower_head(c_light)}" if p2_bits else c_light)
+            if p2_bits:
+                body_sents.append(_cap_sentence(", ".join(p2_bits)))
+
+            p3_bits = []
+            if eff_medium:
+                p3_bits.append(eff_medium)
+            if eff_palette:
+                p3_bits.append(f"palette of {_lower_head(eff_palette)}" if not eff_palette.lower().startswith("palette") else eff_palette)
+            if context_tag:
+                p3_bits.append(f"focusing on {_lower_head(context_tag)}")
+            if p3_bits:
+                body_sents.append(_cap_sentence(", ".join(p3_bits)))
+
+        elif tmpl_idx == 1:
+            # Template 1: Atmosphere & Lighting Lead
+            if c_atmos and c_light:
+                p1 = f"In {_lower_head(c_atmos)} under {_lower_head(c_light)}, {_lower_head(lead_subject)}"
+            elif c_atmos:
+                p1 = f"In {_lower_head(c_atmos)}, {_lower_head(lead_subject)}"
+            elif c_light:
+                p1 = f"Under {_lower_head(c_light)}, {_lower_head(lead_subject)}"
             else:
-                lead = f"Subject: {lead}."
-        segments.append(lead)
+                p1 = lead_subject
+            if c_comp:
+                p1 += f" staged via {_lower_head(c_comp)}"
+            body_sents.append(_cap_sentence(p1))
 
-        if axis_parts:
-            segments.append("; ".join(axis_parts) + ".")
+            p2_bits = []
+            if c_angle:
+                p2_bits.append(f"Captured from {_lower_head(c_angle)}")
+            if eff_palette:
+                p2_bits.append(f"in {_lower_head(eff_palette)} tones")
+            if eff_medium:
+                p2_bits.append(f"using {_lower_head(eff_medium)}")
+            if context_tag:
+                p2_bits.append(_lower_head(context_tag))
+            if p2_bits:
+                body_sents.append(_cap_sentence(", ".join(p2_bits)))
 
-        fixed_prose_parts: List[str] = []
-        if not used_fixed_subject_as_lead and active_fixed.get("subject", True) and fixed_elements.get("subject"):
-            v = _clean_clause(fixed_elements["subject"], 14)
-            if v and v.lower() != clean_theme.lower():
-                fixed_prose_parts.append(v)
-        if not has_rotating_medium and active_fixed.get("style", True) and fixed_elements.get("style"):
-            v = _clean_clause(fixed_elements["style"], 14)
-            if v:
-                fixed_prose_parts.append(v)
-        if not has_rotating_palette and active_fixed.get("color_palette", True) and fixed_elements.get("color_palette"):
-            v = _clean_clause(fixed_elements["color_palette"], 12)
-            if v:
-                fixed_prose_parts.append(f"palette of {v}" if not v.lower().startswith("palette") else v)
+        elif tmpl_idx == 2:
+            # Template 2: Medium & Palette Lead
+            p1_bits = []
+            if eff_medium:
+                p1_bits.append(eff_medium)
+            if eff_palette:
+                p1_bits.append(f"with {_lower_head(eff_palette)} tones")
+            if p1_bits:
+                p1 = f"{', '.join(p1_bits)} depicting {_lower_head(lead_subject)}"
+            else:
+                p1 = lead_subject
+            body_sents.append(_cap_sentence(p1))
+
+            p2_bits = []
+            if c_angle:
+                p2_bits.append(c_angle)
+            if c_comp:
+                p2_bits.append(_lower_head(c_comp))
+            if c_light:
+                p2_bits.append(f"in {_lower_head(c_light)}")
+            if c_atmos:
+                p2_bits.append(f"against {_lower_head(c_atmos)}")
+            if context_tag:
+                p2_bits.append(_lower_head(context_tag))
+            if p2_bits:
+                body_sents.append(_cap_sentence(", ".join(p2_bits)))
+
+        elif tmpl_idx == 3:
+            # Template 3: Camera & Framing Lead
+            cam_join = []
+            if c_angle:
+                cam_join.append(c_angle)
+            if c_comp:
+                cam_join.append(_lower_head(c_comp))
+            if cam_join:
+                p1 = f"{', '.join(cam_join)} capturing {_lower_head(lead_subject)}"
+            else:
+                p1 = f"Capturing {_lower_head(lead_subject)}"
+            if c_atmos:
+                p1 += f" in {_lower_head(c_atmos)}"
+            body_sents.append(_cap_sentence(p1))
+
+            p2_bits = []
+            if c_light:
+                p2_bits.append(c_light)
+            if eff_palette:
+                p2_bits.append(f"dominated by {_lower_head(eff_palette)}")
+            if eff_medium:
+                p2_bits.append(_lower_head(eff_medium))
+            if context_tag:
+                p2_bits.append(_lower_head(context_tag))
+            if p2_bits:
+                body_sents.append(_cap_sentence(", ".join(p2_bits)))
+
+        else:
+            # Template 4: Tonal Subject & Scene Lead
+            p1 = lead_subject
+            if eff_palette:
+                p1 += f" in {_lower_head(eff_palette)}"
+            if eff_medium:
+                p1 += f" rendered via {_lower_head(eff_medium)}"
+            body_sents.append(_cap_sentence(p1))
+
+            p2_bits = []
+            if c_atmos:
+                p2_bits.append(c_atmos)
+            if c_comp:
+                p2_bits.append(_lower_head(c_comp))
+            if c_angle:
+                p2_bits.append(_lower_head(c_angle))
+            if c_light:
+                p2_bits.append(f"under {_lower_head(c_light)}")
+            if context_tag:
+                p2_bits.append(_lower_head(context_tag))
+            if p2_bits:
+                body_sents.append(_cap_sentence(", ".join(p2_bits)))
+
         if (
-            eff_realism != "real_world"
-            and active_fixed.get("brand_mood", True)
-            and fixed_elements.get("brand_mood")
+            c_fixed_sub
+            and not rich_custom_lead
+            and c_custom
+            and c_fixed_sub.lower() not in " ".join(body_sents).lower()
+            and not vague_real
         ):
-            v = _clean_clause(fixed_elements["brand_mood"], 10)
-            if v:
-                fixed_prose_parts.append(v)
-        if fixed_prose_parts:
-            prose_sent = ", ".join(fixed_prose_parts)
-            segments.append(prose_sent[0].upper() + prose_sent[1:] + ".")
+            if len(c_fixed_sub.split()) <= 10:
+                body_sents.append(_cap_sentence(c_fixed_sub))
+        if c_nuance:
+            body_sents.append(_cap_sentence(c_nuance))
+        if c_fixed_mood:
+            body_sents.append(_cap_sentence(c_fixed_mood))
+
+        segments.extend([s for s in body_sents if s])
 
     focus_clause = _build_subject_focus_clause(
         theme=clean_theme,
@@ -1505,19 +1734,40 @@ def compose_prompt_from_axes(
         realism_mode=eff_realism,
         has_reference=has_reference,
         carrier_override=carrier_override,
+        variation_number=variation_number,
     )
     if physics_clause:
         segments.append(physics_clause)
 
     format_label = f"strictly compose in {ratio_desc} framing" if has_reference else ratio_desc
-    if eff_realism == "real_world":
-        segments.append(
-            f"Format: {format_label} (#{variation_number}); authentic unretouched capture, no text, borders, or watermarks."
-        )
+    if has_reference:
+        if eff_realism == "real_world":
+            segments.append(
+                f"Format: {format_label} (#{variation_number}); authentic unretouched capture, no text, borders, or watermarks."
+            )
+        else:
+            segments.append(
+                f"Format: {format_label} (#{variation_number}); pure visual only, no text, borders, or watermarks."
+            )
     else:
-        segments.append(
-            f"Format: {format_label} (#{variation_number}); pure visual only, no text, borders, or watermarks."
-        )
+        fmt_idx = (max(1, int(variation_number or 1)) - 1) % 5
+        if eff_realism == "real_world":
+            fmt_variants = (
+                f"Composed in {format_label} (#{variation_number}), natural everyday photograph, no text, borders, or watermarks.",
+                f"Frame edge-to-edge in {format_label} (#{variation_number}) with unretouched realism and no text, borders, or watermarks.",
+                f"Output aspect {format_label} (#{variation_number}), pure real-world photography with zero text, borders, or watermarks.",
+                f"Shot for {format_label} ({variation_number}), honest camera fidelity, free of text, borders, or watermarks.",
+                f"Full-bleed {format_label} framing (#{variation_number}), raw physical detail, no text, borders, or watermarks.",
+            )
+        else:
+            fmt_variants = (
+                f"Composed in {format_label} (#{variation_number}); pure visual only, no text, borders, or watermarks.",
+                f"Frame edge-to-edge in {format_label} (#{variation_number}); zero text, borders, or watermarks.",
+                f"Output aspect {format_label} (#{variation_number}); clean visual scene without text, borders, or watermarks.",
+                f"Formatted for {format_label} ({variation_number}); standalone artwork with no text, borders, or watermarks.",
+                f"Full-bleed {format_label} framing (#{variation_number}); no text, borders, or watermarks.",
+            )
+        segments.append(fmt_variants[fmt_idx])
     return " ".join(segments)
 
 
@@ -1553,9 +1803,126 @@ def _apply_focus_tier_axes_override(
     if eff_enabled.get("camera_angles", False) or tier == "detail_flatlay":
         eff_enabled["camera_angles"] = True
         updated["camera_angle"] = p_angles[step % len(p_angles)]
-    updated["custom_axis"] = p_custom[(step * 3 + 1) % len(p_custom)]
-    updated["custom_axis_label"] = p_label
+    if p_custom:
+        mult = 3 if math.gcd(3, len(p_custom)) == 1 else 1
+        updated["custom_axis"] = p_custom[(step * mult + 1) % len(p_custom)]
+        updated["custom_axis_label"] = p_label
     return updated, eff_enabled, p_label
+
+
+def _build_orthogonal_axis_schedule(
+    pools: Dict[str, List[str]],
+    count: int,
+    start_index: int = 1,
+    seed_key: str = "",
+) -> List[Dict[str, str]]:
+    """
+    Deterministic seeded stratified per-round shuffler with anti-adjacency and
+    cross-axis pair-collision avoidance.
+    Guarantees:
+    - 100% coverage of every axis pool per round (floor(T/N) or ceil(T/N) uses).
+    - Zero consecutive adjacent repeats for any axis with size >= 2.
+    - Near-maximal unique cross-axis combinations across 100-200+ turns.
+    """
+    n_req = max(0, int(count))
+    if n_req == 0:
+        return []
+    offset_start = max(0, int(start_index) - 1)
+    total_slots = offset_start + n_req
+
+    axis_order = (
+        "custom_axis",
+        "composition",
+        "color_palette",
+        "surface_medium",
+        "lighting",
+        "atmosphere",
+        "camera_angle",
+    )
+    active_axes = [k for k in axis_order if pools.get(k)]
+    if not active_axes:
+        return [{} for _ in range(n_req)]
+
+    def _rng(axis_name: str, round_idx: int) -> random.Random:
+        digest = hashlib.sha256(f"{seed_key}|{axis_name}|{round_idx}".encode("utf-8")).digest()
+        return random.Random(int.from_bytes(digest[:8], "big"))
+
+    primary = (
+        "custom_axis"
+        if "custom_axis" in active_axes
+        else ("composition" if "composition" in active_axes else active_axes[0])
+    )
+    n_prim = len(pools[primary])
+    prim_indices: List[int] = []
+    round_idx = 0
+    prev_p: Optional[int] = None
+    while len(prim_indices) < total_slots:
+        perm = list(range(n_prim))
+        _rng(primary, round_idx).shuffle(perm)
+        if n_prim > 1 and prev_p is not None and perm[0] == prev_p:
+            # Break cross-round adjacency while preserving full permutation
+            swap_i = 1 + (round_idx % (n_prim - 1)) if n_prim > 2 else 1
+            perm[0], perm[swap_i] = perm[swap_i], perm[0]
+        prim_indices.extend(perm)
+        prev_p = perm[-1]
+        round_idx += 1
+    prim_indices = prim_indices[:total_slots]
+
+    assigned_idx: Dict[str, List[int]] = {primary: prim_indices}
+
+    for sec in active_axes:
+        if sec == primary:
+            continue
+        sec_pool = pools[sec]
+        n_sec = len(sec_pool)
+        sec_indices: List[int] = []
+        pair_prim: Dict[tuple[int, int], int] = {}
+        pair_comp: Dict[tuple[int, int], int] = {}
+        comp_assigned = assigned_idx.get("composition") if sec != "composition" else None
+        prev_s: Optional[int] = None
+        remaining: List[int] = []
+        sec_round = 0
+
+        for t in range(total_slots):
+            if not remaining:
+                remaining = list(range(n_sec))
+                _rng(sec, sec_round).shuffle(remaining)
+                sec_round += 1
+
+            p_val = prim_indices[t]
+            comp_val = comp_assigned[t] if comp_assigned is not None else -1
+
+            # Pick candidate minimizing already-seen collisions with primary & composition + avoiding adjacency
+            best_pos = 0
+            best_score: Optional[tuple[int, int, int, int]] = None
+            for pos, cand in enumerate(remaining):
+                adj_pen = 1 if (n_sec > 1 and prev_s is not None and cand == prev_s) else 0
+                c_prim = pair_prim.get((p_val, cand), 0)
+                c_comp = pair_comp.get((comp_val, cand), 0) if comp_val >= 0 else 0
+                score = (adj_pen, c_prim, c_comp, pos)
+                if best_score is None or score < best_score:
+                    best_score = score
+                    best_pos = pos
+                    if score[:3] == (0, 0, 0):
+                        break
+
+            chosen = remaining.pop(best_pos)
+            sec_indices.append(chosen)
+            pair_prim[(p_val, chosen)] = pair_prim.get((p_val, chosen), 0) + 1
+            if comp_val >= 0:
+                pair_comp[(comp_val, chosen)] = pair_comp.get((comp_val, chosen), 0) + 1
+            prev_s = chosen
+
+        assigned_idx[sec] = sec_indices
+
+    out: List[Dict[str, str]] = []
+    for t in range(offset_start, total_slots):
+        item: Dict[str, str] = {}
+        for k in active_axes:
+            pool_k = pools[k]
+            item[k] = pool_k[assigned_idx[k][t]]
+        out.append(item)
+    return out
 
 
 def plan_job_variations(
@@ -1683,11 +2050,36 @@ def plan_job_variations(
         start_index=start_index,
     )
 
+    active_pools: Dict[str, List[str]] = {}
+    if enabled_axes.get("camera_angles", True) and angles:
+        active_pools["camera_angle"] = angles
+    if enabled_axes.get("compositions", True) and comps:
+        active_pools["composition"] = comps
+    if enabled_axes.get("lighting", True) and lights:
+        active_pools["lighting"] = lights
+    if enabled_axes.get("atmospheres", True) and atmos:
+        active_pools["atmosphere"] = atmos
+    if enabled_axes.get("color_palettes", False) and palettes_pool:
+        active_pools["color_palette"] = palettes_pool
+    if enabled_axes.get("surface_mediums", False) and mediums_pool:
+        active_pools["surface_medium"] = mediums_pool
+    if enabled_axes.get("custom_axis", False) and custom_pool:
+        active_pools["custom_axis"] = custom_pool
+
+    seed_key = f"{theme.strip().lower()}|{category.strip().lower()}|{preset_id.strip().lower()}"
+    ortho_schedule = _build_orthogonal_axis_schedule(
+        pools=active_pools,
+        count=count,
+        start_index=start_index,
+        seed_key=seed_key,
+    )
+
     for offset in range(count):
         idx = start_index + offset  # 1-based index in the job
         zero_idx = idx - 1
         turn_focus_tier = tier_schedule[offset] if offset < len(tier_schedule) else "balanced"
         turn_ratio = ratio_schedule[offset] if offset < len(ratio_schedule) else aspect_ratio
+        ortho_item = ortho_schedule[offset] if offset < len(ortho_schedule) else {}
 
         # Determine reference_id for this turn
         ref_id: Optional[int] = None
@@ -1710,25 +2102,49 @@ def plan_job_variations(
         attempt = 0
         while True:
             step = zero_idx + attempt + reuse_shift
-            # Spread across enabled pools using prime offsets so 100-1000 turns explore full Cartesian space
             n_angles = len(angles)
             n_comps = len(comps)
             n_lights = len(lights)
             n_atmos = len(atmos)
-            turn_axes: Dict[str, Any] = {
-                "camera_angle": angles[step % n_angles] if (enabled_axes.get("camera_angles", True) and n_angles > 0) else "",
-                "composition": comps[(step // max(1, n_angles) + step * 2 + 1 + attempt) % n_comps] if (enabled_axes.get("compositions", True) and n_comps > 0) else "",
-                "lighting": lights[(step // max(1, n_angles * max(1, n_comps)) + step * 3 + 2 + attempt * 2) % n_lights] if (enabled_axes.get("lighting", True) and n_lights > 0) else "",
-                "atmosphere": atmos[(step * 5 + 3 + attempt * 3 + (step // max(1, n_lights))) % n_atmos] if (enabled_axes.get("atmospheres", True) and n_atmos > 0) else "",
-            }
-            if enabled_axes.get("color_palettes", False) and palettes_pool:
-                turn_axes["color_palette"] = palettes_pool[(step * 11 + attempt + cycle_tier * 3) % len(palettes_pool)]
-            if enabled_axes.get("surface_mediums", False) and mediums_pool:
-                turn_axes["surface_medium"] = mediums_pool[(step * 13 + 1 + attempt + cycle_tier * 5) % len(mediums_pool)]
-            if enabled_axes.get("custom_axis", False) and custom_pool:
-                x_idx = (step * 7 + attempt + cycle_tier) % len(custom_pool)
-                turn_axes["custom_axis"] = custom_pool[x_idx]
-                turn_axes["custom_axis_label"] = custom_label
+            if attempt == 0 and ortho_item:
+                turn_axes: Dict[str, Any] = {
+                    "camera_angle": ortho_item.get("camera_angle", ""),
+                    "composition": ortho_item.get("composition", ""),
+                    "lighting": ortho_item.get("lighting", ""),
+                    "atmosphere": ortho_item.get("atmosphere", ""),
+                }
+                if "color_palette" in ortho_item:
+                    turn_axes["color_palette"] = ortho_item["color_palette"]
+                if "surface_medium" in ortho_item:
+                    turn_axes["surface_medium"] = ortho_item["surface_medium"]
+                if "custom_axis" in ortho_item:
+                    turn_axes["custom_axis"] = ortho_item["custom_axis"]
+                    turn_axes["custom_axis_label"] = custom_label
+            else:
+                # Collision fallback (attempt > 0): offset stratified item across pools
+                def _shifted(pool_name: str, pool: List[str], mult: int) -> str:
+                    if not pool:
+                        return ""
+                    base_val = ortho_item.get(pool_name)
+                    try:
+                        base_i = pool.index(base_val) if base_val in pool else (step % len(pool))
+                    except Exception:
+                        base_i = step % len(pool)
+                    return pool[(base_i + attempt * mult) % len(pool)]
+
+                turn_axes = {
+                    "camera_angle": _shifted("camera_angle", angles, 1) if (enabled_axes.get("camera_angles", True) and n_angles > 0) else "",
+                    "composition": _shifted("composition", comps, 3) if (enabled_axes.get("compositions", True) and n_comps > 0) else "",
+                    "lighting": _shifted("lighting", lights, 5) if (enabled_axes.get("lighting", True) and n_lights > 0) else "",
+                    "atmosphere": _shifted("atmosphere", atmos, 7) if (enabled_axes.get("atmospheres", True) and n_atmos > 0) else "",
+                }
+                if enabled_axes.get("color_palettes", False) and palettes_pool:
+                    turn_axes["color_palette"] = _shifted("color_palette", palettes_pool, 11)
+                if enabled_axes.get("surface_mediums", False) and mediums_pool:
+                    turn_axes["surface_medium"] = _shifted("surface_medium", mediums_pool, 13)
+                if enabled_axes.get("custom_axis", False) and custom_pool:
+                    turn_axes["custom_axis"] = _shifted("custom_axis", custom_pool, 2)
+                    turn_axes["custom_axis_label"] = custom_label
 
             turn_axes, turn_enabled_axes, turn_custom_label = _apply_focus_tier_axes_override(
                 turn_axes=turn_axes,
@@ -3385,5 +3801,288 @@ def suggest_axes_for_theme(
         **synth,
         "source": "smart_synthesizer",
         "source_label": "Studio Smart Domain Analyzer",
+    }
+
+
+def build_batch_prompt_rewrite_prompt(
+    theme: str,
+    category: str,
+    realism_mode: str,
+    items: List[Dict[str, Any]],
+) -> str:
+    """
+    Builds a strict JSON-only batch prompt asking an LLM (API or Muse browser turn)
+    to rewrite up to 15 planned image prompts into fresh, varied standalone scenes.
+    """
+    eff_rm = normalize_realism_mode(
+        realism_mode,
+        default=get_recommended_realism_mode_for_category(category, theme=theme),
+    )
+    compact_items: List[Dict[str, Any]] = []
+    for it in items:
+        idx_num = int(it.get("index_num") or 0)
+        axes = it.get("variation_axes") if isinstance(it.get("variation_axes"), dict) else {}
+        compact_axes = {
+            k: str(v).strip()
+            for k, v in axes.items()
+            if k in (
+                "custom_axis",
+                "composition",
+                "camera_angle",
+                "lighting",
+                "atmosphere",
+                "color_palette",
+                "surface_medium",
+            )
+            and str(v or "").strip()
+        }
+        compact_items.append(
+            {
+                "index_num": idx_num,
+                "aspect_ratio": str(it.get("aspect_ratio") or "1:1"),
+                "axes": compact_axes,
+                "current_prompt": str(it.get("prompt_final") or "")[:360],
+            }
+        )
+
+    realism_rule = (
+        "REALISM MODE (real_world): Use unedited candid documentary photography or tactile hand-crafted 2D art language. "
+        "Preserve the exact time of day and light in each item's axes (never erase night/blue-hour/tungsten/sunbeam cues). "
+        "No CGI/8k/hyper-realistic/creamy-bokeh/film-brand names (no Kodak/Fujifilm), and NO skin pores on cars, buildings, rooms, or flowers."
+        if eff_rm == "real_world"
+        else (
+            "REALISM MODE (studio_clean): Crisp natural textures without plastic CGI sheen."
+            if eff_rm == "studio_clean"
+            else "REALISM MODE (creative_fantasy): Rich illustrative/stylized visual storytelling."
+        )
+    )
+
+    return (
+        "You are a senior visual director rewriting planned AI image prompts so a 100-200 image batch has ZERO repetitive template cadence.\n"
+        f"Theme: {theme.strip()} | Category: {(category or 'Art').strip()}\n"
+        f"{realism_rule}\n\n"
+        "TASK: Rewrite EVERY item below into a distinct, vivid 60-95 word standalone image prompt.\n"
+        "STRICT RULES:\n"
+        "1. Preserve every item's concrete subject (`custom_axis` if present), lighting, setting, medium, and palette.\n"
+        "2. Every item in this chunk MUST open with a DIFFERENT first phrase and sentence rhythm (never repeat the same opening structure twice).\n"
+        "3. Vary micro-story, framing distance, spatial depth, and physical surface details naturally in prose.\n"
+        "4. NEVER include key-value labels (`Subject:`, `Composition:`, `Lighting:`), markdown formatting, film brand names, or `#` hashtags.\n"
+        "5. End each rewritten prompt naturally with aspect ratio framing note (e.g. `Framed in 9:16 vertical full-screen, no text, borders, or watermarks.`).\n"
+        "6. Output ONLY valid JSON in this exact schema (no prose outside JSON):\n"
+        '{"prompts": [{"index_num": 1, "prompt": "..."}]}\n\n'
+        f"ITEMS ({len(compact_items)}):\n"
+        + json.dumps(compact_items, ensure_ascii=False)
+    )
+
+
+def parse_batch_prompt_rewrite_json(raw_text: str) -> Dict[int, str]:
+    """
+    Parses JSON returned by `build_batch_prompt_rewrite_prompt` into `{index_num: prompt_text}`.
+    Supports fenced ```json blocks, `{"prompts": [...]}`, list of dicts, or `{"1": "..."}` map.
+    """
+    txt = str(raw_text or "").strip()
+    if not txt:
+        return {}
+
+    candidates: List[str] = []
+    for m in re.finditer(r"```(?:json)?\s*([\s\S]*?)```", txt, flags=re.IGNORECASE):
+        block = m.group(1).strip()
+        if block:
+            candidates.append(block)
+    candidates.append(txt)
+
+    obj_start = txt.find("{")
+    obj_end = txt.rfind("}")
+    if obj_start >= 0 and obj_end > obj_start:
+        candidates.append(txt[obj_start : obj_end + 1])
+
+    arr_start = txt.find("[")
+    arr_end = txt.rfind("]")
+    if arr_start >= 0 and arr_end > arr_start:
+        candidates.append(txt[arr_start : arr_end + 1])
+
+    parsed_any: Any = None
+    for cand in candidates:
+        try:
+            parsed_any = json.loads(cand)
+            if parsed_any:
+                break
+        except Exception:
+            continue
+
+    if not parsed_any:
+        return {}
+
+    out: Dict[int, str] = {}
+    entries: List[Any] = []
+    if isinstance(parsed_any, dict):
+        if isinstance(parsed_any.get("prompts"), list):
+            entries = parsed_any["prompts"]
+        else:
+            for k, v in parsed_any.items():
+                if str(k).strip().lstrip("#").isdigit() and isinstance(v, str):
+                    clean_p = " ".join(v.split()).strip()
+                    if len(clean_p) >= 20:
+                        out[int(str(k).strip().lstrip("#"))] = clean_p
+            if out:
+                return out
+    elif isinstance(parsed_any, list):
+        entries = parsed_any
+
+    for item in entries:
+        if not isinstance(item, dict):
+            continue
+        raw_idx = item.get("index_num") if item.get("index_num") is not None else item.get("index")
+        raw_p = item.get("prompt") or item.get("prompt_final") or item.get("text")
+        if raw_idx is None or not isinstance(raw_p, str):
+            continue
+        try:
+            idx_num = int(str(raw_idx).strip().lstrip("#"))
+        except Exception:
+            continue
+        clean_p = " ".join(raw_p.split()).strip()
+        if len(clean_p) >= 20:
+            out[idx_num] = clean_p
+    return out
+
+
+def rewrite_job_prompts_narrative(
+    job: Dict[str, Any],
+    generations: List[Dict[str, Any]],
+    *,
+    settings: Optional[Dict[str, Any]] = None,
+    use_browser_turn: bool = True,
+    chunk_size: int = 15,
+    log_fn: Optional[Callable[[str], None]] = None,
+) -> Dict[str, Any]:
+    """
+    Rewrites unlocked `planned` generations of a job in chunks (default 15) into fresh narrative
+    scenes using the configured small AI API or the job's CDP browser chat session (Muse/ChatGPT/Gemini).
+    Does NOT touch database directly; returns `{rewritten: {gen_id: prompt}, rewritten_count, total_candidates, source, errors}`.
+    """
+    candidates = [
+        g for g in (generations or [])
+        if str(g.get("status") or "") == "planned" and not bool(g.get("is_locked"))
+    ]
+    if not candidates:
+        return {
+            "rewritten": {},
+            "rewritten_count": 0,
+            "total_candidates": 0,
+            "source": "none",
+            "errors": [],
+        }
+
+    theme = str(job.get("theme") or "").strip()
+    category = str(job.get("category") or "").strip()
+    eff_rm = normalize_realism_mode(
+        job.get("realism_mode"),
+        default=get_recommended_realism_mode_for_category(category, theme=theme),
+    )
+    eff_settings = settings if settings is not None else db.get_settings(include_secrets=True)
+
+    ratio_labels = {
+        "1:1": "1:1 square",
+        "4:5": "4:5 vertical portrait",
+        "2:3": "2:3 vertical Pinterest pin portrait",
+        "9:16": "9:16 vertical full-screen",
+        "16:9": "16:9 widescreen",
+        "3:2": "3:2 landscape",
+    }
+
+    # Resolve CDP engine & port when browser fallback is enabled
+    model_str = str(job.get("model") or "chrome-cdp/muse").lower()
+    if "muse" in model_str:
+        cdp_engine = "muse"
+    elif "chatgpt" in model_str:
+        cdp_engine = "chatgpt"
+    elif "gemini" in model_str:
+        cdp_engine = "gemini"
+    else:
+        cdp_engine = "muse"
+
+    from modules.image_providers import get_preferred_online_cdp_port
+    from modules.image_providers.cdp_worker import run_cdp_batch_text_turn_isolated
+    from modules.metadata_writer import _invoke_small_metadata_model
+
+    pref_slot = int(job.get("active_cdp_slot") or job.get("preferred_cdp_slot") or 0)
+    target_port = get_preferred_online_cdp_port(preferred_slot=pref_slot)
+
+    rewritten_map: Dict[int, str] = {}
+    errors: List[str] = []
+    source_used = "none"
+    safe_chunk = max(5, min(25, int(chunk_size or 15)))
+
+    for pos in range(0, len(candidates), safe_chunk):
+        chunk = candidates[pos : pos + safe_chunk]
+        chunk_prompt = build_batch_prompt_rewrite_prompt(
+            theme=theme,
+            category=category,
+            realism_mode=eff_rm,
+            items=chunk,
+        )
+        raw_reply = ""
+        parsed: Dict[int, str] = {}
+
+        # Tier 1: Small Metadata API model (Gemini Flash / OpenAI mini / compat)
+        try:
+            api_text = _invoke_small_metadata_model(
+                settings=eff_settings or {},
+                prompt_text=chunk_prompt,
+                use_vision=False,
+                log_fn=log_fn,
+            )
+            if api_text:
+                parsed = parse_batch_prompt_rewrite_json(api_text)
+                if parsed:
+                    source_used = "small_model_api"
+        except Exception as exc:
+            errors.append(f"Chunk {pos // safe_chunk + 1} API error: {exc}")
+
+        # Tier 2: Browser CDP chat turn (Muse / ChatGPT / Gemini)
+        if not parsed and use_browser_turn:
+            try:
+                raw_reply = run_cdp_batch_text_turn_isolated(
+                    engine=cdp_engine,
+                    batch_prompt=chunk_prompt,
+                    cdp_port=target_port,
+                    timeout_sec=50.0,
+                )
+                if raw_reply:
+                    parsed = parse_batch_prompt_rewrite_json(raw_reply)
+                    if parsed:
+                        source_used = f"browser_cdp:{cdp_engine}"
+            except Exception as exc:
+                errors.append(f"Chunk {pos // safe_chunk + 1} CDP ({cdp_engine}) error: {exc}")
+
+        if not parsed:
+            errors.append(f"Chunk {pos // safe_chunk + 1}: could not obtain valid rewritten JSON.")
+            continue
+
+        for g in chunk:
+            idx_num = int(g.get("index_num") or 0)
+            gen_id = int(g.get("id") or 0)
+            candidate_txt = parsed.get(idx_num)
+            if not candidate_txt or gen_id <= 0:
+                continue
+            cleaned = sanitize_ai_slop_terms(candidate_txt, realism_mode=eff_rm)
+            cleaned = re.sub(r"\s{2,}", " ", cleaned).strip()
+            if not cleaned:
+                continue
+            shot_ratio = str(g.get("aspect_ratio") or job.get("aspect_ratio") or "1:1")
+            ratio_desc = ratio_labels.get(shot_ratio, f"{shot_ratio} frame")
+            low_c = cleaned.lower()
+            if "no text" not in low_c and "watermarks" not in low_c:
+                if not cleaned.endswith((".", "!", "?")):
+                    cleaned += "."
+                cleaned = f"{cleaned} Format: {ratio_desc} (#{idx_num}); no text, borders, or watermarks."
+            rewritten_map[gen_id] = cleaned
+
+    return {
+        "rewritten": rewritten_map,
+        "rewritten_count": len(rewritten_map),
+        "total_candidates": len(candidates),
+        "source": source_used,
+        "errors": errors,
     }
 

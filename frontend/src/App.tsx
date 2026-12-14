@@ -28,6 +28,7 @@ import {
   regenerateAllJobMetadata,
   removeJobWatermarks,
   replanJob,
+  rewriteJobPlanPrompts,
   resetWorkspace,
   resumeJob,
   retryFailedTurns,
@@ -590,6 +591,37 @@ export function App() {
     }
   }
 
+  const handleRewriteJobPrompts = async (jobId: number) => {
+    try {
+      const res = await rewriteJobPlanPrompts(jobId, {
+        use_browser_turn: true,
+        chunk_size: 15,
+      })
+      if (res.job) {
+        updateJobInState(res.job)
+      }
+      if (res.rewritten_count > 0) {
+        setNotice({
+          tone: "emerald",
+          message: `AI rewrote ${res.rewritten_count}/${res.total_candidates} unlocked planned prompt(s) via ${res.source}.`,
+        })
+      } else {
+        setNotice({
+          tone: "amber",
+          message:
+            res.errors?.[0] ||
+            "No unlocked planned prompts were rewritten. Check AI API key or CDP session.",
+        })
+      }
+    } catch (err) {
+      setNotice({
+        tone: "rose",
+        message:
+          err instanceof Error ? err.message : "Failed to AI-rewrite plan prompts.",
+      })
+    }
+  }
+
   const handleAddTurn = async (jobId: number) => {
     try {
       const updated = await addGenerationTurn(jobId, {})
@@ -1056,6 +1088,7 @@ export function App() {
           onUpdateJob={handleUpdateJob}
           onDeleteJob={handleDeleteJob}
           onReplanJob={handleReplanJob}
+          onRewritePlanPrompts={handleRewriteJobPrompts}
           onAddTurn={handleAddTurn}
           onUpdateGeneration={handleUpdateGeneration}
           onDeleteGeneration={handleDeleteGeneration}

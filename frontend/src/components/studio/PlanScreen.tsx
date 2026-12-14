@@ -106,6 +106,7 @@ export interface PlanScreenProps {
   onUpdateJob: (jobId: number, updates: Partial<CreateJobPayload>) => Promise<void>
   onDeleteJob: (jobId: number, deleteFiles: boolean) => Promise<void>
   onReplanJob: (jobId: number) => Promise<void>
+  onRewritePlanPrompts?: (jobId: number) => Promise<void>
   onAddTurn: (jobId: number) => Promise<void>
   onUpdateGeneration: (
     genId: number,
@@ -148,6 +149,7 @@ export function PlanScreen({
   onUpdateJob,
   onDeleteJob,
   onReplanJob,
+  onRewritePlanPrompts,
   onAddTurn,
   onUpdateGeneration,
   onDeleteGeneration,
@@ -164,6 +166,7 @@ export function PlanScreen({
   const [shotFilter, setShotFilter] = React.useState<ShotFilter>("all")
   const [searchQuery, setSearchQuery] = React.useState("")
   const [replanning, setReplanning] = React.useState(false)
+  const [rewritingPlan, setRewritingPlan] = React.useState(false)
   const [starting, setStarting] = React.useState(false)
   const [adding, setAdding] = React.useState(false)
   const [shufflingId, setShufflingId] = React.useState<number | null>(null)
@@ -787,6 +790,16 @@ export function PlanScreen({
     }
   }
 
+  const handleRewritePlanClick = async () => {
+    if (!onRewritePlanPrompts) return
+    setRewritingPlan(true)
+    try {
+      await onRewritePlanPrompts(job.id)
+    } finally {
+      setRewritingPlan(false)
+    }
+  }
+
   const handleAddTurnClick = async () => {
     setAdding(true)
     try {
@@ -813,6 +826,9 @@ export function PlanScreen({
 
   const lockedCount = job.generations.filter((g) => g.is_locked).length
   const unlockedCount = job.generations.length - lockedCount
+  const unlockedPlannedCount = job.generations.filter(
+    (g) => g.status === "planned" && !g.is_locked
+  ).length
   const referencedCount = job.generations.filter((g) => Boolean(g.reference_id)).length
   const duplicateSet = new Set(duplicatePromptIndices.flat())
 
@@ -945,6 +961,18 @@ export function PlanScreen({
           >
             Replan unlocked ({unlockedCount})
           </StudioButton>
+          {onRewritePlanPrompts && (
+            <StudioButton
+              variant="secondary"
+              loading={rewritingPlan}
+              disabled={unlockedPlannedCount === 0}
+              onClick={handleRewritePlanClick}
+              icon={<Sparkle size={14} />}
+              title="Rewrite unlocked planned prompts in chunks of 15 via API or connected Muse/ChatGPT/Gemini browser so every prompt opens with a distinct scene"
+            >
+              AI Rewrite Plan ({unlockedPlannedCount})
+            </StudioButton>
+          )}
           <StudioButton
             variant="secondary"
             loading={adding}

@@ -1,4 +1,5 @@
 import base64
+import hashlib
 from io import BytesIO
 import mimetypes
 import os
@@ -2122,16 +2123,28 @@ _MUSE_STRUCTURED_LABEL_RE = re.compile(
     re.IGNORECASE,
 )
 
-_MUSE_REAL_WORLD_REWRITES: tuple[tuple[str, str], ...] = (
-    (r"\bdappled\s+outdoor\s+natural\s+sunlight\b", "soft overcast outdoor daylight"),
-    (r"\bwarm\s+golden[- ]hour\s+directional\s+light\b", "even natural afternoon daylight"),
-    (r"\bgolden[- ]hour\s+(?:directional\s+)?light(?:ing)?\b", "even natural afternoon daylight"),
-    (r"\bhigh[- ]contrast\s+dramatic\s+key\s+light\b", "balanced natural side daylight"),
-    (r"\bcrisp\s+studio\s+rim\s+lighting\b", "even natural ambient light"),
+_MUSE_EXPLICIT_LIGHT_RE = re.compile(
+    r"\b(?:night|midnight|blue[- ]hour|twilight|sunset|sunrise|dawn|dusk|golden[- ]hour|"
+    r"neon|fluorescent|tungsten|sodium|streetlamp|headlight|taillight|lantern|candle|"
+    r"moonlight|shadow|sunbeam|sun\s+shaft|clerestory|backlit|chiaroscuro|overcast|"
+    r"window\s+light|dim|dark|rain[- ]slick|mist|fog|midday\s+sun|noon\s+sun|"
+    r"amber\s+light|amber\s+glow)\b",
+    re.IGNORECASE,
+)
+
+_MUSE_ALWAYS_REWRITES: tuple[tuple[str, str], ...] = (
+    (r"\bcrisp\s+studio\s+rim\s+lighting\b", "natural ambient light"),
     (r"\bshallow\s+depth\s+of\s+field\b", "natural f/5.6 depth of focus"),
     (r"\b(?:soft|creamy|heavy)\s+bokeh\b", "naturally readable background"),
     (r"\bbokeh\b", "naturally readable background"),
     (r"\beditorial\s+photography\b", "documentary candid photography"),
+)
+
+_MUSE_GENERIC_LIGHT_REWRITES: tuple[tuple[str, str], ...] = (
+    (r"\bdappled\s+outdoor\s+natural\s+sunlight\b", "soft overcast outdoor daylight"),
+    (r"\bwarm\s+golden[- ]hour\s+directional\s+light\b", "even natural afternoon daylight"),
+    (r"\bgolden[- ]hour\s+(?:directional\s+)?light(?:ing)?\b", "even natural afternoon daylight"),
+    (r"\bhigh[- ]contrast\s+dramatic\s+key\s+light\b", "balanced natural side daylight"),
 )
 
 
@@ -2146,8 +2159,10 @@ def _adapt_prompt_for_muse(
     1. Removes literal film brand names (e.g. Kodak Portra 400) so Muse doesn't draw film borders/text.
     2. Strips structured key-value labels (`Subject:`, `Composition:`, `Format: ... (#1)`) that
        trigger Muse's agentic prompt-rewriter to add commercial/CGI sheen.
-    3. When `realism_mode == 'real_world'`, softens bokeh/golden-glow phrases and appends
-       calibrated everyday-photo or matte-2D-craft realism cues (skipped for `creative_fantasy`).
+    3. When `realism_mode == 'real_world'`, preserves explicit scene lighting (night, blue-hour,
+       fluorescent, twilight, sunbeams), adapts grounding per subject domain (flat 2D art, human,
+       vehicle/architecture, or nature/still-life without leaking skin pores onto objects), and rotates
+       concise anti-glossy phrasings so consecutive prompts don't share identical static boilerplate.
     """
     eff_rm = normalize_realism_mode(realism_mode, default="real_world")
     txt = " ".join(str(prompt_final or "").split()).strip()
@@ -2169,31 +2184,87 @@ def _adapt_prompt_for_muse(
     txt = re.sub(r"\s{2,}", " ", txt).strip(" ,;")
 
     if eff_rm == "real_world":
-        for pat, repl in _MUSE_REAL_WORLD_REWRITES:
+        has_explicit_light = bool(_MUSE_EXPLICIT_LIGHT_RE.search(txt))
+        for pat, repl in _MUSE_ALWAYS_REWRITES:
             txt = re.sub(pat, repl, txt, flags=re.IGNORECASE)
+        if not has_explicit_light:
+            for pat, repl in _MUSE_GENERIC_LIGHT_REWRITES:
+                txt = re.sub(pat, repl, txt, flags=re.IGNORECASE)
         txt = re.sub(r"\s{2,}", " ", txt).strip(" ,;")
+
+        # Re-check after cleanup in case original scene already carried explicit lighting cues
+        has_explicit_light = bool(_MUSE_EXPLICIT_LIGHT_RE.search(txt))
+        v_idx = hashlib.sha256(txt.encode("utf-8")).digest()[0] % 3
 
         is_flat_art = bool(
             re.search(
                 r"\b(?:watercolor|pencil|charcoal|sketch|drawing|acrylic|oil\s+paint|"
-                r"gouache|pastel|flash\s+sheet|illustration|flat\s+2d|tattoo\s+flash)\b",
+                r"gouache|pastel|flash\s+sheet|illustration|flat\s+2d|tattoo\s+flash|"
+                r"woodblock|linocut|ink\s+wash)\b",
                 txt,
                 flags=re.IGNORECASE,
             )
         )
-        if is_flat_art:
-            grounding = (
-                "Authentic matte hand-crafted pigment on real physical paper or canvas tooth "
-                "under even natural daylight, crisp fine brushwork and linework, zero glossy "
-                "digital airbrush, zero CGI glow, no borders or text."
+        is_human = bool(
+            re.search(
+                r"\b(?:woman|man|girl|boy|person|portrait|model|face|hands?|nails?|"
+                r"manicure|tattoo|skin|hair|outfit|cardigan|sweater|dress|shirt|"
+                r"jacket|coat|skirt|jeans|streetwear|fashion|wearing)\b",
+                txt,
+                flags=re.IGNORECASE,
+            )
+        )
+        is_vehicle_or_arch = bool(
+            re.search(
+                r"\b(?:car|coupe|sedan|jdm|gtr|gt-r|skyline|supra|rx-?7|nsx|audi|"
+                r"porsche|bmw|ferrari|garage|asphalt|headlight|taillight|wheel|spoiler|"
+                r"building|architecture|architectural|facade|concrete|brutalist|courtyard|"
+                r"pavilion|interior|living\s+room|kitchen|bedroom|staircase|hallway|"
+                r"bridge|tower|monolith|masonry)\b",
+                txt,
+                flags=re.IGNORECASE,
+            )
+        )
+
+        if has_explicit_light:
+            light_clauses = (
+                "honest physical lighting faithful to the scene",
+                "true-to-scene natural light falloff",
+                "authentic on-location illumination matching the described light",
             )
         else:
-            grounding = (
-                "Unedited candid everyday photograph with natural f/5.6 focus so the background "
-                "stays naturally readable (no heavy creamy bokeh), flat real ambient daylight, "
-                "unretouched skin pores and natural imperfections or raw tactile fabric grain, "
-                "zero studio glow, zero beauty retouching, zero glossy AI polish, no borders or text."
+            light_clauses = (
+                "even everyday ambient light",
+                "natural unstaged outdoor light",
+                "balanced unforced daylight",
             )
+        light_clause = light_clauses[v_idx]
+
+        if is_flat_art:
+            groundings = (
+                f"Authentic matte hand-crafted pigment on real physical paper or canvas tooth under {light_clause}, crisp fine brushwork and linework, zero glossy digital airbrush, zero CGI glow, no borders or text.",
+                f"Tactile traditional medium on real textured rag paper in {light_clause}, visible honest brushwork and ink lines, no airbrushed glow, no borders or text.",
+                f"Flat-scanned physical artwork showing natural paper grain and matte hand-applied strokes with {light_clause}, free of CGI sheen, borders, or text.",
+            )
+        elif is_human:
+            groundings = (
+                f"Unedited candid everyday photograph with natural f/5.6 readable background (no heavy bokeh), {light_clause}, unretouched skin pores and natural imperfections with tactile fabric weave, zero studio glow or beauty retouching, no borders or text.",
+                f"Authentic documentary portrait capture at natural f/5.6 depth under {light_clause}, honest skin micro-texture, natural hair and garment seams, zero airbrushing or CGI glow, no borders or text.",
+                f"Unretouched real-life snapshot using {light_clause}, crisp readable background depth, genuine skin pores and fabric texture, no studio gloss, borders, or text.",
+            )
+        elif is_vehicle_or_arch:
+            groundings = (
+                f"Unedited real-world location photograph with crisp f/5.6-f/8 depth across foreground and background, {light_clause}, raw tactile physical materials (painted metal, glass reflections, weathered asphalt, concrete, stone, or wood), zero CGI showroom render gloss, no borders or text.",
+                f"Candid on-location documentary capture at natural f/5.6-f/8 depth featuring {light_clause}, honest metal, glass, asphalt, concrete, or timber grain, free of CGI polish, borders, or text.",
+                f"Authentic real-world architectural or automotive photograph with {light_clause}, sharp readable environment depth and believable surface wear, zero synthetic 3D render sheen, no borders or text.",
+            )
+        else:
+            groundings = (
+                f"Unedited real-world photograph with natural f/5.6 depth of field and readable background, {light_clause}, authentic organic micro-textures and natural imperfections, zero glossy AI polish or artificial glow, no borders or text.",
+                f"Candid documentary nature and physical-object capture at natural f/5.6 focus under {light_clause}, genuine surface irregularities and tactile material grain, zero CGI glow, no borders or text.",
+                f"Honest everyday photograph featuring {light_clause}, clear natural background detail, organic weathered textures, and zero synthetic polish, borders, or text.",
+            )
+        grounding = groundings[v_idx]
         if not txt.endswith((".", "!", "?")):
             txt += "."
         txt = f"{txt} {grounding}"

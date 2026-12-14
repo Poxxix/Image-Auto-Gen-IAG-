@@ -1043,6 +1043,32 @@ export async function replanJob(jobId: number): Promise<ImageSetJob> {
   return data.job
 }
 
+export async function rewriteJobPlanPrompts(
+  jobId: number,
+  options: { use_browser_turn?: boolean; chunk_size?: number } = {}
+): Promise<{
+  job: ImageSetJob
+  rewritten_count: number
+  total_candidates: number
+  source: string
+  errors: string[]
+}> {
+  return apiJson<{
+    job: ImageSetJob
+    rewritten_count: number
+    total_candidates: number
+    source: string
+    errors: string[]
+  }>(
+    `/api/jobs/${jobId}/rewrite-prompts`,
+    {
+      method: "POST",
+      body: JSON.stringify(options),
+    },
+    240000
+  )
+}
+
 export async function addGenerationTurn(
   jobId: number,
   payload: {

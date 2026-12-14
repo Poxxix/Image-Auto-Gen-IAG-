@@ -87,6 +87,7 @@ from modules.prompt_planner import (
     parse_external_axes_import,
     plan_job_variations,
     resolve_axes_and_fixed,
+    rewrite_job_prompts_narrative,
     suggest_axes_for_theme,
 )
 from modules.realism_finisher import apply_natural_realism_finish_bytes
@@ -1349,6 +1350,42 @@ def api_replan_job(job_id: int) -> Dict[str, Any]:
 
     sync_job_manifest(job_id, rewrite_all_sidecars=False)
     return {"job": db.get_job(job_id)}
+
+
+class RewritePromptsRequest(BaseModel):
+    use_browser_turn: bool = True
+    chunk_size: int = Field(default=15, ge=5, le=25)
+
+
+@app.post("/api/jobs/{job_id}/rewrite-prompts")
+def api_rewrite_job_prompts(
+    job_id: int,
+    req: Optional[RewritePromptsRequest] = None,
+) -> Dict[str, Any]:
+    job = db.get_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail=f"Job #{job_id} not found.")
+    eff_req = req or RewritePromptsRequest()
+    settings = db.get_settings(include_secrets=True)
+    res = rewrite_job_prompts_narrative(
+        job,
+        job.get("generations") or [],
+        settings=settings,
+        use_browser_turn=eff_req.use_browser_turn,
+        chunk_size=eff_req.chunk_size,
+    )
+    rewritten_map = res.get("rewritten") or {}
+    for gen_id, new_prompt in rewritten_map.items():
+        db.update_generation(int(gen_id), prompt_final=new_prompt)
+    if rewritten_map:
+        sync_job_manifest(job_id, rewrite_all_sidecars=False)
+    return {
+        "job": db.get_job(job_id),
+        "rewritten_count": int(res.get("rewritten_count") or 0),
+        "total_candidates": int(res.get("total_candidates") or 0),
+        "source": str(res.get("source") or "none"),
+        "errors": res.get("errors") or [],
+    }
 
 
 @app.post("/api/jobs/{job_id}/generations")

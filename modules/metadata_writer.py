@@ -364,14 +364,18 @@ def _generate_via_cdp_turn(
         )
 
 
-def _generate_batch_via_cdp_turn(
+def _run_batch_text_via_cdp_turn(
     engine: str,
     batch_prompt: str,
-    timeout_sec: float = 35.0,
+    timeout_sec: float = 45.0,
     should_abort: Optional[Callable[[], bool]] = None,
     heartbeat_fn: Optional[Callable[[], None]] = None,
     cdp_port: Optional[int] = None,
-) -> Dict[int, Dict[str, str]]:
+) -> str:
+    """
+    Runs a single fresh-chat CDP text prompt turn on `engine` (muse/chatgpt/gemini)
+    and returns the raw assistant text response once streaming finishes or stabilizes.
+    """
     from playwright.sync_api import sync_playwright
     from modules.image_providers.browser_cdp_provider import (
         _clear_composer_attachments,
@@ -383,7 +387,7 @@ def _generate_batch_via_cdp_turn(
 
     target_port = int(cdp_port or get_preferred_online_cdp_port() or CDP_PORT)
     if not check_cdp_status(cdp_port=target_port).get("connected"):
-        return {}
+        return ""
     if heartbeat_fn:
         heartbeat_fn()
 
@@ -423,13 +427,13 @@ def _generate_batch_via_cdp_turn(
         stable_ticks = 0
         while time.time() - start < timeout_sec:
             if should_abort and should_abort():
-                return {}
+                return ""
             time.sleep(0.5)
             if heartbeat_fn:
                 heartbeat_fn()
             state = _inspect_generation_dom(page)
             if state.get("domError"):
-                return {}
+                return ""
             streaming = bool(state.get("streaming"))
             curr_count = int(state.get("assistantCount") or 0)
             latest_text = str(state.get("latestText") or "").strip()
@@ -441,11 +445,28 @@ def _generate_batch_via_cdp_turn(
                 else:
                     last_seen_text = latest_text
                     stable_ticks = 0
-                if not streaming or stable_ticks >= 2:
-                    parsed_map = parse_batch_metadata_json(latest_text)
-                    if parsed_map:
-                        return parsed_map
-    return {}
+                if (not streaming or stable_ticks >= 2) and ("{" in latest_text or "[" in latest_text):
+                    return latest_text
+    return ""
+
+
+def _generate_batch_via_cdp_turn(
+    engine: str,
+    batch_prompt: str,
+    timeout_sec: float = 35.0,
+    should_abort: Optional[Callable[[], bool]] = None,
+    heartbeat_fn: Optional[Callable[[], None]] = None,
+    cdp_port: Optional[int] = None,
+) -> Dict[int, Dict[str, str]]:
+    raw_text = _run_batch_text_via_cdp_turn(
+        engine=engine,
+        batch_prompt=batch_prompt,
+        timeout_sec=timeout_sec,
+        should_abort=should_abort,
+        heartbeat_fn=heartbeat_fn,
+        cdp_port=cdp_port,
+    )
+    return parse_batch_metadata_json(raw_text) if raw_text else {}
 
 
 # Diverse grammatical synthesis templates complying strictly with Picassy Title (<=60, starts with keyword),
