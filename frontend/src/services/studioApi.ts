@@ -643,6 +643,7 @@ export interface EnabledAxes {
   color_palettes?: boolean
   surface_mediums?: boolean
   custom_axis?: boolean
+  custom_axis_2?: boolean
 }
 
 export type AspectRatioWeights = Record<string, number>
@@ -656,6 +657,8 @@ export interface TurnVariationAxes {
   surface_medium?: string
   custom_axis?: string
   custom_axis_label?: string
+  custom_axis_2?: string
+  custom_axis_2_label?: string
   focus_tier?: "balanced" | "hero_spotlight" | "detail_flatlay"
   aspect_ratio?: string
 }
@@ -669,6 +672,8 @@ export interface JobVariationAxesPool {
   surface_mediums?: string[]
   custom_axis?: string[]
   custom_axis_label?: string
+  custom_axis_2?: string[]
+  custom_axis_2_label?: string
   enabled_axes?: EnabledAxes
 }
 
@@ -691,6 +696,7 @@ export interface GenerationItem {
   description: string
   alt_text?: string
   hashtags: string
+  tags?: string
   image_file: string
   image_path: string
   sidecar_file: string
@@ -724,6 +730,8 @@ export interface ImageSetJob {
   theme: string
   slug: string
   primary_tag?: string
+  subject_tags?: string[]
+  tag_domain?: string
   category?: string
   filename_style?: FilenameStyle
   preferred_cdp_slot?: number
@@ -818,6 +826,10 @@ export interface StudioSettings {
   metadata_api_key_configured?: boolean
   metadata_vision_mode?: MetadataVisionMode
   picassy_categories?: string[]
+  tag_mapping_enabled?: boolean
+  tag_mapping_max_tags?: number
+  tag_mapping_keep_primary?: boolean
+  tag_mapping_ai_rerank?: boolean
   cdp_slots?: Array<Pick<CdpSlotStatus, "slot_id" | "port" | "label" | "enabled"> & Partial<CdpSlotStatus>>
   optimize_prompt_english: boolean
   default_realism_mode?: RealismMode
@@ -902,6 +914,8 @@ export interface CreateJobPayload {
   theme: string
   base_prompt?: string
   primary_tag?: string
+  subject_tags?: string[]
+  tag_domain?: string
   category?: string
   filename_style?: FilenameStyle
   preferred_cdp_slot?: number
@@ -1147,6 +1161,7 @@ export async function updateGeneration(
     description?: string
     alt_text?: string
     hashtags?: string
+    tags?: string
     aspect_ratio?: string
     variation_axes?: TurnVariationAxes
     fixed_elements?: FixedElements
@@ -1531,6 +1546,113 @@ export async function fetchSampleMasterPrompt(payload: {
   return apiJson<{ prompt: string }>("/api/axes/sample-prompt", {
     method: "POST",
     body: JSON.stringify(payload),
+  })
+}
+
+export interface TagTaxonomyStats {
+  exists: boolean
+  file_path: string
+  updated_at: string
+  total_rows: number
+  clean_tags: number
+  soft_tags?: number
+  filtered_noise: number
+  domain_counts?: Record<string, number>
+  top_tags: string[]
+}
+
+export interface TagDomainOption {
+  id: string
+  label: string
+}
+
+export const TAG_DOMAIN_OPTIONS: ReadonlyArray<TagDomainOption> = [
+  { id: "auto", label: "Auto (Category & Tag)" },
+  { id: "nail", label: "Nail / Manicure" },
+  { id: "living_room", label: "Living Room / Interior" },
+  { id: "tattoo", label: "Tattoo / Ink" },
+  { id: "fashion", label: "Fashion / Apparel" },
+  { id: "car_vehicle", label: "Car / Vehicle" },
+  { id: "art_drawing", label: "Art / Painting / Drawing" },
+  { id: "flower", label: "Flower / Botanical" },
+  { id: "nature_landscape", label: "Nature / Grass / Landscape" },
+  { id: "animal", label: "Animal / Wildlife" },
+  { id: "anime_popculture", label: "Anime / Games / Pop" },
+  { id: "other_hard", label: "Other Specific Subject" },
+  { id: "soft_universal", label: "Soft / Non-Subject Only" },
+]
+
+export interface TaxonomyTagHit {
+  tag: string
+  domain: string
+  is_soft: boolean
+}
+
+export async function searchTaxonomyTags(
+  query: string,
+  domain = "all",
+  kind: "all" | "hard" | "soft" = "all",
+  limit = 20
+): Promise<TaxonomyTagHit[]> {
+  const qs = new URLSearchParams({
+    q: query,
+    domain: domain || "all",
+    kind,
+    limit: String(limit),
+  })
+  const data = await apiJson<{ tags: TaxonomyTagHit[] }>(
+    `/api/tags/search?${qs.toString()}`
+  )
+  return data.tags || []
+}
+
+export async function fetchTagTaxonomyStats(): Promise<TagTaxonomyStats> {
+  const data = await apiJson<{ taxonomy: TagTaxonomyStats }>("/api/tags/taxonomy")
+  return data.taxonomy
+}
+
+export async function uploadTagTaxonomyCsv(
+  file: File
+): Promise<TagTaxonomyStats> {
+  const form = new FormData()
+  form.append("file", file)
+  const res = await fetch("/api/tags/taxonomy/upload", {
+    method: "POST",
+    body: form,
+  })
+  if (!res.ok) {
+    let detail = `CSV upload failed (${res.status})`
+    try {
+      const err = await res.json()
+      detail = err.detail || detail
+    } catch {
+      // ignore
+    }
+    throw new Error(detail)
+  }
+  const data = await res.json()
+  return data.taxonomy
+}
+
+export async function mapJobTagsFromCsv(
+  jobId: number,
+  options: {
+    overwrite_existing?: boolean
+    max_tags?: number
+    keep_primary?: boolean
+  } = {}
+): Promise<{
+  job: ImageSetJob
+  mapped_count: number
+  sample: Array<{ index_num: number; tags: string }>
+}> {
+  return apiJson<{
+    job: ImageSetJob
+    mapped_count: number
+    sample: Array<{ index_num: number; tags: string }>
+  }>(`/api/jobs/${jobId}/map-tags`, {
+    method: "POST",
+    body: JSON.stringify(options),
   })
 }
 

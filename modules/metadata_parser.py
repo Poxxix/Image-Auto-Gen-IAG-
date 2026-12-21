@@ -64,6 +64,27 @@ def _sanitize_seo_caption_instruction(raw_instr: str) -> str:
     return s
 
 
+def _parse_ai_tags_field(raw_val: Any) -> List[str]:
+    if isinstance(raw_val, list):
+        items = [str(x or "") for x in raw_val]
+    elif isinstance(raw_val, str) and raw_val.strip():
+        s = raw_val.strip()
+        if s.startswith("[") and s.endswith("]"):
+            s = s[1:-1]
+        items = [p for p in re.split(r"[,;\n]+", s) if p.strip()]
+    else:
+        return []
+
+    out: List[str] = []
+    for raw_item in items:
+        s = re.sub(r"^\s*(?:[-*•]+|\d+[.)])\s*", "", raw_item)
+        s = s.strip().strip("[]").strip().strip('"').strip("'").strip()
+        s = " ".join(s.split()).strip()
+        if s:
+            out.append(s)
+    return out
+
+
 def build_metadata_prompt(
     theme: str,
     prompt_final: str,
@@ -76,6 +97,8 @@ def build_metadata_prompt(
     include_visual_context: bool = True,
     recent_examples: Optional[List[Dict[str, str]]] = None,
     vision_in_thread: bool = False,
+    tag_candidates: Optional[List[str]] = None,
+    vision_tag_vocab: Optional[Dict[str, Any]] = None,
 ) -> str:
     keyword = format_picassy_keyword(primary_tag or theme) or (primary_tag or theme).strip()
     kw_prose = format_picassy_keyword_prose(keyword) or keyword.lower()
@@ -86,12 +109,68 @@ def build_metadata_prompt(
         cats_joined = ", ".join(available_categories)
         cat_line = f'  "category": "Pick exact 1 item from: {cats_joined}",\n'
 
+    clean_candidates = [" ".join(str(c or "").split()).strip() for c in (tag_candidates or []) if str(c or "").strip()]
+    tag_rule = ""
+    tag_json_line = ""
+    if isinstance(vision_tag_vocab, dict) and (
+        vision_tag_vocab.get("domain_tags") or vision_tag_vocab.get("soft_tags")
+    ):
+        slots_needed = max(2, min(6, int(vision_tag_vocab.get("slots_needed") or 4)))
+        already_pinned = [
+            " ".join(str(x or "").split()).strip()
+            for x in (vision_tag_vocab.get("already_pinned") or [])
+            if str(x or "").strip()
+        ]
+        dom_tags = [
+            " ".join(str(x or "").split()).strip()
+            for x in (vision_tag_vocab.get("domain_tags") or [])
+            if str(x or "").strip()
+        ]
+        soft_tags = [
+            " ".join(str(x or "").split()).strip()
+            for x in (vision_tag_vocab.get("soft_tags") or [])
+            if str(x or "").strip()
+        ]
+        pinned_note = (
+            f" Already auto-included (do NOT repeat in \"tags\"): [{', '.join(already_pinned)}]."
+            if already_pinned
+            else ""
+        )
+        if dom_tags and soft_tags:
+            dom_pick_min = max(1, slots_needed - 2)
+            dom_pick_max = max(1, slots_needed - 1)
+            tag_rule = (
+                f'\n4. "tags": Visually inspect the generated image above and pick exact {slots_needed} tags '
+                f'(prefer {dom_pick_min}-{dom_pick_max} from GROUP A + 1-2 from GROUP B) STRICTLY verbatim '
+                f'(exact spelling/casing, including any variant/typo listed) that match actual visible colors, '
+                f'shape, style, motif, and mood. NEVER invent, alter, translate, or repeat already-included tags.'
+                f'{pinned_note} '
+                f"GROUP A (SUBJECT TAGS): [{', '.join(dom_tags)}]. "
+                f"GROUP B (VISUAL/COLOR/MOOD TAGS): [{', '.join(soft_tags)}]."
+            )
+        else:
+            only_tags = dom_tags or soft_tags
+            tag_rule = (
+                f'\n4. "tags": Visually inspect the generated image above and pick exact {slots_needed} tags '
+                f'STRICTLY verbatim (exact spelling/casing, including any variant/typo listed) from this allowed list '
+                f'that match what is actually visible in the image. NEVER invent, alter, translate, or repeat '
+                f'already-included tags.{pinned_note} '
+                f"Allowed CSV tags: [{', '.join(only_tags)}]."
+            )
+        tag_json_line = ',\n  "tags": ["ExactTag1", "ExactTag2", "ExactTag3"]'
+    elif clean_candidates:
+        cand_list_str = ", ".join(clean_candidates[:120])
+        tag_rule = (
+            f'\n4. "tags": Pick 3 to 5 of the MOST visually accurate tags for THIS image STRICTLY verbatim from this exact allowed CSV list (do NOT invent or alter words): [{cand_list_str}].'
+        )
+        tag_json_line = ',\n  "tags": ["Tag1", "Tag2", "Tag3"]'
+
     angle_directive = _EDITORIAL_COPY_ANGLES[(max(1, int(index_num)) - 1) % len(_EDITORIAL_COPY_ANGLES)]
 
     vision_directive = (
-        "VISION CHECK (CRITICAL): Look directly at the generated image shown just above in this chat — "
-        "base EVERY detail (exact colors, flower/car/nail/garment details, material texture, lighting, and setting) "
-        "on what is actually visible in that image, not guesswork.\n"
+        "VISION CHECK (CRITICAL): Look directly at the generated image — "
+        "base EVERY detail (exact dominant colors, subject shape/species/subtype, finish/material texture, "
+        "mood, lighting, and setting) strictly on what is actually visible in the image, not text guesswork.\n"
         if vision_in_thread
         else ""
     )
@@ -122,13 +201,13 @@ def build_metadata_prompt(
         "STRICT PICASSY SEARCH-INTENT SCHEMA RULES (write like a human curator for Pinterest & Google Images; NEVER keyword-stuff):\n"
         f'1. "title": MAX 60 characters total. MUST start directly with exact Title-Case keyword "{keyword}", followed by concrete search-intent long-tail modifiers seen on the image (e.g. "Silver DB5 Night Lockscreen", "Short Milky Squoval Gel Idea", "Pressed Wildflower Cotton Paper"). STRICTLY BANNED empty filler tails: "in Balanced Natural Daylight", "Featuring Clean Proportions", "in Everyday Candid Framing", "Framed with Breathing Space", "with Refined Line and Form", "for Effortless Appeal".\n'
         f'2. "description": MAX 160 characters total, complete finished grammar (NEVER end mid-clause). Sentence case ONLY (capitalize ONLY the first letter of each sentence — do NOT Title-Case "{kw_prose}" mid-sentence). Blend "{kw_prose}" with 2-3 natural related search keywords (LSI terms like phone lockscreen, vertical background, salon manicure idea, botanical wall art, everyday knit outfit). Vary where "{kw_prose}" appears. ZERO hashtags (#).\n'
-        f'3. "alt_text": STRICTLY 100 to 125 characters (count carefully!). Sentence case ONLY. Concrete literal visual description for screen readers & Google Images describing visible colors, subject, texture, and lighting while naturally containing "{kw_prose}", with a different opening from description. ZERO hashtags.\n'
+        f'3. "alt_text": STRICTLY 100 to 125 characters (count carefully!). Sentence case ONLY. Concrete literal visual description for screen readers & Google Images describing visible colors, subject, texture, and lighting while naturally containing "{kw_prose}", with a different opening from description. ZERO hashtags.{tag_rule}\n'
         "Reply with a single valid JSON object ONLY:\n"
         "{\n"
         f'  "title": "{keyword} ...",\n'
         f'  "description": "Sentence-case complete SEO sentence naturally containing {kw_prose} and search modifiers (<=160 chars, no #).",\n'
         f"{cat_line}"
-        f'  "alt_text": "Sentence-case 100-125 character literal visual description naturally containing {kw_prose}."\n'
+        f'  "alt_text": "Sentence-case 100-125 character literal visual description naturally containing {kw_prose}."{tag_json_line}\n'
         "}"
     )
 
@@ -141,20 +220,35 @@ def build_batch_metadata_prompt(
     metadata_language: str = "English",
     caption_prompt: str = "",
     items: List[Dict[str, Any]],
+    item_tag_candidates: Optional[Dict[int, List[str]]] = None,
 ) -> str:
     keyword = format_picassy_keyword(primary_tag or theme) or (primary_tag or theme).strip()
     kw_prose = format_picassy_keyword_prose(keyword) or keyword.lower()
     custom_instruction = _sanitize_seo_caption_instruction(caption_prompt or DEFAULT_CAPTION_PROMPT)
 
+    has_tag_cands = bool(item_tag_candidates)
     shot_lines: List[str] = []
     for pos, it in enumerate(items):
         gid = it.get("id")
         idx = int(it.get("index_num") or (pos + 1))
         angle_hint = _EDITORIAL_COPY_ANGLES[(idx - 1) % len(_EDITORIAL_COPY_ANGLES)]
         p_short = " ".join(str(it.get("prompt_final") or "").split())[:260]
+        cands = (item_tag_candidates or {}).get(int(gid)) if gid is not None else None
+        cand_note = f" | Allowed CSV tags: [{', '.join(cands[:16])}]" if cands else ""
         shot_lines.append(
-            f'- id={gid} (shot #{idx}): {p_short} | Copy angle: {angle_hint}'
+            f'- id={gid} (shot #{idx}): {p_short} | Copy angle: {angle_hint}{cand_note}'
         )
+
+    tag_rule_line = (
+        '\n4. "tags": Pick 3 to 5 accurate tags STRICTLY verbatim from that item\'s Allowed CSV tags list (never invent new words).'
+        if has_tag_cands
+        else ""
+    )
+    schema_line = (
+        '[{"id": 1, "title": "...", "description": "...", "alt_text": "...", "tags": ["Tag1", "Tag2", "Tag3"]}]'
+        if has_tag_cands
+        else '[{"id": 1, "title": "...", "description": "...", "alt_text": "..."}]'
+    )
 
     return (
         f"You are writing a diverse, non-repetitive Picassy Search-Intent SEO CSV batch in {metadata_language} for {len(items)} distinct images.\n"
@@ -167,15 +261,15 @@ def build_batch_metadata_prompt(
         "STRICT PICASSY CHARACTER & CASE RULES FOR EVERY ITEM:\n"
         f'1. "title": <= 60 chars. MUST start with exact Title-Case "{keyword}" + unique search-intent visual modifier.\n'
         f'2. "description": <= 160 chars, complete finished sentence(s). Sentence case ONLY (only first letter of sentence capitalized). Naturally includes "{kw_prose}". Zero hashtags.\n'
-        f'3. "alt_text": STRICTLY 100 to 125 chars inclusive. Sentence case ONLY. Literal screen-reader visual description including "{kw_prose}", phrased differently from description. Zero hashtags.\n\n'
+        f'3. "alt_text": STRICTLY 100 to 125 chars inclusive. Sentence case ONLY. Literal screen-reader visual description including "{kw_prose}", phrased differently from description. Zero hashtags.{tag_rule_line}\n\n'
         "ITEMS TO WRITE:\n"
         + "\n".join(shot_lines)
         + "\n\nReply ONLY with a valid JSON array of objects, preserving each exact `id`:\n"
-        '[{"id": 1, "title": "...", "description": "...", "alt_text": "..."}]'
+        + schema_line
     )
 
 
-def parse_batch_metadata_json(text: str) -> Dict[int, Dict[str, str]]:
+def parse_batch_metadata_json(text: str) -> Dict[int, Dict[str, Any]]:
     if not text or not text.strip():
         return {}
     cleaned = text.strip()
@@ -206,13 +300,17 @@ def parse_batch_metadata_json(text: str) -> Dict[int, Dict[str, str]]:
                 d = _strip_hashtags(str(row.get("description") or "").strip())
                 a = _strip_hashtags(str(row.get("alt_text") or row.get("alt") or "").strip())
                 if t and d:
-                    out[rid] = {
+                    row_out: Dict[str, Any] = {
                         "title": t[:160],
                         "caption": t[:160],
                         "description": d[:600],
                         "alt_text": a[:220],
                         "hashtags": "",
                     }
+                    ai_tags = _parse_ai_tags_field(row.get("tags"))
+                    if ai_tags:
+                        row_out["ai_tags"] = ai_tags
+                    out[rid] = row_out
             if out:
                 return out
         except Exception:
@@ -530,7 +628,7 @@ def parse_metadata_json(
     text: str,
     theme: str = "",
     allow_freeform: bool = False,
-) -> Optional[Dict[str, str]]:
+) -> Optional[Dict[str, Any]]:
     if not text or not text.strip():
         return None
     cleaned = text.strip()
@@ -542,7 +640,11 @@ def parse_metadata_json(
 
     for cand in reversed(blocks):
         try:
-            parsed = json.loads(cand)
+            try:
+                parsed = json.loads(cand)
+            except Exception:
+                cand_repaired = re.sub(r",\s*([}\]])", r"\1", cand)
+                parsed = json.loads(cand_repaired)
             if not isinstance(parsed, dict):
                 continue
             title = str(parsed.get("title") or parsed.get("pin_title") or "").strip()
@@ -560,40 +662,49 @@ def parse_metadata_json(
                 and "catchy aesthetic pinterest" not in title.lower()
             ):
                 clean_desc = _strip_hashtags(desc) or desc
-                out_parsed: Dict[str, str] = {
+                out_parsed: Dict[str, Any] = {
                     "title": title[:160],
                     "caption": caption[:240],
                     "description": clean_desc[:600],
                     "alt_text": _strip_hashtags(alt_text)[:200],
                     "hashtags": hashtags,
                 }
+                ai_tags = _parse_ai_tags_field(
+                    parsed.get("tags") or parsed.get("csv_tags") or parsed.get("selected_tags")
+                )
+                if ai_tags:
+                    out_parsed["ai_tags"] = ai_tags
                 if cat:
                     out_parsed["category"] = cat
                 return out_parsed
         except Exception:
             continue
 
-    # Fallback 1: parse labeled lines (Title: ... / Description: ... / Alt text: ...)
+    # Fallback 1: parse labeled lines (Title: ... / Description: ... / Alt text: ... / Tags: ...)
     title_m = re.search(r"(?:^|\n)\s*(?:\*\*|#)?\s*(?:pin\s+)?title\s*(?:\*\*)?\s*:\s*(.+)", cleaned, re.IGNORECASE)
     cap_m = re.search(r"(?:^|\n)\s*(?:\*\*|#)?\s*caption\s*(?:\*\*)?\s*:\s*(.+)", cleaned, re.IGNORECASE)
     desc_m = re.search(r"(?:^|\n)\s*(?:\*\*|#)?\s*description\s*(?:\*\*)?\s*:\s*(.+?)(?=\n\s*(?:\*\*|#)?\s*(?:alt[\s_-]*text|hashtags|tags)|$)", cleaned, re.IGNORECASE | re.DOTALL)
     alt_m = re.search(r"(?:^|\n)\s*(?:\*\*|#)?\s*alt[\s_-]*text\s*(?:\*\*)?\s*:\s*(.+?)(?=\n\s*(?:\*\*|#)?\s*(?:hashtags|tags|category)|$)", cleaned, re.IGNORECASE | re.DOTALL)
     tags_m = re.search(r"(?:^|\n)\s*(?:\*\*|#)?\s*(?:hashtags|tags)\s*(?:\*\*)?\s*:\s*(.+)", cleaned, re.IGNORECASE)
 
-    if title_m and desc_m:
+    if allow_freeform and title_m and desc_m:
         t_val = title_m.group(1).strip().strip('"').strip("*")
         c_val = (cap_m.group(1).strip().strip('"').strip("*") if cap_m else t_val)
         d_val = _strip_hashtags(" ".join(desc_m.group(1).strip().split()))
         a_val = _strip_hashtags(" ".join(alt_m.group(1).strip().split())) if alt_m else ""
         h_val = _normalize_hashtags(tags_m.group(1) if tags_m else "", theme)
+        ai_tags_fallback = _parse_ai_tags_field(tags_m.group(1)) if tags_m else []
         if t_val and d_val:
-            return {
+            out_fb: Dict[str, Any] = {
                 "title": t_val[:160],
                 "caption": c_val[:240],
                 "description": d_val[:600],
                 "alt_text": a_val[:200],
                 "hashtags": h_val,
             }
+            if ai_tags_fallback:
+                out_fb["ai_tags"] = ai_tags_fallback
+            return out_fb
 
     # Fallback 2: Freeform prose response when streaming has finished
     if allow_freeform and len(cleaned) >= 30 and "{" not in cleaned:

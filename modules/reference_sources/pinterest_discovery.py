@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 import requests
 
-from config import PINTEREST_CANDIDATES_DIR, REFERENCES_DIR, get_chrome_executable_path
+from config import REFERENCES_DIR, get_chrome_executable_path
 from database.db_manager import db, slugify_theme
 from modules.reference_sources.image_utils import inspect_image_bytes
 

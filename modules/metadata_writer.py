@@ -9,7 +9,6 @@ import requests
 
 from config import (
     AI_ENGINES,
-    CDP_PORT,
     DEFAULT_CAPTION_PROMPT,
     DEFAULT_PICASSY_CATEGORIES,
     format_picassy_keyword,
@@ -19,8 +18,6 @@ from config import (
 from database.db_manager import db
 from modules.app_logging import logger
 from modules.image_providers.browser_cdp_provider import (
-    _collect_metadata_on_open_page,
-    _find_or_open_engine_page,
     check_cdp_status,
     get_preferred_online_cdp_port,
 )
@@ -34,6 +31,11 @@ from modules.metadata_parser import (
     validate_picassy_metadata,
 )
 from modules.reference_sources.image_utils import inspect_image_bytes
+from modules.tag_mapper import (
+    build_vision_tag_vocabulary,
+    map_tags_for_generation,
+    rank_csv_tag_candidates,
+)
 
 _KEY_ROTATION_LOCK = threading.Lock()
 _KEY_ROTATION_IDX = 0
@@ -311,164 +313,6 @@ def _invoke_small_metadata_model(
     return None
 
 
-def _generate_via_cdp_turn(
-    engine: str,
-    theme: str,
-    prompt_final: str,
-    metadata_language: str,
-    index_num: int,
-    caption_prompt: str = "",
-    timeout_sec: float = 12.0,
-    should_abort: Optional[Callable[[], bool]] = None,
-    heartbeat_fn: Optional[Callable[[], None]] = None,
-    cdp_port: Optional[int] = None,
-    primary_tag: str = "",
-    category: str = "",
-    available_categories: Optional[List[str]] = None,
-) -> Optional[Dict[str, str]]:
-    from playwright.sync_api import sync_playwright
-
-    target_port = int(cdp_port or get_preferred_online_cdp_port() or CDP_PORT)
-    if not check_cdp_status(cdp_port=target_port).get("connected"):
-        return None
-    if heartbeat_fn:
-        heartbeat_fn()
-
-    endpoint = f"http://127.0.0.1:{target_port}"
-    with sync_playwright() as p:
-        if heartbeat_fn:
-            heartbeat_fn()
-        browser = p.chromium.connect_over_cdp(endpoint, timeout=8000)
-        if heartbeat_fn:
-            heartbeat_fn()
-        context = browser.contexts[0] if browser.contexts else browser.new_context()
-        page = _find_or_open_engine_page(context, engine)
-        try:
-            page.set_default_timeout(10000)
-        except Exception:
-            pass
-        return _collect_metadata_on_open_page(
-            page,
-            theme=theme,
-            prompt_final=prompt_final,
-            metadata_language=metadata_language,
-            index_num=index_num,
-            caption_prompt=caption_prompt,
-            primary_tag=primary_tag,
-            category=category,
-            available_categories=available_categories,
-            include_visual_context=False,
-            timeout_sec=timeout_sec,
-            should_abort=should_abort,
-            heartbeat_fn=heartbeat_fn,
-        )
-
-
-def _run_batch_text_via_cdp_turn(
-    engine: str,
-    batch_prompt: str,
-    timeout_sec: float = 45.0,
-    should_abort: Optional[Callable[[], bool]] = None,
-    heartbeat_fn: Optional[Callable[[], None]] = None,
-    cdp_port: Optional[int] = None,
-) -> str:
-    """
-    Runs a single fresh-chat CDP text prompt turn on `engine` (muse/chatgpt/gemini)
-    and returns the raw assistant text response once streaming finishes or stabilizes.
-    """
-    from playwright.sync_api import sync_playwright
-    from modules.image_providers.browser_cdp_provider import (
-        _clear_composer_attachments,
-        _ensure_authenticated,
-        _inspect_generation_dom,
-        _send_chat_message,
-        _start_fresh_chat,
-    )
-
-    target_port = int(cdp_port or get_preferred_online_cdp_port() or CDP_PORT)
-    if not check_cdp_status(cdp_port=target_port).get("connected"):
-        return ""
-    if heartbeat_fn:
-        heartbeat_fn()
-
-    endpoint = f"http://127.0.0.1:{target_port}"
-    with sync_playwright() as p:
-        if heartbeat_fn:
-            heartbeat_fn()
-        browser = p.chromium.connect_over_cdp(endpoint, timeout=8000)
-        if heartbeat_fn:
-            heartbeat_fn()
-        context = browser.contexts[0] if browser.contexts else browser.new_context()
-        page = _find_or_open_engine_page(context, engine)
-        try:
-            page.set_default_timeout(12000)
-        except Exception:
-            pass
-        page = _ensure_authenticated(
-            page,
-            engine,
-            cdp_port=target_port,
-            context=context,
-            heartbeat_fn=heartbeat_fn,
-        )
-        page = _start_fresh_chat(page, engine, lambda _m: None, heartbeat_fn=heartbeat_fn)
-        _clear_composer_attachments(page)
-        before = _inspect_generation_dom(page)
-        prev_count = int(before.get("assistantCount") or 0)
-        prev_text = str(before.get("latestText") or "").strip()
-
-        _send_chat_message(page, batch_prompt)
-        if heartbeat_fn:
-            heartbeat_fn()
-
-        start = time.time()
-        saw_new_turn = False
-        last_seen_text = ""
-        stable_ticks = 0
-        while time.time() - start < timeout_sec:
-            if should_abort and should_abort():
-                return ""
-            time.sleep(0.5)
-            if heartbeat_fn:
-                heartbeat_fn()
-            state = _inspect_generation_dom(page)
-            if state.get("domError"):
-                return ""
-            streaming = bool(state.get("streaming"))
-            curr_count = int(state.get("assistantCount") or 0)
-            latest_text = str(state.get("latestText") or "").strip()
-            if curr_count > prev_count or (latest_text and latest_text != prev_text):
-                saw_new_turn = True
-            if saw_new_turn and latest_text and latest_text != prev_text:
-                if latest_text == last_seen_text:
-                    stable_ticks += 1
-                else:
-                    last_seen_text = latest_text
-                    stable_ticks = 0
-                if (not streaming or stable_ticks >= 2) and ("{" in latest_text or "[" in latest_text):
-                    return latest_text
-    return ""
-
-
-def _generate_batch_via_cdp_turn(
-    engine: str,
-    batch_prompt: str,
-    timeout_sec: float = 35.0,
-    should_abort: Optional[Callable[[], bool]] = None,
-    heartbeat_fn: Optional[Callable[[], None]] = None,
-    cdp_port: Optional[int] = None,
-) -> Dict[int, Dict[str, str]]:
-    raw_text = _run_batch_text_via_cdp_turn(
-        engine=engine,
-        batch_prompt=batch_prompt,
-        timeout_sec=timeout_sec,
-        should_abort=should_abort,
-        heartbeat_fn=heartbeat_fn,
-        cdp_port=cdp_port,
-    )
-    return parse_batch_metadata_json(raw_text) if raw_text else {}
-
-
 # Diverse grammatical synthesis templates complying strictly with Picassy Title (<=60, starts with keyword),
 # Description (<=160, Sentence case, varied openings & keyword positions), and Alt Text (100..125 literal visual).
 _EN_TITLE_SUFFIXES = [
@@ -726,12 +570,13 @@ def write_generation_metadata(
     use_browser_turn: Optional[bool] = None,
     log_fn: Optional[Callable[[str], None]] = None,
     should_abort: Optional[Callable[[], bool]] = None,
-    inline_meta: Optional[Dict[str, str]] = None,
+    inline_meta: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, str]:
     """
-    Generates Picassy SEO metadata (`title`, `description`, `alt_text`, `category`)
+    Generates Picassy SEO metadata (`title`, `description`, `alt_text`, `category`, `tags`)
     prioritizing Gemini 3.1 Flash-Lite / Small Model API with sliding anti-repetition memory,
-    optional self-correction for strict char bounds, and diverse grammatical synthesis fallback.
+    optional self-correction for strict char bounds, diverse grammatical synthesis fallback,
+    and Hybrid CSV tag mapping from `data/tag_taxonomy.csv`.
     """
     theme = job["theme"]
     raw_pt = (job.get("primary_tag") or theme).strip()
@@ -754,8 +599,30 @@ def write_generation_metadata(
         "atmosphere": _clean_axis_phrase(str(variation_axes.get("atmosphere") or ""), "calm backdrop"),
     }
 
+    tag_map_enabled = bool(settings.get("tag_mapping_enabled", True))
+    tag_ai_rerank = bool(settings.get("tag_mapping_ai_rerank", True))
+    tag_max = int(settings.get("tag_mapping_max_tags") or 5)
+    keep_primary_flag = bool(settings.get("tag_mapping_keep_primary", True))
+
+    def _finalize_with_tags(fitted: Dict[str, str], raw_source: Optional[Dict[str, Any]] = None) -> Dict[str, str]:
+        if tag_map_enabled:
+            ai_sel = (raw_source or {}).get("ai_tags") if tag_ai_rerank else None
+            enriched_gen = {
+                **generation,
+                "title": fitted.get("title") or generation.get("title") or "",
+                "description": fitted.get("description") or generation.get("description") or "",
+                "alt_text": fitted.get("alt_text") or generation.get("alt_text") or "",
+            }
+            fitted["tags"] = map_tags_for_generation(
+                job,
+                enriched_gen,
+                settings=settings,
+                ai_selected=ai_sel,
+            )
+        return fitted
+
     if isinstance(inline_meta, dict) and inline_meta.get("title"):
-        return fit_picassy_metadata(
+        fitted_inline = fit_picassy_metadata(
             inline_meta,
             primary_tag=primary_tag,
             theme=theme,
@@ -764,10 +631,28 @@ def write_generation_metadata(
             category=category,
             available_categories=available_categories,
         )
+        return _finalize_with_tags(fitted_inline, inline_meta)
 
     provider_pref = str(settings.get("metadata_provider") or "auto").strip().lower()
     use_ai_flag = bool(job.get("use_ai_caption_prompt", True))
     use_vision = str(settings.get("metadata_vision_mode") or "thumbnail_512") != "text_only"
+
+    vision_tag_vocab: Optional[Dict[str, Any]] = None
+    tag_candidates: Optional[List[str]] = None
+    if tag_map_enabled and tag_ai_rerank:
+        if use_vision and image_path:
+            vision_tag_vocab = build_vision_tag_vocabulary(
+                job,
+                generation,
+                max_tags=tag_max,
+                keep_primary=keep_primary_flag,
+            )
+        else:
+            tag_candidates = rank_csv_tag_candidates(
+                job,
+                generation,
+                limit=max(24, tag_max * 5),
+            )
 
     # Option 1A: Try Gemini 3.1 Flash-Lite / Small Model API first with sliding anti-repeat memory
     if use_ai_flag and provider_pref not in ("template", "browser_cdp"):
@@ -785,6 +670,9 @@ def write_generation_metadata(
             available_categories=None if category else available_categories,
             include_visual_context=True,
             recent_examples=recent_examples,
+            vision_in_thread=bool(use_vision and image_path and vision_tag_vocab),
+            tag_candidates=tag_candidates,
+            vision_tag_vocab=vision_tag_vocab,
         )
         raw_reply = _invoke_small_metadata_model(
             settings=settings,
@@ -795,6 +683,7 @@ def write_generation_metadata(
         )
         parsed = parse_metadata_json(raw_reply or "", theme=theme)
         if parsed:
+            orig_ai_tags = parsed.get("ai_tags")
             issues = validate_picassy_metadata(parsed, primary_tag)
             if issues:
                 repair_prompt = build_picassy_repair_prompt(
@@ -814,9 +703,11 @@ def write_generation_metadata(
                 )
                 repaired = parse_metadata_json(repair_reply or "", theme=theme)
                 if repaired:
+                    if orig_ai_tags and not repaired.get("ai_tags"):
+                        repaired["ai_tags"] = orig_ai_tags
                     parsed = repaired
 
-            return fit_picassy_metadata(
+            fitted_api = fit_picassy_metadata(
                 parsed,
                 primary_tag=primary_tag,
                 theme=theme,
@@ -825,6 +716,7 @@ def write_generation_metadata(
                 category=category,
                 available_categories=available_categories,
             )
+            return _finalize_with_tags(fitted_api, parsed)
 
     # Browser CDP turn #2 ONLY runs when explicitly requested by operator or `metadata_provider == "browser_cdp"`
     should_cdp = bool(use_browser_turn) if use_browser_turn is not None else (
@@ -856,7 +748,7 @@ def write_generation_metadata(
                         should_abort=should_abort,
                     )
                     if res:
-                        return fit_picassy_metadata(
+                        fitted_cdp = fit_picassy_metadata(
                             res,
                             primary_tag=primary_tag,
                             theme=theme,
@@ -865,10 +757,11 @@ def write_generation_metadata(
                             category=category,
                             available_categories=available_categories,
                         )
+                        return _finalize_with_tags(fitted_cdp, res)
             except Exception as exc:
                 logger.warning("CDP metadata turn fallback: %s", exc)
 
-    return _synthesize_structured_metadata(
+    fitted_synth = _synthesize_structured_metadata(
         theme=theme,
         prompt_final=prompt_final,
         variation_axes=variation_axes,
@@ -883,6 +776,7 @@ def write_generation_metadata(
         category=category,
         available_categories=available_categories,
     )
+    return _finalize_with_tags(fitted_synth, None)
 
 
 def write_batch_job_metadata(
@@ -914,10 +808,20 @@ def write_batch_job_metadata(
     if cdp_engine not in AI_ENGINES:
         cdp_engine = "muse"
 
+    tag_map_enabled = bool(settings.get("tag_mapping_enabled", True))
+    tag_ai_rerank = bool(settings.get("tag_mapping_ai_rerank", True))
+    tag_max = int(settings.get("tag_mapping_max_tags") or 5)
+
     results: Dict[int, Dict[str, str]] = {}
     chunk_size = 16
     for start in range(0, len(generations), chunk_size):
         chunk = generations[start : start + chunk_size]
+        item_cands: Optional[Dict[int, List[str]]] = None
+        if tag_map_enabled and tag_ai_rerank:
+            item_cands = {
+                int(g["id"]): rank_csv_tag_candidates(job, g, limit=max(16, tag_max * 3))
+                for g in chunk
+            }
         batch_prompt = build_batch_metadata_prompt(
             theme=theme,
             primary_tag=primary_tag,
@@ -925,6 +829,7 @@ def write_batch_job_metadata(
             metadata_language=metadata_language,
             caption_prompt=caption_prompt,
             items=chunk,
+            item_tag_candidates=item_cands,
         )
         raw_reply = (
             None
@@ -970,7 +875,7 @@ def write_batch_job_metadata(
                 "composition": _clean_axis_phrase(str(va.get("composition") or ""), "balanced layout"),
                 "atmosphere": _clean_axis_phrase(str(va.get("atmosphere") or ""), "calm backdrop"),
             }
-            results[gid] = fit_picassy_metadata(
+            fitted_row = fit_picassy_metadata(
                 raw_row,
                 primary_tag=primary_tag,
                 theme=theme,
@@ -979,6 +884,21 @@ def write_batch_job_metadata(
                 category=category,
                 available_categories=available_categories,
             )
+            if tag_map_enabled:
+                enriched_g = {
+                    **gen,
+                    "title": fitted_row.get("title") or gen.get("title") or "",
+                    "description": fitted_row.get("description") or gen.get("description") or "",
+                    "alt_text": fitted_row.get("alt_text") or gen.get("alt_text") or "",
+                }
+                ai_sel = raw_row.get("ai_tags") if tag_ai_rerank else None
+                fitted_row["tags"] = map_tags_for_generation(
+                    job,
+                    enriched_g,
+                    settings=settings,
+                    ai_selected=ai_sel,
+                )
+            results[gid] = fitted_row
     return results
 
 

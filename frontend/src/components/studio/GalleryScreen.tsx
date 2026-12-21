@@ -15,9 +15,11 @@ import {
   CornersOut,
   Eraser,
   Star,
+  Tag,
   X,
 } from "@phosphor-icons/react"
 import { ReviewDeckModal } from "@/components/studio/ReviewDeckModal"
+import { SubjectTagsPicker } from "@/components/shared/SubjectTagsPicker"
 import {
   StudioPanel,
   StudioButton,
@@ -39,6 +41,7 @@ import {
   getJobZipUrl,
   getReferenceImageUrl,
   resolveDefaultIncludePromptCsv,
+  TAG_DOMAIN_OPTIONS,
   type CreateJobPayload,
   type GenerationItem,
   type ImageSetJob,
@@ -55,6 +58,7 @@ export interface GalleryScreenProps {
   onNavigateTab: (tab: StudioTab) => void
   onUpdateJob: (jobId: number, updates: Partial<CreateJobPayload>) => Promise<void>
   onRegenerateAllMetadata: (jobId: number, useBrowserTurn: boolean) => Promise<void>
+  onMapJobTags?: (jobId: number) => Promise<void>
   onRemoveWatermarks?: (jobId: number) => Promise<void>
   onUpdateMetadata: (
     genId: number,
@@ -65,6 +69,7 @@ export interface GalleryScreenProps {
       description?: string
       alt_text?: string
       hashtags?: string
+      tags?: string
       prompt_final?: string
     }
   ) => Promise<void>
@@ -99,6 +104,7 @@ export function GalleryScreen({
   onNavigateTab,
   onUpdateJob,
   onRegenerateAllMetadata,
+  onMapJobTags,
   onRemoveWatermarks,
   onUpdateMetadata,
   onDeleteGeneration,
@@ -122,12 +128,14 @@ export function GalleryScreen({
   const [titleDrafts, setTitleDrafts] = React.useState<Record<number, string>>({})
   const [descDrafts, setDescDrafts] = React.useState<Record<number, string>>({})
   const [altDrafts, setAltDrafts] = React.useState<Record<number, string>>({})
+  const [tagDrafts, setTagDrafts] = React.useState<Record<number, string>>({})
   const [promptDrafts, setPromptDrafts] = React.useState<Record<number, string>>({})
 
   const [savingId, setSavingId] = React.useState<number | null>(null)
   const [savedId, setSavedId] = React.useState<number | null>(null)
   const [copiedId, setCopiedId] = React.useState<number | null>(null)
   const [regeneratingAll, setRegeneratingAll] = React.useState(false)
+  const [mappingTags, setMappingTags] = React.useState(false)
   const [removingWatermarks, setRemovingWatermarks] = React.useState(false)
   const [reconcilingFolder, setReconcilingFolder] = React.useState(false)
   const [selectedGenIds, setSelectedGenIds] = React.useState<number[]>([])
@@ -136,6 +144,8 @@ export function GalleryScreen({
   const [showCaptionConfig, setShowCaptionConfig] = React.useState(false)
   const [themeDraft, setThemeDraft] = React.useState("")
   const [primaryTagDraft, setPrimaryTagDraft] = React.useState("")
+  const [subjectTagsDraft, setSubjectTagsDraft] = React.useState<string[]>([])
+  const [tagDomainDraft, setTagDomainDraft] = React.useState<string>("auto")
   const [categoryDraft, setCategoryDraft] = React.useState("")
   const [captionPromptDraft, setCaptionPromptDraft] = React.useState("")
   const [savingJobConfig, setSavingJobConfig] = React.useState(false)
@@ -153,7 +163,7 @@ export function GalleryScreen({
 
   const galleryJobIdRef = React.useRef<number | null>(null)
   const serverMetaRef = React.useRef<
-    Record<number, { t: string; d: string; a: string; p: string }>
+    Record<number, { t: string; d: string; a: string; g: string; p: string }>
   >({})
 
   // Merge server data into drafts but NEVER overwrite fields the operator is still editing
@@ -161,10 +171,10 @@ export function GalleryScreen({
     if (!currentJob) return
     const sameJob = galleryJobIdRef.current === currentJob.id
     const prev = serverMetaRef.current
-    const next: Record<number, { t: string; d: string; a: string; p: string }> = {}
+    const next: Record<number, { t: string; d: string; a: string; g: string; p: string }> = {}
     const pick = (
       cur: Record<number, string>,
-      key: "t" | "d" | "a" | "p",
+      key: "t" | "d" | "a" | "g" | "p",
       g: GenerationItem,
       serverVal: string
     ) => {
@@ -176,6 +186,7 @@ export function GalleryScreen({
         t: g.title || "",
         d: g.description || "",
         a: g.alt_text || "",
+        g: g.tags || "",
         p: g.prompt_final || "",
       }
     }
@@ -194,6 +205,11 @@ export function GalleryScreen({
       for (const g of currentJob.generations) o[g.id] = pick(cur, "a", g, next[g.id].a)
       return o
     })
+    setTagDrafts((cur) => {
+      const o: Record<number, string> = {}
+      for (const g of currentJob.generations) o[g.id] = pick(cur, "g", g, next[g.id].g)
+      return o
+    })
     setPromptDrafts((cur) => {
       const o: Record<number, string> = {}
       for (const g of currentJob.generations) o[g.id] = pick(cur, "p", g, next[g.id].p)
@@ -203,6 +219,8 @@ export function GalleryScreen({
     if (!sameJob) {
       setThemeDraft(currentJob.theme || "")
       setPrimaryTagDraft(currentJob.primary_tag || currentJob.theme || "")
+      setSubjectTagsDraft(currentJob.subject_tags || [])
+      setTagDomainDraft(currentJob.tag_domain || "auto")
       setCategoryDraft(currentJob.category || categoryOptions[0] || "Art")
       setCaptionPromptDraft(currentJob.caption_prompt || "")
     }
@@ -248,11 +266,13 @@ export function GalleryScreen({
     const newTitle = (titleDrafts[gen.id] ?? gen.title).trim()
     const newDesc = (descDrafts[gen.id] ?? gen.description).trim()
     const newAlt = (altDrafts[gen.id] ?? (gen.alt_text || "")).trim()
+    const newTags = (tagDrafts[gen.id] ?? (gen.tags || "")).trim()
     if (
       !force &&
       newTitle === (gen.title || "") &&
       newDesc === (gen.description || "") &&
-      newAlt === (gen.alt_text || "")
+      newAlt === (gen.alt_text || "") &&
+      newTags === (gen.tags || "")
     ) {
       return
     }
@@ -263,6 +283,7 @@ export function GalleryScreen({
         caption: newTitle,
         description: newDesc,
         alt_text: newAlt,
+        tags: newTags,
       })
       setSavedId(gen.id)
       setTimeout(() => setSavedId(null), 2000)
@@ -278,6 +299,8 @@ export function GalleryScreen({
       await onUpdateJob(currentJob.id, {
         theme: themeDraft.trim(),
         primary_tag: primaryTagDraft.trim() || themeDraft.trim(),
+        subject_tags: subjectTagsDraft,
+        tag_domain: tagDomainDraft || "auto",
         category: categoryDraft.trim(),
         caption_prompt: captionPromptDraft.trim(),
       })
@@ -293,6 +316,16 @@ export function GalleryScreen({
       await onRegenerateAllMetadata(currentJob.id, useBrowser)
     } finally {
       setRegeneratingAll(false)
+    }
+  }
+
+  const handleMapTagsClick = async () => {
+    if (!onMapJobTags) return
+    setMappingTags(true)
+    try {
+      await onMapJobTags(currentJob.id)
+    } finally {
+      setMappingTags(false)
     }
   }
 
@@ -316,8 +349,9 @@ export function GalleryScreen({
     const t = (titleDrafts[gen.id] ?? gen.title).trim()
     const d = (descDrafts[gen.id] ?? gen.description).trim()
     const a = (altDrafts[gen.id] ?? (gen.alt_text || "")).trim()
+    const gTags = (tagDrafts[gen.id] ?? (gen.tags || "")).trim() || jobPrimaryTag
     return [
-      `Tag chinh: ${jobPrimaryTag}`,
+      `Tags: ${gTags}`,
       `Category: ${jobCategory}`,
       `Title: ${t}`,
       `Description: ${d}`,
@@ -337,6 +371,7 @@ export function GalleryScreen({
       (g.title || "").toLowerCase().includes(q) ||
       (g.description || "").toLowerCase().includes(q) ||
       (g.alt_text || "").toLowerCase().includes(q) ||
+      (g.tags || "").toLowerCase().includes(q) ||
       jobPrimaryTag.toLowerCase().includes(q) ||
       jobCategory.toLowerCase().includes(q) ||
       (g.prompt_final || "").toLowerCase().includes(q) ||
@@ -359,13 +394,14 @@ export function GalleryScreen({
   const buildCsvRowPreview = (gen: GenerationItem, withHeader = true) => {
     const rawDesc = descDrafts[gen.id] ?? gen.description ?? ""
     const rawAlt = altDrafts[gen.id] ?? gen.alt_text ?? ""
+    const rowTags = (tagDrafts[gen.id] ?? gen.tags ?? "").trim() || jobPrimaryTag
     const cells = [
       gen.image_file || "",
       titleDrafts[gen.id] ?? gen.title ?? "",
       formatPicassySentenceCase(rawDesc),
       formatPicassySentenceCase(rawAlt),
       jobCategory,
-      jobPrimaryTag,
+      rowTags,
       gen.is_peak ? "TRUE" : "FALSE",
     ]
     if (includePromptCsv) {
@@ -503,6 +539,20 @@ export function GalleryScreen({
             </StudioButton>
           )}
 
+          {onMapJobTags &&
+            exportMode === "csv" &&
+            currentJob.generations.length > 0 && (
+              <StudioButton
+                variant="secondary"
+                loading={mappingTags}
+                onClick={handleMapTagsClick}
+                icon={<Tag size={14} />}
+                title="Tự động map tags chuẩn từ data/tag_taxonomy.csv cho toàn bộ ảnh trong set & cập nhật pin-import.csv"
+              >
+                Map tags (CSV)
+              </StudioButton>
+            )}
+
           {onRemoveWatermarks &&
             currentJob.generations.some((g) => Boolean(g.image_file)) && (
               <StudioButton
@@ -617,6 +667,33 @@ export function GalleryScreen({
                   placeholder="Instructions for Title (<=60), Sentence-case Description (<=160), and Alt text (100–125)…"
                   className="h-9 rounded-md border border-[#2E2E2E] bg-[#262626] px-3 text-xs text-[#F5F5F5] outline-none focus:border-[#A3A3A3]"
                 />
+              </div>
+              <div className="sm:col-span-2 flex flex-col gap-1">
+                <label className="text-xs font-medium text-[#A3A3A3]">
+                  Tag chủ thể cố định từ đầu (thêm sau Primary Tag khi bấm Map tags CSV)
+                </label>
+                <SubjectTagsPicker
+                  value={subjectTagsDraft}
+                  onChange={setSubjectTagsDraft}
+                  domain={tagDomainDraft}
+                  compact
+                />
+              </div>
+              <div className="flex flex-col gap-1">
+                <label className="text-xs font-medium text-[#A3A3A3]">
+                  Khóa chủ thể (Domain Gate)
+                </label>
+                <select
+                  value={tagDomainDraft}
+                  onChange={(e) => setTagDomainDraft(e.target.value)}
+                  className="h-8 rounded-md border border-[#2E2E2E] bg-[#262626] px-2.5 text-xs text-[#F5F5F5] outline-none focus:border-[#A3A3A3]"
+                >
+                  {TAG_DOMAIN_OPTIONS.map((opt) => (
+                    <option key={opt.id} value={opt.id}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
               </div>
             </div>
 
@@ -802,6 +879,7 @@ export function GalleryScreen({
             const titleVal = titleDrafts[gen.id] ?? gen.title
             const descVal = descDrafts[gen.id] ?? gen.description
             const altVal = altDrafts[gen.id] ?? (gen.alt_text || "")
+            const tagVal = tagDrafts[gen.id] ?? (gen.tags || "")
             const kwLower = jobPrimaryTag.toLowerCase()
             const titleOk =
               titleVal.length > 0 &&
@@ -819,7 +897,8 @@ export function GalleryScreen({
             const isDirty =
               titleVal !== (gen.title || "") ||
               descVal !== (gen.description || "") ||
-              altVal !== (gen.alt_text || "")
+              altVal !== (gen.alt_text || "") ||
+              tagVal !== (gen.tags || "")
 
             return (
               <div
@@ -1094,6 +1173,33 @@ export function GalleryScreen({
                           onBlur={() => handleSaveMeta(gen)}
                           placeholder="Visual description for screen readers (100–125 chars)…"
                           className="mt-1 w-full rounded-md border border-[#2E2E2E] bg-[#262626] p-2 text-xs text-[#F5F5F5] outline-none focus:border-[#A3A3A3]"
+                        />
+                      </div>
+
+                      <div>
+                        <div className="flex items-center justify-between gap-2 text-[11px]">
+                          <label className="font-medium text-[#A3A3A3]">
+                            Tags (pin-import.csv)
+                          </label>
+                          <span className="font-mono-tech text-[#737373]">
+                            {(tagVal || jobPrimaryTag)
+                              .split(",")
+                              .filter((s) => s.trim()).length}{" "}
+                            tag(s)
+                          </span>
+                        </div>
+                        <input
+                          type="text"
+                          value={tagVal}
+                          onChange={(e) =>
+                            setTagDrafts((prev) => ({
+                              ...prev,
+                              [gen.id]: e.target.value,
+                            }))
+                          }
+                          onBlur={() => handleSaveMeta(gen)}
+                          placeholder={jobPrimaryTag}
+                          className="mt-1 h-8 w-full rounded-md border border-[#2E2E2E] bg-[#262626] px-2.5 text-xs text-[#F5F5F5] outline-none focus:border-[#A3A3A3]"
                         />
                       </div>
                     </div>

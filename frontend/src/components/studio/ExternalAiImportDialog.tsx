@@ -148,7 +148,7 @@ export function ExternalAiImportDialog({
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="max-w-4xl">
         <DialogHeader>
-          <DialogTitle>Sample master prompt &amp; JSON import</DialogTitle>
+          <DialogTitle>Master prompt &amp; JSON import</DialogTitle>
           <DialogDescription>
             Copy the prompt on the left into ChatGPT, Claude, or Gemini to design custom framing and variation axes, then paste the returned JSON on the right.
           </DialogDescription>
@@ -159,7 +159,7 @@ export function ExternalAiImportDialog({
           <div className="flex flex-col gap-3 rounded-lg border border-[#2E2E2E] bg-[#171717] p-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="text-xs font-semibold text-[#F5F5F5]">
-                1. Copy sample prompt
+                1. Copy master prompt
               </span>
               <button
                 type="button"

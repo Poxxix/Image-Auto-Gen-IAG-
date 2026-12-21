@@ -14,6 +14,7 @@ CHROME_AI_MASTER_DIR = BROWSER_PROFILES_DIR / "chrome_ai_master"
 
 # Studio Data & Export Directories
 DATA_DIR = BASE_DIR / "data"
+TAG_TAXONOMY_CSV_PATH = DATA_DIR / "tag_taxonomy.csv"
 REFERENCES_DIR = DATA_DIR / "references"
 PINTEREST_CANDIDATES_DIR = DATA_DIR / "pinterest_candidates"
 EXPORTS_DIR = BASE_DIR / "exports"
@@ -1760,6 +1761,10 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "metadata_api_key": "",
     "metadata_vision_mode": "thumbnail_512",  # thumbnail_512 | text_only
     "picassy_categories": list(DEFAULT_PICASSY_CATEGORIES),
+    "tag_mapping_enabled": True,
+    "tag_mapping_max_tags": 5,
+    "tag_mapping_keep_primary": True,
+    "tag_mapping_ai_rerank": True,
     "cdp_slots": [dict(slot) for slot in DEFAULT_CDP_SLOTS],
     "optimize_prompt_english": True,
     "default_realism_mode": "real_world",

@@ -456,9 +456,9 @@ def _worker_entrypoint() -> None:
             return
 
         if task == "metadata_turn":
-            from modules.metadata_writer import _generate_via_cdp_turn
+            from modules.image_providers.cdp_text_turns import run_metadata_via_cdp_turn
 
-            meta = _generate_via_cdp_turn(
+            meta = run_metadata_via_cdp_turn(
                 engine=payload["engine"],
                 theme=payload["theme"],
                 prompt_final=payload["prompt_final"],
@@ -476,9 +476,9 @@ def _worker_entrypoint() -> None:
             return
 
         if task == "batch_metadata_turn":
-            from modules.metadata_writer import _generate_batch_via_cdp_turn
+            from modules.image_providers.cdp_text_turns import run_batch_metadata_via_cdp_turn
 
-            meta_map = _generate_batch_via_cdp_turn(
+            meta_map = run_batch_metadata_via_cdp_turn(
                 engine=payload["engine"],
                 batch_prompt=payload["batch_prompt"],
                 timeout_sec=float(payload.get("timeout_sec") or 35.0),
@@ -489,9 +489,9 @@ def _worker_entrypoint() -> None:
             return
 
         if task == "batch_text_turn":
-            from modules.metadata_writer import _run_batch_text_via_cdp_turn
+            from modules.image_providers.cdp_text_turns import run_batch_text_via_cdp_turn
 
-            raw_text = _run_batch_text_via_cdp_turn(
+            raw_text = run_batch_text_via_cdp_turn(
                 engine=payload["engine"],
                 batch_prompt=payload["batch_prompt"],
                 timeout_sec=float(payload.get("timeout_sec") or 45.0),

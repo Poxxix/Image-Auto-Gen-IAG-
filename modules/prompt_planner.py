@@ -12,9 +12,7 @@ import requests
 from config import (
     AI_ENGINES,
     ASPECT_RATIOS,
-    CDP_ENDPOINT,
     DEFAULT_REFERENCE_PROFILES,
-    DEFAULT_SUBJECT_FOCUS_WEIGHTS,
     PROVIDER_MODELS,
     STUDIO_PRESETS,
     get_effective_reference_profiles,
@@ -133,6 +131,7 @@ DEFAULT_ENABLED_AXES: Dict[str, bool] = {
     "color_palettes": False,
     "surface_mediums": False,
     "custom_axis": False,
+    "custom_axis_2": False,
 }
 
 DEFAULT_ENABLED_FIXED: Dict[str, bool] = {
@@ -172,6 +171,7 @@ def normalize_enabled_axes(
     raw_enabled: Any = None,
     preset_enabled: Any = None,
     has_custom_pool: bool = False,
+    has_custom_pool_2: bool = False,
     has_color_palettes: bool = False,
     has_surface_mediums: bool = False,
 ) -> Dict[str, bool]:
@@ -186,12 +186,15 @@ def normalize_enabled_axes(
                 "color_palettes",
                 "surface_mediums",
                 "custom_axis",
+                "custom_axis_2",
             ):
                 if k in src and src[k] is not None:
                     out[k] = bool(src[k])
     if not raw_enabled and not preset_enabled:
         if has_custom_pool:
             out["custom_axis"] = True
+        if has_custom_pool_2:
+            out["custom_axis_2"] = True
         if has_color_palettes:
             out["color_palettes"] = True
         if has_surface_mediums:
@@ -270,11 +273,17 @@ def resolve_axes_and_fixed(
             "color_palettes": False,
             "surface_mediums": False,
             "custom_axis": True,
+            "custom_axis_2": False,
         }
+        custom_pool_2 = _clean_list(raw_axes.get("custom_axis_2"), [])
+        custom_label_2 = str(
+            raw_axes.get("custom_axis_2_label") or "Custom Variation Axis 2"
+        ).strip() or "Custom Variation Axis 2"
         enabled_axes = normalize_enabled_axes(
             raw_enabled=raw_axes.get("enabled_axes"),
             preset_enabled=adaptive_default_enabled,
             has_custom_pool=True,
+            has_custom_pool_2=bool(custom_pool_2),
         )
         custom_pool = _clean_list(
             raw_axes.get("custom_axis"),
@@ -311,6 +320,8 @@ def resolve_axes_and_fixed(
             ),
             "custom_axis": custom_pool,
             "custom_axis_label": custom_label,
+            "custom_axis_2": custom_pool_2,
+            "custom_axis_2_label": custom_label_2,
             "enabled_axes": enabled_axes,
         }
         return base_fixed, resolved_axes
@@ -343,6 +354,15 @@ def resolve_axes_and_fixed(
         or preset_axes.get("custom_axis_label")
         or "Custom Variation Axis"
     ).strip() or "Custom Variation Axis"
+    custom_pool_2 = _clean_list(
+        raw_axes.get("custom_axis_2") if "custom_axis_2" in raw_axes else preset_axes.get("custom_axis_2"),
+        [],
+    )
+    custom_label_2 = str(
+        raw_axes.get("custom_axis_2_label")
+        or preset_axes.get("custom_axis_2_label")
+        or "Custom Variation Axis 2"
+    ).strip() or "Custom Variation Axis 2"
 
     has_palettes_in_input = bool(
         _clean_list(raw_axes.get("color_palettes") if "color_palettes" in raw_axes else preset_axes.get("color_palettes"), [])
@@ -354,6 +374,7 @@ def resolve_axes_and_fixed(
         raw_enabled=raw_axes.get("enabled_axes"),
         preset_enabled=preset_axes.get("enabled_axes"),
         has_custom_pool=bool(custom_pool),
+        has_custom_pool_2=bool(custom_pool_2),
         has_color_palettes=has_palettes_in_input,
         has_surface_mediums=has_mediums_in_input,
     )
@@ -374,6 +395,8 @@ def resolve_axes_and_fixed(
         "surface_mediums": _resolve_axis_pool("surface_mediums", DEFAULT_SURFACE_MEDIUMS),
         "custom_axis": custom_pool,
         "custom_axis_label": custom_label,
+        "custom_axis_2": custom_pool_2,
+        "custom_axis_2_label": custom_label_2,
         "enabled_axes": enabled_axes,
     }
     return base_fixed, resolved_axes
@@ -1302,6 +1325,7 @@ def compose_prompt_from_axes(
     strong_variation: bool = False,
     enabled_axes: Optional[Dict[str, bool]] = None,
     custom_axis_label: str = "Custom Variation",
+    custom_axis_2_label: str = "Secondary Variation",
     nuance_tag: str = "",
     category: str = "",
     realism_mode: Optional[str] = None,
@@ -1360,6 +1384,7 @@ def compose_prompt_from_axes(
                 "color_palettes",
                 "surface_mediums",
                 "custom_axis",
+                "custom_axis_2",
             )
             if active_axes.get(k)
         )
@@ -1380,6 +1405,10 @@ def compose_prompt_from_axes(
     c_custom_lbl = str(turn_axes.get("custom_axis_label") or custom_axis_label or "Technique").strip()
     if turn_axes.get("custom_axis") and (active_axes.get("custom_axis", False) or "custom_axis" in turn_axes):
         c_custom = _clean_clause(turn_axes.get("custom_axis"), ax_cap)
+    c_custom_2 = ""
+    c_custom_2_lbl = str(turn_axes.get("custom_axis_2_label") or custom_axis_2_label or "Detail").strip()
+    if turn_axes.get("custom_axis_2") and (active_axes.get("custom_axis_2", False) or "custom_axis_2" in turn_axes):
+        c_custom_2 = _clean_clause(turn_axes.get("custom_axis_2"), ax_cap)
     c_nuance = ""
     if nuance_tag:
         clean_nuance = sanitize_ai_slop_terms(nuance_tag.rstrip("."), realism_mode=eff_realism)
@@ -1401,6 +1430,8 @@ def compose_prompt_from_axes(
         axis_parts.append(f"palette: {c_palette}")
     if c_custom:
         axis_parts.append(f"{c_custom_lbl}: {c_custom}")
+    if c_custom_2:
+        axis_parts.append(f"{c_custom_2_lbl}: {c_custom_2}")
     if c_nuance:
         axis_parts.append(f"nuance: {c_nuance}")
 
@@ -1575,6 +1606,8 @@ def compose_prompt_from_axes(
         if tmpl_idx == 0:
             # Template 0: Subject + Composition Lead
             p1 = lead_subject
+            if c_custom_2:
+                p1 += f", featuring {_lower_head(c_custom_2)}"
             if c_comp and c_angle:
                 p1 += f", framed using {_lower_head(c_comp)} from {_lower_head(c_angle)}"
             elif c_comp:
@@ -1611,6 +1644,8 @@ def compose_prompt_from_axes(
                 p1 = f"Under {_lower_head(c_light)}, {_lower_head(lead_subject)}"
             else:
                 p1 = lead_subject
+            if c_custom_2:
+                p1 += f", paired with {_lower_head(c_custom_2)}"
             if c_comp:
                 p1 += f" staged via {_lower_head(c_comp)}"
             body_sents.append(_cap_sentence(p1))
@@ -1638,6 +1673,8 @@ def compose_prompt_from_axes(
                 p1 = f"{', '.join(p1_bits)} depicting {_lower_head(lead_subject)}"
             else:
                 p1 = lead_subject
+            if c_custom_2:
+                p1 += f", accented with {_lower_head(c_custom_2)}"
             body_sents.append(_cap_sentence(p1))
 
             p2_bits = []
@@ -1665,6 +1702,8 @@ def compose_prompt_from_axes(
                 p1 = f"{', '.join(cam_join)} capturing {_lower_head(lead_subject)}"
             else:
                 p1 = f"Capturing {_lower_head(lead_subject)}"
+            if c_custom_2:
+                p1 += f" with {_lower_head(c_custom_2)}"
             if c_atmos:
                 p1 += f" in {_lower_head(c_atmos)}"
             body_sents.append(_cap_sentence(p1))
@@ -1684,6 +1723,8 @@ def compose_prompt_from_axes(
         else:
             # Template 4: Tonal Subject & Scene Lead
             p1 = lead_subject
+            if c_custom_2:
+                p1 += f" with {_lower_head(c_custom_2)}"
             if eff_palette:
                 p1 += f" in {_lower_head(eff_palette)}"
             if eff_medium:
@@ -1832,6 +1873,7 @@ def _build_orthogonal_axis_schedule(
 
     axis_order = (
         "custom_axis",
+        "custom_axis_2",
         "composition",
         "color_palette",
         "surface_medium",
@@ -1980,6 +2022,7 @@ def plan_job_variations(
         (raw_ea.get("color_palettes") and raw_va.get("color_palettes"))
         or (raw_ea.get("surface_mediums") and raw_va.get("surface_mediums"))
         or (raw_ea.get("custom_axis") and raw_va.get("custom_axis"))
+        or (raw_ea.get("custom_axis_2") and raw_va.get("custom_axis_2"))
     )
     is_default_generic_setup = (
         (preset_id or "").strip() in ("", "auto_universal")
@@ -2016,8 +2059,10 @@ def plan_job_variations(
     mediums_pool = resolved_axes.get("surface_mediums") or []
     custom_pool = resolved_axes.get("custom_axis") or []
     custom_label = resolved_axes.get("custom_axis_label") or "Custom Variation Axis"
+    custom_pool_2 = resolved_axes.get("custom_axis_2") or []
+    custom_label_2 = resolved_axes.get("custom_axis_2_label") or "Custom Variation Axis 2"
 
-    # Compute raw Cartesian capacity across enabled axes so large sets (100-1000) seamlessly layer nuances
+    # Compute raw Cartesian capacity across enabled axes so large sets (100-1000+) seamlessly layer nuances
     raw_capacity = 1
     if enabled_axes.get("camera_angles", True) and angles:
         raw_capacity *= len(angles)
@@ -2033,6 +2078,8 @@ def plan_job_variations(
         raw_capacity *= len(mediums_pool)
     if enabled_axes.get("custom_axis", False) and custom_pool:
         raw_capacity *= len(custom_pool)
+    if enabled_axes.get("custom_axis_2", False) and custom_pool_2:
+        raw_capacity *= len(custom_pool_2)
 
     used_prompts: set[str] = {p.strip().lower() for p in (existing_prompts or []) if p}
     ref_use_counts: Dict[int, int] = {}
@@ -2065,6 +2112,8 @@ def plan_job_variations(
         active_pools["surface_medium"] = mediums_pool
     if enabled_axes.get("custom_axis", False) and custom_pool:
         active_pools["custom_axis"] = custom_pool
+    if enabled_axes.get("custom_axis_2", False) and custom_pool_2:
+        active_pools["custom_axis_2"] = custom_pool_2
 
     seed_key = f"{theme.strip().lower()}|{category.strip().lower()}|{preset_id.strip().lower()}"
     ortho_schedule = _build_orthogonal_axis_schedule(
@@ -2120,6 +2169,9 @@ def plan_job_variations(
                 if "custom_axis" in ortho_item:
                     turn_axes["custom_axis"] = ortho_item["custom_axis"]
                     turn_axes["custom_axis_label"] = custom_label
+                if "custom_axis_2" in ortho_item:
+                    turn_axes["custom_axis_2"] = ortho_item["custom_axis_2"]
+                    turn_axes["custom_axis_2_label"] = custom_label_2
             else:
                 # Collision fallback (attempt > 0): offset stratified item across pools
                 def _shifted(pool_name: str, pool: List[str], mult: int) -> str:
@@ -2145,6 +2197,9 @@ def plan_job_variations(
                 if enabled_axes.get("custom_axis", False) and custom_pool:
                     turn_axes["custom_axis"] = _shifted("custom_axis", custom_pool, 2)
                     turn_axes["custom_axis_label"] = custom_label
+                if enabled_axes.get("custom_axis_2", False) and custom_pool_2:
+                    turn_axes["custom_axis_2"] = _shifted("custom_axis_2", custom_pool_2, 19)
+                    turn_axes["custom_axis_2_label"] = custom_label_2
 
             turn_axes, turn_enabled_axes, turn_custom_label = _apply_focus_tier_axes_override(
                 turn_axes=turn_axes,
@@ -2174,6 +2229,7 @@ def plan_job_variations(
                 variation_number=idx,
                 enabled_axes=turn_enabled_axes,
                 custom_axis_label=turn_custom_label,
+                custom_axis_2_label=custom_label_2,
                 nuance_tag=nuance,
                 category=category,
                 realism_mode=realism_mode,
@@ -2228,6 +2284,8 @@ def mutate_generation_variation(
     mediums_pool = resolved_axes.get("surface_mediums") or []
     custom_pool = resolved_axes.get("custom_axis") or []
     custom_label = resolved_axes.get("custom_axis_label") or "Custom Variation Axis"
+    custom_pool_2 = resolved_axes.get("custom_axis_2") or []
+    custom_label_2 = resolved_axes.get("custom_axis_2_label") or "Custom Variation Axis 2"
 
     current_axes = generation.get("variation_axes") or {}
     used = {p.strip().lower() for p in existing_prompts if p}
@@ -2251,6 +2309,9 @@ def mutate_generation_variation(
         if enabled_axes.get("custom_axis", False) and custom_pool:
             new_axes["custom_axis"] = custom_pool[(step + shift * 17) % len(custom_pool)]
             new_axes["custom_axis_label"] = custom_label
+        if enabled_axes.get("custom_axis_2", False) and custom_pool_2:
+            new_axes["custom_axis_2"] = custom_pool_2[(step + shift * 19) % len(custom_pool_2)]
+            new_axes["custom_axis_2_label"] = custom_label_2
 
         saved_tier = str(current_axes.get("focus_tier") or job.get("subject_focus") or "balanced")
         if saved_tier == "weighted_mix":
@@ -2290,6 +2351,7 @@ def mutate_generation_variation(
             strong_variation=True,
             enabled_axes=mut_enabled_axes,
             custom_axis_label=mut_custom_label,
+            custom_axis_2_label=custom_label_2,
             nuance_tag=nuance,
             category=str(job.get("category") or ""),
             realism_mode=job.get("realism_mode"),
@@ -2394,9 +2456,11 @@ def build_axes_suggestion_prompt(
         '      "atmospheres": true,\n'
         '      "color_palettes": true,\n'
         '      "surface_mediums": true,\n'
-        '      "custom_axis": true\n'
+        '      "custom_axis": true,\n'
+        '      "custom_axis_2": false\n'
         "    },\n"
-        '    "custom_axis_label": "Optional Subject/Motif Axis (e.g. Botanical Species, Needle Placement, Outfit Cut)",\n'
+        '    "custom_axis_label": "Primary Subject/Motif Axis",\n'
+        '    "custom_axis_2_label": "Secondary Action/Detail Axis",\n'
         '    "camera_angles": [\n'
         '      "6 distinct natural camera angles (or 1 straight-on rule if disabled)"\n'
         "    ],\n"
@@ -2417,6 +2481,9 @@ def build_axes_suggestion_prompt(
         "    ],\n"
         '    "custom_axis": [\n'
         '      "6 distinct subject/motif/styling variations physically real for this theme"\n'
+        "    ],\n"
+        '    "custom_axis_2": [\n'
+        '      "Optional secondary variations (action, pose, accent props, state)"\n'
         "    ]\n"
         "  }\n"
         "}\n"
@@ -2456,9 +2523,13 @@ def build_external_master_prompt(
     )
 
     options_hint = (
-        "6 to 10 diverse options per enabled axis (to easily permute cleanly across large sets)"
-        if target_count >= 50
-        else "6 distinct, non-overlapping options per enabled axis"
+        "12 to 25+ diverse options per enabled axis (to easily permute cleanly across large sets)"
+        if target_count >= 100
+        else (
+            "8 to 15 diverse options per enabled axis (to easily permute cleanly across large sets)"
+            if target_count >= 50
+            else "6 distinct, non-overlapping options per enabled axis"
+        )
     )
 
     sample_schema = {
@@ -2488,8 +2559,10 @@ def build_external_master_prompt(
                 "color_palettes": True,
                 "surface_mediums": True,
                 "custom_axis": True,
+                "custom_axis_2": False,
             },
-            "custom_axis_label": "Subject / Motif / Craft Variation",
+            "custom_axis_label": "Primary Subject / Motif Variation",
+            "custom_axis_2_label": "Secondary Action / Detail Variation",
             "camera_angles": [
                 "Provide 6-8 natural camera angles if camera_angles is true, or keep empty [] if disabled"
             ],
@@ -2510,6 +2583,9 @@ def build_external_master_prompt(
             ],
             "custom_axis": [
                 "Option 1...", "Option 2...", "Option 3...", "Option 4...", "Option 5...", "Option 6..."
+            ],
+            "custom_axis_2": [
+                "Optional secondary axis option 1...", "Option 2..."
             ],
         },
     }
@@ -2592,6 +2668,19 @@ def parse_external_axes_import(text: str) -> Optional[Dict[str, Any]]:
                 or parsed.get("custom_axis_label")
                 or "Custom Variation Axis"
             ).strip() or "Custom Variation Axis"
+            custom_axis_2 = _extract_list_alias(
+                source_va,
+                "custom_axis_2",
+                "custom_2",
+                "secondary_axis",
+                "detail_variations",
+                "action_variations",
+            )
+            custom_label_2 = str(
+                source_va.get("custom_axis_2_label")
+                or parsed.get("custom_axis_2_label")
+                or "Custom Variation Axis 2"
+            ).strip() or "Custom Variation Axis 2"
 
             # Must have at least 2 options in at least ONE axis to be a valid axes config
             total_options = (
@@ -2602,6 +2691,7 @@ def parse_external_axes_import(text: str) -> Optional[Dict[str, Any]]:
                 + len(color_palettes)
                 + len(surface_mediums)
                 + len(custom_axis)
+                + len(custom_axis_2)
             )
             if total_options < 2 and not fe:
                 continue
@@ -2611,6 +2701,7 @@ def parse_external_axes_import(text: str) -> Optional[Dict[str, Any]]:
                 enabled_axes = normalize_enabled_axes(
                     raw_enabled=raw_enabled,
                     has_custom_pool=bool(custom_axis),
+                    has_custom_pool_2=bool(custom_axis_2),
                     has_color_palettes=bool(color_palettes),
                     has_surface_mediums=bool(surface_mediums),
                 )
@@ -2623,6 +2714,7 @@ def parse_external_axes_import(text: str) -> Optional[Dict[str, Any]]:
                     "color_palettes": len(color_palettes) > 0,
                     "surface_mediums": len(surface_mediums) > 0,
                     "custom_axis": len(custom_axis) > 0,
+                    "custom_axis_2": len(custom_axis_2) > 0,
                 }
 
             enabled_fixed = normalize_enabled_fixed(fe)
@@ -2642,14 +2734,16 @@ def parse_external_axes_import(text: str) -> Optional[Dict[str, Any]]:
                     "enabled_fixed": enabled_fixed,
                 },
                 "variation_axes": {
-                    "camera_angles": [clean_fn(x) for x in (angles or [])[:24] if clean_fn(x)],
-                    "compositions": [clean_fn(x) for x in (comps or [])[:24] if clean_fn(x)],
-                    "lighting": [clean_fn(x) for x in (lights or [])[:24] if clean_fn(x)],
-                    "atmospheres": [clean_fn(x) for x in (atmos or [])[:24] if clean_fn(x)],
-                    "color_palettes": [clean_fn(x) for x in (color_palettes or [])[:24] if clean_fn(x)],
-                    "surface_mediums": [clean_fn(x) for x in (surface_mediums or [])[:24] if clean_fn(x)],
-                    "custom_axis": [clean_fn(x) for x in (custom_axis or [])[:24] if clean_fn(x)],
+                    "camera_angles": [clean_fn(x) for x in (angles or []) if clean_fn(x)],
+                    "compositions": [clean_fn(x) for x in (comps or []) if clean_fn(x)],
+                    "lighting": [clean_fn(x) for x in (lights or []) if clean_fn(x)],
+                    "atmospheres": [clean_fn(x) for x in (atmos or []) if clean_fn(x)],
+                    "color_palettes": [clean_fn(x) for x in (color_palettes or []) if clean_fn(x)],
+                    "surface_mediums": [clean_fn(x) for x in (surface_mediums or []) if clean_fn(x)],
+                    "custom_axis": [clean_fn(x) for x in (custom_axis or []) if clean_fn(x)],
                     "custom_axis_label": custom_label,
+                    "custom_axis_2": [clean_fn(x) for x in (custom_axis_2 or []) if clean_fn(x)],
+                    "custom_axis_2_label": custom_label_2,
                     "enabled_axes": enabled_axes,
                 },
             }
@@ -2679,7 +2773,7 @@ def parse_suggested_axes_json(text: str) -> Optional[Dict[str, Any]]:
     # Require reasonable richness for AI Suggest autocomplete
     non_empty_axes = sum(
         1
-        for k in ("camera_angles", "compositions", "lighting", "atmospheres", "custom_axis")
+        for k in ("camera_angles", "compositions", "lighting", "atmospheres", "custom_axis", "custom_axis_2")
         if len(va.get(k) or []) >= 2
     )
     if non_empty_axes < 2:
@@ -3827,6 +3921,7 @@ def build_batch_prompt_rewrite_prompt(
             for k, v in axes.items()
             if k in (
                 "custom_axis",
+                "custom_axis_2",
                 "composition",
                 "camera_angle",
                 "lighting",

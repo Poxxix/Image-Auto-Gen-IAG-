@@ -24,6 +24,7 @@ import {
 } from "@phosphor-icons/react"
 import { StudioPanel, StudioButton, StudioBadge } from "@/components/shared/StudioPrimitives"
 import { BrandIcon } from "@/components/shared/BrandIcon"
+import { SubjectTagsPicker } from "@/components/shared/SubjectTagsPicker"
 import { ExternalAiImportDialog } from "@/components/studio/ExternalAiImportDialog"
 import { ReferenceProfileEditorDialog } from "@/components/studio/ReferenceProfileEditorDialog"
 import {
@@ -51,6 +52,7 @@ import {
   REFERENCE_STRENGTH_OPTIONS,
   SUBJECT_FOCUS_MIX_PRESETS,
   SUBJECT_FOCUS_OPTIONS,
+  TAG_DOMAIN_OPTIONS,
   computeFocusQuotasPreview,
   detectEnglishSubjectZoneLabel,
   formatPicassyKeyword,
@@ -59,7 +61,9 @@ import {
   getReferenceImageUrl,
   rebalanceFocusWeights,
   resolveDefaultIncludePromptCsv,
+  searchTaxonomyTags,
   suggestVariationAxes,
+  type TaxonomyTagHit,
   type CaptionStylePreset,
   type AspectRatioWeights,
   type CarrierOverrideMode,
@@ -139,29 +143,6 @@ export interface CreateScreenProps {
   ) => Promise<void>
   onCancelEditingJob?: () => void
 }
-
-const THEME_INSPIRATIONS = [
-  {
-    theme: "Autumn Rain Café in Hanoi",
-    base: "Warm afternoon rain streaking wooden window panes, brass espresso bar, vintage rattan chairs, and steaming ceramic cups.",
-    preset: "architectural_interior",
-  },
-  {
-    theme: "Minimalist Ceramic Studio",
-    base: "Sunlit pottery workshop with raw clay balls on unbleached linen, potter's wheels, and shelves of earth-toned stoneware.",
-    preset: "lifestyle_editorial",
-  },
-  {
-    theme: "Sculptural Botanical Perfume Flacon",
-    base: "Heavy architectural glass bottle with warm amber distillation on raw travertine plinths surrounded by dried botanicals.",
-    preset: "editorial_product",
-  },
-  {
-    theme: "Monolithic Coastal Tea Sanctuary",
-    base: "Board-formed concrete and charred cedar pavilion overlooking calm tidal water at blue hour with paper lanterns.",
-    preset: "cinematic_concept",
-  },
-]
 
 const RATIO_META: Record<
   string,
@@ -305,6 +286,10 @@ export function CreateScreen({
     "Art"
   const [theme, setTheme] = React.useState("")
   const [primaryTag, setPrimaryTag] = React.useState("")
+  const [primaryTagHits, setPrimaryTagHits] = React.useState<TaxonomyTagHit[]>([])
+  const [primaryTagSuggestOpen, setPrimaryTagSuggestOpen] = React.useState(false)
+  const [subjectTags, setSubjectTags] = React.useState<string[]>([])
+  const [tagDomain, setTagDomain] = React.useState<string>("auto")
   const primaryTagManualRef = React.useRef(false)
   const refModeManualRef = React.useRef(false)
   const realismManualRef = React.useRef(false)
@@ -461,9 +446,13 @@ export function CreateScreen({
     color_palettes: (presets[0]?.variation_axes?.color_palettes || []).join("\n"),
     surface_mediums: (presets[0]?.variation_axes?.surface_mediums || []).join("\n"),
     custom_axis: (presets[0]?.variation_axes?.custom_axis || []).join("\n"),
+    custom_axis_2: (presets[0]?.variation_axes?.custom_axis_2 || []).join("\n"),
   })
   const [customAxisLabel, setCustomAxisLabel] = React.useState<string>(
     presets[0]?.variation_axes?.custom_axis_label || "Custom Variation Axis"
+  )
+  const [customAxis2Label, setCustomAxis2Label] = React.useState<string>(
+    presets[0]?.variation_axes?.custom_axis_2_label || "Custom Variation Axis 2"
   )
   const [enabledAxes, setEnabledAxes] = React.useState<EnabledAxes>({
     camera_angles: presets[0]?.variation_axes?.enabled_axes?.camera_angles ?? true,
@@ -473,6 +462,7 @@ export function CreateScreen({
     color_palettes: presets[0]?.variation_axes?.enabled_axes?.color_palettes ?? false,
     surface_mediums: presets[0]?.variation_axes?.enabled_axes?.surface_mediums ?? false,
     custom_axis: presets[0]?.variation_axes?.enabled_axes?.custom_axis ?? false,
+    custom_axis_2: presets[0]?.variation_axes?.enabled_axes?.custom_axis_2 ?? false,
   })
 
   const [selectedRefIds, setSelectedRefIds] = React.useState<number[]>([])
@@ -550,6 +540,7 @@ export function CreateScreen({
         color_palettes: false,
         surface_mediums: false,
         custom_axis: true,
+        custom_axis_2: false,
       })
     },
     [referenceProfiles, referenceStrength]
@@ -571,6 +562,8 @@ export function CreateScreen({
     if (!editingJob) return
     setTheme(editingJob.theme || "")
     setPrimaryTag(editingJob.primary_tag || editingJob.theme || "")
+    setSubjectTags(editingJob.subject_tags || [])
+    setTagDomain(editingJob.tag_domain || "auto")
     primaryTagManualRef.current = true
     refModeManualRef.current = true
     realismManualRef.current = true
@@ -652,9 +645,13 @@ export function CreateScreen({
       color_palettes: (editingJob.variation_axes?.color_palettes || []).join("\n"),
       surface_mediums: (editingJob.variation_axes?.surface_mediums || []).join("\n"),
       custom_axis: (editingJob.variation_axes?.custom_axis || []).join("\n"),
+      custom_axis_2: (editingJob.variation_axes?.custom_axis_2 || []).join("\n"),
     })
     setCustomAxisLabel(
       editingJob.variation_axes?.custom_axis_label || "Custom Variation Axis"
+    )
+    setCustomAxis2Label(
+      editingJob.variation_axes?.custom_axis_2_label || "Custom Variation Axis 2"
     )
     setEnabledAxes({
       camera_angles: editingJob.variation_axes?.enabled_axes?.camera_angles ?? true,
@@ -670,6 +667,9 @@ export function CreateScreen({
       custom_axis:
         editingJob.variation_axes?.enabled_axes?.custom_axis ??
         Boolean(editingJob.variation_axes?.custom_axis?.length),
+      custom_axis_2:
+        editingJob.variation_axes?.enabled_axes?.custom_axis_2 ??
+        Boolean(editingJob.variation_axes?.custom_axis_2?.length),
     })
   }, [editingJob?.id]) // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -807,8 +807,10 @@ export function CreateScreen({
         color_palettes: (found.variation_axes.color_palettes || []).join("\n"),
         surface_mediums: (found.variation_axes.surface_mediums || []).join("\n"),
         custom_axis: (found.variation_axes.custom_axis || []).join("\n"),
+        custom_axis_2: (found.variation_axes.custom_axis_2 || []).join("\n"),
       })
       setCustomAxisLabel(found.variation_axes.custom_axis_label || "Custom Variation Axis")
+      setCustomAxis2Label(found.variation_axes.custom_axis_2_label || "Custom Variation Axis 2")
       setEnabledAxes({
         camera_angles: found.variation_axes.enabled_axes?.camera_angles ?? true,
         compositions: found.variation_axes.enabled_axes?.compositions ?? true,
@@ -823,6 +825,9 @@ export function CreateScreen({
         custom_axis:
           found.variation_axes.enabled_axes?.custom_axis ??
           Boolean(found.variation_axes.custom_axis?.length),
+        custom_axis_2:
+          found.variation_axes.enabled_axes?.custom_axis_2 ??
+          Boolean(found.variation_axes.custom_axis_2?.length),
       })
     }
   }
@@ -897,9 +902,13 @@ export function CreateScreen({
       color_palettes: (res.variation_axes?.color_palettes || []).join("\n"),
       surface_mediums: (res.variation_axes?.surface_mediums || []).join("\n"),
       custom_axis: (res.variation_axes?.custom_axis || []).join("\n"),
+      custom_axis_2: (res.variation_axes?.custom_axis_2 || []).join("\n"),
     })
     if (res.variation_axes?.custom_axis_label) {
       setCustomAxisLabel(res.variation_axes.custom_axis_label)
+    }
+    if (res.variation_axes?.custom_axis_2_label) {
+      setCustomAxis2Label(res.variation_axes.custom_axis_2_label)
     }
     const ea = res.variation_axes?.enabled_axes
     setEnabledAxes({
@@ -912,6 +921,8 @@ export function CreateScreen({
       surface_mediums:
         ea?.surface_mediums ?? Boolean(res.variation_axes?.surface_mediums?.length),
       custom_axis: ea?.custom_axis ?? Boolean(res.variation_axes?.custom_axis?.length),
+      custom_axis_2:
+        ea?.custom_axis_2 ?? Boolean(res.variation_axes?.custom_axis_2?.length),
     })
     setShowAxesConfig(true)
   }
@@ -1008,6 +1019,8 @@ export function CreateScreen({
       surface_mediums: splitLines(axesText.surface_mediums || ""),
       custom_axis: splitLines(axesText.custom_axis),
       custom_axis_label: customAxisLabel.trim() || "Custom Variation Axis",
+      custom_axis_2: splitLines(axesText.custom_axis_2 || ""),
+      custom_axis_2_label: customAxis2Label.trim() || "Custom Variation Axis 2",
       enabled_axes: enabledAxes,
     }
 
@@ -1023,6 +1036,8 @@ export function CreateScreen({
     return {
       theme: theme.trim(),
       primary_tag: primaryTag.trim() || theme.trim(),
+      subject_tags: subjectTags,
+      tag_domain: tagDomain || "auto",
       category: category.trim(),
       filename_style: filenameStyle,
       preferred_cdp_slot: preferredCdpSlot,
@@ -1034,9 +1049,9 @@ export function CreateScreen({
       subject_focus: subjectFocus,
       subject_focus_weights: subjectFocusWeights,
       run_mode: runMode,
-      target_count: Math.max(1, Math.min(1000, Math.round(Number(targetCount) || 6))),
-      batch_size: Math.max(1, Math.min(50, Math.round(Number(batchSize) || 4))),
-      session_cap: Math.max(2, Math.min(1000, Math.round(Number(sessionCap) || 20))),
+      target_count: Math.max(1, Math.round(Number(targetCount) || 6)),
+      batch_size: Math.max(1, Math.round(Number(batchSize) || 4)),
+      session_cap: Math.max(2, Math.round(Number(sessionCap) || 20)),
       cycle_references: cycleReferences,
       aspect_ratio: primaryRatioForPayload,
       aspect_ratio_weights: useMultiWeights ? normalizedMultiWeights : {},
@@ -1164,6 +1179,7 @@ export function CreateScreen({
   const parsedPalettes = splitLines(axesText.color_palettes || "")
   const parsedMediums = splitLines(axesText.surface_mediums || "")
   const parsedCustom = splitLines(axesText.custom_axis)
+  const parsedCustom2 = splitLines(axesText.custom_axis_2 || "")
 
   const isRefPresetOff =
     referenceMode !== "prompt_only" &&
@@ -1254,35 +1270,14 @@ export function CreateScreen({
                         setPrimaryTag(formatPicassyKeyword(nextVal))
                       }
                     }}
-                    placeholder="Enter theme or keyword (e.g., Charcoal Portrait Sketch or Sympathy Messages)"
+                    placeholder="Enter theme or keyword"
                     className="h-10 w-full rounded-md border border-[#383838] bg-[#262626] px-3.5 text-sm font-medium text-[#F5F5F5] placeholder:text-[#737373] outline-none transition-colors duration-150 focus:border-[#A3A3A3]"
                   />
-
-                  <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
-                    <span className="text-[11px] text-[#737373] mr-0.5">Samples:</span>
-                    {THEME_INSPIRATIONS.map((sample) => (
-                      <button
-                        key={sample.theme}
-                        type="button"
-                        onClick={() => {
-                          setTheme(sample.theme)
-                          if (!primaryTagManualRef.current) {
-                            setPrimaryTag(formatPicassyKeyword(sample.theme))
-                          }
-                          setBasePrompt(sample.base)
-                          handleApplyPreset(sample.preset)
-                        }}
-                        className="rounded border border-[#2E2E2E] bg-[#171717] px-2.5 py-1 text-[11px] text-[#A3A3A3] transition-colors duration-150 hover:border-[#404040] hover:text-[#F5F5F5] cursor-pointer"
-                      >
-                        {sample.theme}
-                      </button>
-                    ))}
-                  </div>
                 </div>
 
                 {/* Primary Keyword + Category + Filename Rule */}
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-12">
-                  <div className="sm:col-span-5 flex flex-col gap-1">
+                  <div className="sm:col-span-5 relative flex flex-col gap-1">
                     <label
                       htmlFor="studio-primary-tag"
                       className="text-xs font-medium text-[#A3A3A3]"
@@ -1293,13 +1288,51 @@ export function CreateScreen({
                       id="studio-primary-tag"
                       type="text"
                       value={primaryTag}
-                      onChange={(e) => {
-                        primaryTagManualRef.current = e.target.value.trim().length > 0
-                        setPrimaryTag(e.target.value)
+                      onFocus={() => {
+                        setPrimaryTagSuggestOpen(true)
+                        const effDom = tagDomain !== "auto" && tagDomain !== "soft_universal" ? tagDomain : "all"
+                        searchTaxonomyTags(primaryTag.trim(), effDom, "hard", 12)
+                          .then(setPrimaryTagHits)
+                          .catch(() => {})
                       }}
-                      placeholder="Title Case keyword"
+                      onBlur={() => {
+                        window.setTimeout(() => setPrimaryTagSuggestOpen(false), 160)
+                      }}
+                      onChange={(e) => {
+                        const v = e.target.value
+                        primaryTagManualRef.current = v.trim().length > 0
+                        setPrimaryTag(v)
+                        setPrimaryTagSuggestOpen(true)
+                        const effDom = tagDomain !== "auto" && tagDomain !== "soft_universal" ? tagDomain : "all"
+                        searchTaxonomyTags(v.trim(), effDom, "all", 12)
+                          .then(setPrimaryTagHits)
+                          .catch(() => {})
+                      }}
+                      placeholder="Title Case keyword (gợi ý từ CSV)"
                       className="h-9 rounded-md border border-[#2E2E2E] bg-[#262626] px-3 text-xs sm:text-sm text-[#F5F5F5] placeholder:text-[#737373] outline-none focus:border-[#A3A3A3]"
                     />
+                    {primaryTagSuggestOpen && primaryTagHits.length > 0 && (
+                      <div className="absolute top-full left-0 right-0 z-30 mt-1 max-h-48 overflow-y-auto rounded-md border border-[#383838] bg-[#1C1C1C] py-1 shadow-xl">
+                        {primaryTagHits.map((hit) => (
+                          <button
+                            key={`pt-${hit.domain}-${hit.tag}`}
+                            type="button"
+                            onMouseDown={(e) => {
+                              e.preventDefault()
+                              primaryTagManualRef.current = true
+                              setPrimaryTag(hit.tag)
+                              setPrimaryTagSuggestOpen(false)
+                            }}
+                            className="flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left text-xs text-[#F5F5F5] hover:bg-[#2A2A2A] cursor-pointer"
+                          >
+                            <span className="truncate">{hit.tag}</span>
+                            <span className="shrink-0 font-mono-tech text-[10px] text-[#8A8A8A]">
+                              {hit.domain}
+                            </span>
+                          </button>
+                        ))}
+                      </div>
+                    )}
                   </div>
 
                   <div className="sm:col-span-4 flex flex-col gap-1">
@@ -1363,6 +1396,36 @@ export function CreateScreen({
                         <SelectItem value="studio_seq">001_slug</SelectItem>
                       </SelectContent>
                     </Select>
+                  </div>
+                </div>
+
+                {/* Fixed Subject Tags + Domain Lock (Sheet27 CSV) */}
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-12 rounded-md border border-[#262626] bg-[#171717] p-3">
+                  <div className="sm:col-span-8 flex flex-col gap-1">
+                    <label className="text-xs font-medium text-[#A3A3A3]">
+                      Tag chủ thể cố định từ đầu (tùy chọn — gõ để chọn từ Sheet27.csv)
+                    </label>
+                    <SubjectTagsPicker
+                      value={subjectTags}
+                      onChange={setSubjectTags}
+                      domain={tagDomain}
+                    />
+                  </div>
+                  <div className="sm:col-span-4 flex flex-col gap-1">
+                    <label className="text-xs font-medium text-[#A3A3A3]">
+                      Khóa chủ thể (Domain Gate)
+                    </label>
+                    <select
+                      value={tagDomain}
+                      onChange={(e) => setTagDomain(e.target.value)}
+                      className="h-9 rounded-md border border-[#2E2E2E] bg-[#262626] px-2.5 text-xs text-[#F5F5F5] outline-none focus:border-[#A3A3A3]"
+                    >
+                      {TAG_DOMAIN_OPTIONS.map((opt) => (
+                        <option key={opt.id} value={opt.id}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
                   </div>
                 </div>
 
@@ -2142,11 +2205,11 @@ export function CreateScreen({
                     <button
                       type="button"
                       onClick={() => setShowImportDialog(true)}
-                      title="Copy sample prompt and import JSON axes"
+                      title="Copy master prompt and import JSON axes"
                       className="inline-flex h-8 items-center gap-1.5 rounded-md border border-[#383838] bg-[#262626] px-2.5 text-xs font-medium text-[#F5F5F5] hover:border-[#525252] cursor-pointer"
                     >
                       <FileCode size={13} className="text-[#A3A3A3]" />
-                      Sample &amp; JSON
+                      JSON Import
                     </button>
                     <button
                       type="button"
@@ -2265,6 +2328,8 @@ export function CreateScreen({
                         ] || ""
                       const customVal =
                         parsedCustom[(idx * 7) % Math.max(1, parsedCustom.length)] || ""
+                      const custom2Val =
+                        parsedCustom2[(idx * 17) % Math.max(1, parsedCustom2.length)] || ""
                       const pairedRefId =
                         referenceMode !== "prompt_only" && selectedRefIds.length > 0
                           ? cycleReferences || idx < selectedRefIds.length
@@ -2333,6 +2398,14 @@ export function CreateScreen({
                                 title={customVal}
                               >
                                 • {customAxisLabel}: {customVal}
+                              </span>
+                            )}
+                            {(enabledAxes.custom_axis_2 ?? false) && custom2Val && (
+                              <span
+                                className="col-span-2 truncate text-[#D4D4D4]"
+                                title={custom2Val}
+                              >
+                                • {customAxis2Label}: {custom2Val}
                               </span>
                             )}
                           </div>
@@ -2569,7 +2642,7 @@ export function CreateScreen({
                                 type="text"
                                 value={customAxisLabel}
                                 onChange={(e) => setCustomAxisLabel(e.target.value)}
-                                placeholder="5th axis name (e.g. Brushwork, Pose, Nail Shape)"
+                                placeholder="Custom axis 1 name"
                                 className="h-7 flex-1 rounded border border-[#2E2E2E] bg-[#262626] px-2 text-xs font-medium text-[#F5F5F5] outline-none"
                               />
                               <span className="font-mono-tech text-[10px] text-[#737373]">
@@ -2593,7 +2666,49 @@ export function CreateScreen({
                                 custom_axis: e.target.value,
                               }))
                             }
-                            placeholder="Optional 5th axis variations (1 per line)…"
+                            placeholder="Custom axis 1 variations (1 per line)"
+                            className="rounded border border-[#2E2E2E] bg-[#121212] p-2 font-mono-tech text-[11px] text-[#F5F5F5]"
+                          />
+                        </div>
+
+                        <div
+                          className={cn(
+                            "sm:col-span-2 flex flex-col gap-1.5 rounded-md border border-[#2E2E2E] bg-[#171717] p-2.5",
+                            !(enabledAxes.custom_axis_2 ?? false) && "opacity-55"
+                          )}
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex items-center gap-2 flex-1 min-w-[200px]">
+                              <Sparkle size={13} className="text-[#A3A3A3] shrink-0" />
+                              <input
+                                type="text"
+                                value={customAxis2Label}
+                                onChange={(e) => setCustomAxis2Label(e.target.value)}
+                                placeholder="Custom axis 2 name"
+                                className="h-7 flex-1 rounded border border-[#2E2E2E] bg-[#262626] px-2 text-xs font-medium text-[#F5F5F5] outline-none"
+                              />
+                              <span className="font-mono-tech text-[10px] text-[#737373]">
+                                ({parsedCustom2.length})
+                              </span>
+                            </div>
+                            <Switch
+                              checked={enabledAxes.custom_axis_2 ?? false}
+                              onCheckedChange={(v) =>
+                                setEnabledAxes((ea) => ({ ...ea, custom_axis_2: v }))
+                              }
+                            />
+                          </div>
+                          <textarea
+                            rows={2}
+                            disabled={!(enabledAxes.custom_axis_2 ?? false)}
+                            value={axesText.custom_axis_2 || ""}
+                            onChange={(e) =>
+                              setAxesText((a) => ({
+                                ...a,
+                                custom_axis_2: e.target.value,
+                              }))
+                            }
+                            placeholder="Custom axis 2 variations (1 per line)"
                             className="rounded border border-[#2E2E2E] bg-[#121212] p-2 font-mono-tech text-[11px] text-[#F5F5F5]"
                           />
                         </div>
@@ -2631,7 +2746,7 @@ export function CreateScreen({
                                 color_palettes: e.target.value,
                               }))
                             }
-                            placeholder="Chalk white & sage green&#10;Warm oat cream & blush clay..."
+                            placeholder="Rotating colorways (1 per line)"
                             className="rounded border border-[#2E2E2E] bg-[#121212] p-2 font-mono-tech text-[11px] text-[#F5F5F5]"
                           />
                         </div>
@@ -2669,7 +2784,7 @@ export function CreateScreen({
                                 surface_mediums: e.target.value,
                               }))
                             }
-                            placeholder="35mm photo on matte plaster&#10;Hand-pressed flowers on cotton paper..."
+                            placeholder="Surface & medium variations (1 per line)"
                             className="rounded border border-[#2E2E2E] bg-[#121212] p-2 font-mono-tech text-[11px] text-[#F5F5F5]"
                           />
                         </div>
@@ -3033,7 +3148,6 @@ export function CreateScreen({
                         <input
                           type="number"
                           min={1}
-                          max={1000}
                           value={targetCount}
                           onChange={(e) =>
                             setTargetCount(
@@ -3044,14 +3158,14 @@ export function CreateScreen({
                           }
                           onBlur={() =>
                             setTargetCount((c) =>
-                              Math.max(1, Math.min(1000, Math.round(Number(c) || 6)))
+                              Math.max(1, Math.round(Number(c) || 6))
                             )
                           }
                           className="h-9 flex-1 rounded-md border border-[#2E2E2E] bg-[#262626] text-center font-mono-tech text-sm font-semibold text-[#F5F5F5]"
                         />
                         <button
                           type="button"
-                          onClick={() => setTargetCount((c) => Math.min(1000, c + 1))}
+                          onClick={() => setTargetCount((c) => Math.max(1, Number(c) || 0) + 1)}
                           className="flex size-9 items-center justify-center rounded-md border border-[#2E2E2E] bg-[#262626] text-[#F5F5F5] hover:border-[#404040] cursor-pointer"
                         >
                           +
@@ -3067,11 +3181,10 @@ export function CreateScreen({
                         <input
                           type="number"
                           min={1}
-                          max={50}
                           value={batchSize}
                           onChange={(e) =>
                             setBatchSize(
-                              Math.max(1, Math.min(50, Number(e.target.value) || 4))
+                              Math.max(1, Number(e.target.value) || 4)
                             )
                           }
                           title="Images per wave"
@@ -3080,11 +3193,10 @@ export function CreateScreen({
                         <input
                           type="number"
                           min={2}
-                          max={1000}
                           value={sessionCap}
                           onChange={(e) =>
                             setSessionCap(
-                              Math.max(2, Math.min(1000, Number(e.target.value) || 20))
+                              Math.max(2, Number(e.target.value) || 20)
                             )
                           }
                           title="Session cap"

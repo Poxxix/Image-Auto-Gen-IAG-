@@ -34,6 +34,7 @@ import {
   StudioPagination,
 } from "@/components/shared/StudioPrimitives"
 import { ExternalAiImportDialog } from "@/components/studio/ExternalAiImportDialog"
+import { SubjectTagsPicker } from "@/components/shared/SubjectTagsPicker"
 import {
   Select,
   SelectContent,
@@ -52,6 +53,7 @@ import {
   REFERENCE_STRENGTH_OPTIONS,
   SUBJECT_FOCUS_MIX_PRESETS,
   SUBJECT_FOCUS_OPTIONS,
+  TAG_DOMAIN_OPTIONS,
   computeFocusQuotasPreview,
   getRecommendedRealismModeForCategory,
   getReferenceImageUrl,
@@ -177,6 +179,8 @@ export function PlanScreen({
   const pageSize = 24
   const [themeDraft, setThemeDraft] = React.useState("")
   const [primaryTagDraft, setPrimaryTagDraft] = React.useState("")
+  const [subjectTagsDraft, setSubjectTagsDraft] = React.useState<string[]>([])
+  const [tagDomainDraft, setTagDomainDraft] = React.useState<string>("auto")
   const [categoryDraft, setCategoryDraft] = React.useState("Art")
   const [filenameStyleDraft, setFilenameStyleDraft] =
     React.useState<FilenameStyle>("picassy_slug")
@@ -217,9 +221,13 @@ export function PlanScreen({
     color_palettes: "",
     surface_mediums: "",
     custom_axis: "",
+    custom_axis_2: "",
   })
   const [customAxisLabelDraft, setCustomAxisLabelDraft] = React.useState(
     "Custom Variation Axis"
+  )
+  const [customAxis2LabelDraft, setCustomAxis2LabelDraft] = React.useState(
+    "Custom Variation Axis 2"
   )
   const [enabledAxesDraft, setEnabledAxesDraft] = React.useState<EnabledAxes>({
     camera_angles: true,
@@ -229,6 +237,7 @@ export function PlanScreen({
     color_palettes: false,
     surface_mediums: false,
     custom_axis: false,
+    custom_axis_2: false,
   })
   const [savingJob, setSavingJob] = React.useState(false)
   const savingJobDoneRef = React.useRef(false)
@@ -291,6 +300,8 @@ export function PlanScreen({
     savingJobDoneRef.current = false
     setThemeDraft(job.theme || "")
     setPrimaryTagDraft(job.primary_tag || job.theme || "")
+    setSubjectTagsDraft(job.subject_tags || [])
+    setTagDomainDraft(job.tag_domain || "auto")
     setCategoryDraft(job.category || categoryOptions[0] || "Art")
     setFilenameStyleDraft((job.filename_style as FilenameStyle) || "picassy_slug")
     setIncludePromptDraft(
@@ -337,9 +348,13 @@ export function PlanScreen({
       color_palettes: (job.variation_axes?.color_palettes || []).join("\n"),
       surface_mediums: (job.variation_axes?.surface_mediums || []).join("\n"),
       custom_axis: (job.variation_axes?.custom_axis || []).join("\n"),
+      custom_axis_2: (job.variation_axes?.custom_axis_2 || []).join("\n"),
     })
     setCustomAxisLabelDraft(
       job.variation_axes?.custom_axis_label || "Custom Variation Axis"
+    )
+    setCustomAxis2LabelDraft(
+      job.variation_axes?.custom_axis_2_label || "Custom Variation Axis 2"
     )
     setEnabledAxesDraft({
       camera_angles: job.variation_axes?.enabled_axes?.camera_angles ?? true,
@@ -355,6 +370,9 @@ export function PlanScreen({
       custom_axis:
         job.variation_axes?.enabled_axes?.custom_axis ??
         Boolean(job.variation_axes?.custom_axis?.length),
+      custom_axis_2:
+        job.variation_axes?.enabled_axes?.custom_axis_2 ??
+        Boolean(job.variation_axes?.custom_axis_2?.length),
     })
   }, [job?.id, briefTick]) // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -424,6 +442,9 @@ export function PlanScreen({
   const poolCustom = job.variation_axes?.custom_axis?.length
     ? job.variation_axes.custom_axis
     : []
+  const poolCustom2 = job.variation_axes?.custom_axis_2?.length
+    ? job.variation_axes.custom_axis_2
+    : []
   const jobEnabledAxes = {
     camera_angles: job.variation_axes?.enabled_axes?.camera_angles ?? true,
     compositions: job.variation_axes?.enabled_axes?.compositions ?? true,
@@ -437,8 +458,11 @@ export function PlanScreen({
       Boolean(poolMediums.length),
     custom_axis:
       job.variation_axes?.enabled_axes?.custom_axis ?? Boolean(poolCustom.length),
+    custom_axis_2:
+      job.variation_axes?.enabled_axes?.custom_axis_2 ?? Boolean(poolCustom2.length),
   }
   const customAxisLabel = job.variation_axes?.custom_axis_label || "Custom detail"
+  const customAxis2Label = job.variation_axes?.custom_axis_2_label || "Secondary detail"
 
   const handleSavePrompt = async (gen: GenerationItem, force = false) => {
     const draft = (editingPrompts[gen.id] ?? gen.prompt_final).trim()
@@ -467,7 +491,8 @@ export function PlanScreen({
       (draftAxes.atmosphere || "") !== (origAxes.atmosphere || "") ||
       (draftAxes.color_palette || "") !== (origAxes.color_palette || "") ||
       (draftAxes.surface_medium || "") !== (origAxes.surface_medium || "") ||
-      (draftAxes.custom_axis || "") !== (origAxes.custom_axis || "")
+      (draftAxes.custom_axis || "") !== (origAxes.custom_axis || "") ||
+      (draftAxes.custom_axis_2 || "") !== (origAxes.custom_axis_2 || "")
     if (!changed) return
     setSavingGenId(gen.id)
     try {
@@ -487,6 +512,7 @@ export function PlanScreen({
     | "color_palette"
     | "surface_medium"
     | "custom_axis"
+    | "custom_axis_2"
 
   const handleCycleSingleAxis = async (
     gen: GenerationItem,
@@ -500,6 +526,7 @@ export function PlanScreen({
       color_palette: poolPalettes,
       surface_medium: poolMediums,
       custom_axis: poolCustom,
+      custom_axis_2: poolCustom2,
     }
     const list = poolMap[axisKey]
     if (!list.length) return
@@ -511,6 +538,7 @@ export function PlanScreen({
       ...(editingAxes[gen.id] || gen.variation_axes || {}),
       [axisKey]: nextVal,
       ...(axisKey === "custom_axis" ? { custom_axis_label: customAxisLabel } : {}),
+      ...(axisKey === "custom_axis_2" ? { custom_axis_2_label: customAxis2Label } : {}),
     }
     setEditingAxes((prev) => ({
       ...prev,
@@ -552,6 +580,7 @@ export function PlanScreen({
         color_palettes: false,
         surface_mediums: false,
         custom_axis: true,
+        custom_axis_2: false,
       })
     } else {
       handleApplyPresetDraft(presets[0]?.id || "auto_universal")
@@ -585,9 +614,13 @@ export function PlanScreen({
         color_palettes: (found.variation_axes.color_palettes || []).join("\n"),
         surface_mediums: (found.variation_axes.surface_mediums || []).join("\n"),
         custom_axis: (found.variation_axes.custom_axis || []).join("\n"),
+        custom_axis_2: (found.variation_axes.custom_axis_2 || []).join("\n"),
       })
       setCustomAxisLabelDraft(
         found.variation_axes.custom_axis_label || "Custom Variation Axis"
+      )
+      setCustomAxis2LabelDraft(
+        found.variation_axes.custom_axis_2_label || "Custom Variation Axis 2"
       )
       setEnabledAxesDraft({
         camera_angles: found.variation_axes.enabled_axes?.camera_angles ?? true,
@@ -603,6 +636,9 @@ export function PlanScreen({
         custom_axis:
           found.variation_axes.enabled_axes?.custom_axis ??
           Boolean(found.variation_axes.custom_axis?.length),
+        custom_axis_2:
+          found.variation_axes.enabled_axes?.custom_axis_2 ??
+          Boolean(found.variation_axes.custom_axis_2?.length),
       })
     }
   }
@@ -641,9 +677,13 @@ export function PlanScreen({
       color_palettes: (res.variation_axes?.color_palettes || []).join("\n"),
       surface_mediums: (res.variation_axes?.surface_mediums || []).join("\n"),
       custom_axis: (res.variation_axes?.custom_axis || []).join("\n"),
+      custom_axis_2: (res.variation_axes?.custom_axis_2 || []).join("\n"),
     })
     if (res.variation_axes?.custom_axis_label) {
       setCustomAxisLabelDraft(res.variation_axes.custom_axis_label)
+    }
+    if (res.variation_axes?.custom_axis_2_label) {
+      setCustomAxis2LabelDraft(res.variation_axes.custom_axis_2_label)
     }
     const ea = res.variation_axes?.enabled_axes
     setEnabledAxesDraft({
@@ -656,6 +696,8 @@ export function PlanScreen({
       surface_mediums:
         ea?.surface_mediums ?? Boolean(res.variation_axes?.surface_mediums?.length),
       custom_axis: ea?.custom_axis ?? Boolean(res.variation_axes?.custom_axis?.length),
+      custom_axis_2:
+        ea?.custom_axis_2 ?? Boolean(res.variation_axes?.custom_axis_2?.length),
     })
   }
 
@@ -692,6 +734,8 @@ export function PlanScreen({
       await onUpdateJob(job.id, {
         theme: themeDraft.trim(),
         primary_tag: primaryTagDraft.trim() || themeDraft.trim(),
+        subject_tags: subjectTagsDraft,
+        tag_domain: tagDomainDraft || "auto",
         category: categoryDraft.trim(),
         filename_style: filenameStyleDraft,
         ...(includePromptDraft !== currentIncludePromptCsv
@@ -719,6 +763,8 @@ export function PlanScreen({
           surface_mediums: splitLines(axesPoolDraft.surface_mediums || ""),
           custom_axis: splitLines(axesPoolDraft.custom_axis),
           custom_axis_label: customAxisLabelDraft.trim() || "Custom Variation Axis",
+          custom_axis_2: splitLines(axesPoolDraft.custom_axis_2 || ""),
+          custom_axis_2_label: customAxis2LabelDraft.trim() || "Custom Variation Axis 2",
           enabled_axes: enabledAxesDraft,
         },
       })
@@ -774,6 +820,13 @@ export function PlanScreen({
           gen.variation_axes?.custom_axis
         )
         nextAxes.custom_axis_label = customAxisLabel
+      }
+      if (jobEnabledAxes.custom_axis_2 && poolCustom2.length) {
+        nextAxes.custom_axis_2 = pickDifferent(
+          poolCustom2,
+          gen.variation_axes?.custom_axis_2
+        )
+        nextAxes.custom_axis_2_label = customAxis2Label
       }
       await onUpdateGeneration(gen.id, { variation_axes: nextAxes })
     } finally {
@@ -884,7 +937,7 @@ export function PlanScreen({
               className="inline-flex h-7 items-center gap-1.5 rounded-md border border-[#2E2E2E] bg-[#1C1C1C] px-2.5 text-xs font-medium text-[#A3A3A3] hover:border-[#404040] hover:text-[#F5F5F5] cursor-pointer"
             >
               <FileCode size={13} />
-              Sample &amp; JSON
+              JSON Import
             </button>
             <button
               type="button"
@@ -1138,10 +1191,9 @@ export function PlanScreen({
             <input
               type="number"
               min={1}
-              max={1000}
               value={quickCountDraft}
               onChange={(e) =>
-                setQuickCountDraft(Math.max(1, Math.min(1000, Number(e.target.value) || 1)))
+                setQuickCountDraft(Math.max(1, Number(e.target.value) || 1))
               }
               className="h-7 w-full rounded border border-[#2E2E2E] bg-[#262626] px-2 font-mono-tech text-xs font-semibold text-[#F5F5F5] outline-none"
             />
@@ -1367,6 +1419,36 @@ export function PlanScreen({
                   ).map((s) => (
                     <option key={s.slot_id} value={String(s.slot_id)}>
                       Slot #{s.slot_id} (:{s.port})
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-12 rounded-md border border-[#262626] bg-[#171717] p-3">
+              <div className="sm:col-span-8 flex flex-col gap-1">
+                <label className="text-xs font-medium text-[#A3A3A3]">
+                  Tag chủ thể cố định từ đầu (CSV Autocomplete)
+                </label>
+                <SubjectTagsPicker
+                  value={subjectTagsDraft}
+                  onChange={setSubjectTagsDraft}
+                  domain={tagDomainDraft}
+                  compact
+                />
+              </div>
+              <div className="sm:col-span-4 flex flex-col gap-1">
+                <label className="text-xs font-medium text-[#A3A3A3]">
+                  Khóa chủ thể (Domain Gate)
+                </label>
+                <select
+                  value={tagDomainDraft}
+                  onChange={(e) => setTagDomainDraft(e.target.value)}
+                  className="h-8 rounded-md border border-[#2E2E2E] bg-[#262626] px-2 text-xs text-[#F5F5F5] outline-none focus:border-[#A3A3A3]"
+                >
+                  {TAG_DOMAIN_OPTIONS.map((opt) => (
+                    <option key={opt.id} value={opt.id}>
+                      {opt.label}
                     </option>
                   ))}
                 </select>
@@ -1614,7 +1696,7 @@ export function PlanScreen({
                       className="inline-flex items-center gap-1.5 rounded-md border border-[#383838] bg-[#262626] px-2.5 py-1 text-xs text-[#F5F5F5] cursor-pointer"
                     >
                       <FileCode size={12} />
-                      Sample &amp; JSON
+                      JSON Import
                     </button>
                     <button
                       type="button"
@@ -1768,7 +1850,7 @@ export function PlanScreen({
                         type="text"
                         value={customAxisLabelDraft}
                         onChange={(e) => setCustomAxisLabelDraft(e.target.value)}
-                        placeholder="5th axis name (e.g. Brushwork, Pose, Nail Shape)"
+                        placeholder="Custom axis 1 name"
                         className="h-7 flex-1 rounded border border-[#2E2E2E] bg-[#262626] px-2.5 text-xs font-medium text-[#F5F5F5] outline-none"
                       />
                     </div>
@@ -1789,7 +1871,46 @@ export function PlanScreen({
                         custom_axis: e.target.value,
                       }))
                     }
-                    placeholder="Optional 5th axis options (1 per line)…"
+                    placeholder="Custom axis 1 options (1 per line)"
+                    className="rounded-md border border-[#2E2E2E] bg-[#121212] p-2 font-mono-tech text-[11px] text-[#F5F5F5]"
+                  />
+                </div>
+
+                <div
+                  className={cn(
+                    "sm:col-span-2 lg:col-span-4 flex flex-col gap-1.5 rounded-md border border-[#2E2E2E] bg-[#171717] p-3",
+                    !(enabledAxesDraft.custom_axis_2 ?? false) && "opacity-55"
+                  )}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 flex-1 min-w-[200px]">
+                      <Sparkle size={13} className="text-[#A3A3A3] shrink-0" />
+                      <input
+                        type="text"
+                        value={customAxis2LabelDraft}
+                        onChange={(e) => setCustomAxis2LabelDraft(e.target.value)}
+                        placeholder="Custom axis 2 name"
+                        className="h-7 flex-1 rounded border border-[#2E2E2E] bg-[#262626] px-2.5 text-xs font-medium text-[#F5F5F5] outline-none"
+                      />
+                    </div>
+                    <Switch
+                      checked={enabledAxesDraft.custom_axis_2 ?? false}
+                      onCheckedChange={(v) =>
+                        setEnabledAxesDraft((ea) => ({ ...ea, custom_axis_2: v }))
+                      }
+                    />
+                  </div>
+                  <textarea
+                    rows={2}
+                    disabled={!(enabledAxesDraft.custom_axis_2 ?? false)}
+                    value={axesPoolDraft.custom_axis_2 || ""}
+                    onChange={(e) =>
+                      setAxesPoolDraft((a) => ({
+                        ...a,
+                        custom_axis_2: e.target.value,
+                      }))
+                    }
+                    placeholder="Custom axis 2 options (1 per line)"
                     className="rounded-md border border-[#2E2E2E] bg-[#121212] p-2 font-mono-tech text-[11px] text-[#F5F5F5]"
                   />
                 </div>
@@ -2216,6 +2337,15 @@ export function PlanScreen({
                         {
                           key: "custom_axis" as const,
                           label: customAxisLabel,
+                          icon: <Sparkle size={12} className="text-[#737373]" />,
+                        },
+                      ]
+                    : []),
+                  ...(jobEnabledAxes.custom_axis_2 || axesVal.custom_axis_2
+                    ? [
+                        {
+                          key: "custom_axis_2" as const,
+                          label: customAxis2Label,
                           icon: <Sparkle size={12} className="text-[#737373]" />,
                         },
                       ]

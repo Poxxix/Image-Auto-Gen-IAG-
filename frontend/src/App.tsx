@@ -21,6 +21,7 @@ import {
   fetchReferences,
   fetchSystemStatus,
   launchCdpBrowser,
+  mapJobTagsFromCsv,
   openExportFolder,
   pauseJob,
   pickExportFolder,
@@ -555,6 +556,22 @@ export function App() {
     }
   }
 
+  const handleMapJobTags = async (jobId: number) => {
+    try {
+      const res = await mapJobTagsFromCsv(jobId, { overwrite_existing: true })
+      updateJobInState(res.job)
+      setNotice({
+        tone: "emerald",
+        message: `Mapped CSV tags for ${res.mapped_count} image(s) & synced pin-import.csv.`,
+      })
+    } catch (err) {
+      setNotice({
+        tone: "rose",
+        message: err instanceof Error ? err.message : "Failed to map CSV tags.",
+      })
+    }
+  }
+
   const handleRemoveWatermarks = async (jobId: number) => {
     try {
       const res = await removeJobWatermarks(jobId)
@@ -651,6 +668,7 @@ export function App() {
       description?: string
       alt_text?: string
       hashtags?: string
+      tags?: string
       aspect_ratio?: string
       variation_axes?: TurnVariationAxes
     }
@@ -1154,6 +1172,7 @@ export function App() {
           onNavigateTab={handleSelectTab}
           onUpdateJob={handleUpdateJob}
           onRegenerateAllMetadata={handleRegenerateAllMetadata}
+          onMapJobTags={handleMapJobTags}
           onRemoveWatermarks={handleRemoveWatermarks}
           onUpdateMetadata={(genId, updates) =>
             handleUpdateGeneration(genId, updates)

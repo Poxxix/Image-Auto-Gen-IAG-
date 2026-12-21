@@ -9,6 +9,8 @@ import {
   ArrowsClockwise,
   Plus,
   X,
+  UploadSimple,
+  Tag,
 } from "@phosphor-icons/react"
 import { StudioPanel, StudioButton, StudioBadge } from "@/components/shared/StudioPrimitives"
 import {
@@ -20,8 +22,10 @@ import {
 } from "@/components/ui/select"
 import { Switch } from "@/components/ui/switch"
 import {
+  fetchTagTaxonomyStats,
   syncAllJobsPromptCsv,
   testMetadataWriter,
+  uploadTagTaxonomyCsv,
   type CdpSlotStatus,
   type CdpStatus,
   type FilenameStyle,
@@ -31,6 +35,7 @@ import {
   type MetadataVisionMode,
   type ProviderModel,
   type StudioSettings,
+  type TagTaxonomyStats,
 } from "@/services/studioApi"
 import { cn } from "@/lib/utils"
 
@@ -114,6 +119,10 @@ export function SettingsPanel({
       settings?.picassy_categories ||
       picassyCategories ||
       DEFAULT_PICASSY_CATEGORIES,
+    tag_mapping_enabled: settings?.tag_mapping_enabled ?? true,
+    tag_mapping_max_tags: settings?.tag_mapping_max_tags ?? 5,
+    tag_mapping_keep_primary: settings?.tag_mapping_keep_primary ?? true,
+    tag_mapping_ai_rerank: settings?.tag_mapping_ai_rerank ?? true,
     cdp_slots: settings?.cdp_slots || DEFAULT_SLOTS,
     optimize_prompt_english: settings?.optimize_prompt_english ?? true,
     default_realism_mode: settings?.default_realism_mode || "real_world",
@@ -154,7 +163,38 @@ export function SettingsPanel({
   const [metaTestError, setMetaTestError] = React.useState<string | null>(null)
   const [launchingSlotId, setLaunchingSlotId] = React.useState<number | null>(null)
   const [newCategoryInput, setNewCategoryInput] = React.useState("")
+  const [taxonomyStats, setTaxonomyStats] = React.useState<TagTaxonomyStats | null>(null)
+  const [uploadingCsv, setUploadingCsv] = React.useState(false)
+  const [csvUploadNote, setCsvUploadNote] = React.useState<string | null>(null)
+  const csvInputRef = React.useRef<HTMLInputElement | null>(null)
   const [clearRefs, setClearRefs] = React.useState(false)
+
+  React.useEffect(() => {
+    fetchTagTaxonomyStats()
+      .then(setTaxonomyStats)
+      .catch(() => {})
+  }, [])
+
+  const handleUploadTaxonomyFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0]
+    e.target.value = ""
+    if (!file) return
+    setUploadingCsv(true)
+    setCsvUploadNote(null)
+    try {
+      const stats = await uploadTagTaxonomyCsv(file)
+      setTaxonomyStats(stats)
+      setCsvUploadNote(
+        `Đã nạp ${stats.clean_tags.toLocaleString()} tag sạch từ "${file.name}" (đã lọc ${stats.filtered_noise} tag nhiễu).`
+      )
+    } catch (err) {
+      setCsvUploadNote(
+        err instanceof Error ? err.message : "Upload CSV tag thất bại."
+      )
+    } finally {
+      setUploadingCsv(false)
+    }
+  }
   const [deleteExports, setDeleteExports] = React.useState(false)
   const [resetting, setResetting] = React.useState(false)
 
@@ -192,9 +232,9 @@ export function SettingsPanel({
     setSaving(true)
     const normalizedForm: StudioSettings = {
       ...form,
-      default_target_count: clampNum(form.default_target_count, 1, 1000, 6),
-      default_batch_size: clampNum(form.default_batch_size, 1, 50, 4),
-      default_session_cap: clampNum(form.default_session_cap, 2, 1000, 20),
+      default_target_count: Math.max(1, Math.round(Number(form.default_target_count) || 6)),
+      default_batch_size: Math.max(1, Math.round(Number(form.default_batch_size) || 4)),
+      default_session_cap: Math.max(2, Math.round(Number(form.default_session_cap) || 20)),
       max_turn_retries: clampNum(form.max_turn_retries, 0, 4, 2),
       cdp_recycle_tab_interval: clampNum(form.cdp_recycle_tab_interval, 5, 100, 20),
       dhash_warning_threshold: clampNum(form.dhash_warning_threshold, 1, 16, 6),
@@ -530,6 +570,105 @@ export function SettingsPanel({
                   </Select>
                 </div>
               </div>
+
+              {/* CSV Tag Taxonomy Mapper (final_tag.csv) */}
+              <div className="rounded-md border border-[#2E2E2E] bg-[#171717] p-3.5 flex flex-col gap-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Tag size={14} className="text-[#F5F5F5]" />
+                    <span className="text-xs font-semibold text-[#F5F5F5]">
+                      100% Verbatim Sheet27 CSV Tag Mapper
+                    </span>
+                    {taxonomyStats?.exists ? (
+                      <StudioBadge
+                        tone="emerald"
+                        label={`${taxonomyStats.clean_tags.toLocaleString()} / ${taxonomyStats.total_rows.toLocaleString()} nguyên văn · ${(taxonomyStats.clean_tags - (taxonomyStats.soft_tags || 0)).toLocaleString()} chủ thể / ${(taxonomyStats.soft_tags || 0).toLocaleString()} mềm`}
+                      />
+                    ) : (
+                      <StudioBadge tone="amber" label="Chưa có file CSV" />
+                    )}
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <input
+                      ref={csvInputRef}
+                      type="file"
+                      accept=".csv,text/csv"
+                      onChange={handleUploadTaxonomyFile}
+                      className="hidden"
+                    />
+                    <button
+                      type="button"
+                      disabled={uploadingCsv}
+                      onClick={() => csvInputRef.current?.click()}
+                      className="inline-flex h-7 items-center gap-1.5 rounded border border-[#383838] bg-[#262626] px-2.5 text-xs font-medium text-[#F5F5F5] hover:border-[#525252] cursor-pointer"
+                    >
+                      <UploadSimple size={12} />
+                      {uploadingCsv ? "Đang nạp…" : "Upload CSV mới"}
+                    </button>
+                  </div>
+                </div>
+
+                {taxonomyStats?.exists && (
+                  <p className="text-[11px] text-[#8A8A8A]">
+                    Giữ nguyên văn 100% ({taxonomyStats.clean_tags.toLocaleString()} / {taxonomyStats.total_rows.toLocaleString()} tag trang gốc, không chỉnh sửa hay xóa typo/biến thể). Khóa chéo chủ thể bằng Domain Gate + Whitelist Tag Mềm.
+                  </p>
+                )}
+
+                {csvUploadNote && (
+                  <p className="text-[11px] text-[#D4D4D4]">{csvUploadNote}</p>
+                )}
+
+                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
+                  <label className="flex items-center justify-between gap-2 rounded border border-[#262626] bg-[#1C1C1C] px-2.5 py-2 text-xs text-[#F5F5F5]">
+                    <span>Auto-map tags</span>
+                    <Switch
+                      checked={form.tag_mapping_enabled ?? true}
+                      onCheckedChange={(v) =>
+                        updateForm((f) => ({ ...f, tag_mapping_enabled: v }))
+                      }
+                    />
+                  </label>
+                  <label className="flex items-center justify-between gap-2 rounded border border-[#262626] bg-[#1C1C1C] px-2.5 py-2 text-xs text-[#F5F5F5]">
+                    <span>Giữ Primary Tag đầu</span>
+                    <Switch
+                      checked={form.tag_mapping_keep_primary ?? true}
+                      onCheckedChange={(v) =>
+                        updateForm((f) => ({ ...f, tag_mapping_keep_primary: v }))
+                      }
+                    />
+                  </label>
+                  <label className="flex items-center justify-between gap-2 rounded border border-[#262626] bg-[#1C1C1C] px-2.5 py-2 text-xs text-[#F5F5F5]">
+                    <span>Hybrid AI rerank</span>
+                    <Switch
+                      checked={form.tag_mapping_ai_rerank ?? true}
+                      onCheckedChange={(v) =>
+                        updateForm((f) => ({ ...f, tag_mapping_ai_rerank: v }))
+                      }
+                    />
+                  </label>
+                  <div className="flex items-center justify-between gap-2 rounded border border-[#262626] bg-[#1C1C1C] px-2.5 py-1.5 text-xs text-[#F5F5F5]">
+                    <span>Max tags/ảnh</span>
+                    <input
+                      type="number"
+                      min={1}
+                      max={10}
+                      value={form.tag_mapping_max_tags ?? 5}
+                      onChange={(e) =>
+                        updateForm((f) => ({
+                          ...f,
+                          tag_mapping_max_tags: clampNum(
+                            Number(e.target.value),
+                            1,
+                            10,
+                            5
+                          ),
+                        }))
+                      }
+                      className="h-7 w-14 rounded border border-[#2E2E2E] bg-[#262626] text-center font-mono-tech text-xs text-[#F5F5F5]"
+                    />
+                  </div>
+                </div>
+              </div>
             </div>
           </div>
 
@@ -790,7 +929,6 @@ export function SettingsPanel({
                   <input
                     type="number"
                     min={1}
-                    max={1000}
                     value={form.default_target_count}
                     onChange={(e) =>
                       updateForm((f) => ({
@@ -804,11 +942,9 @@ export function SettingsPanel({
                     onBlur={() =>
                       setForm((f) => ({
                         ...f,
-                        default_target_count: clampNum(
-                          f.default_target_count,
+                        default_target_count: Math.max(
                           1,
-                          1000,
-                          6
+                          Math.round(Number(f.default_target_count) || 6)
                         ),
                       }))
                     }
@@ -822,7 +958,6 @@ export function SettingsPanel({
                   <input
                     type="number"
                     min={1}
-                    max={50}
                     value={form.default_batch_size}
                     onChange={(e) =>
                       updateForm((f) => ({
@@ -836,11 +971,9 @@ export function SettingsPanel({
                     onBlur={() =>
                       setForm((f) => ({
                         ...f,
-                        default_batch_size: clampNum(
-                          f.default_batch_size,
+                        default_batch_size: Math.max(
                           1,
-                          50,
-                          4
+                          Math.round(Number(f.default_batch_size) || 4)
                         ),
                       }))
                     }
@@ -854,7 +987,6 @@ export function SettingsPanel({
                   <input
                     type="number"
                     min={2}
-                    max={1000}
                     value={form.default_session_cap}
                     onChange={(e) =>
                       updateForm((f) => ({
@@ -868,11 +1000,9 @@ export function SettingsPanel({
                     onBlur={() =>
                       setForm((f) => ({
                         ...f,
-                        default_session_cap: clampNum(
-                          f.default_session_cap,
+                        default_session_cap: Math.max(
                           2,
-                          1000,
-                          20
+                          Math.round(Number(f.default_session_cap) || 20)
                         ),
                       }))
                     }
@@ -930,6 +1060,105 @@ export function SettingsPanel({
                       </span>
                     )
                   )}
+                </div>
+              </div>
+
+              {/* CSV Tag Taxonomy Mapper (final_tag.csv) */}
+              <div className="rounded-md border border-[#2E2E2E] bg-[#171717] p-3.5 flex flex-col gap-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Tag size={14} className="text-[#F5F5F5]" />
+                    <span className="text-xs font-semibold text-[#F5F5F5]">
+                      100% Verbatim Sheet27 CSV Tag Mapper
+                    </span>
+                    {taxonomyStats?.exists ? (
+                      <StudioBadge
+                        tone="emerald"
+                        label={`${taxonomyStats.clean_tags.toLocaleString()} / ${taxonomyStats.total_rows.toLocaleString()} nguyên văn · ${(taxonomyStats.clean_tags - (taxonomyStats.soft_tags || 0)).toLocaleString()} chủ thể / ${(taxonomyStats.soft_tags || 0).toLocaleString()} mềm`}
+                      />
+                    ) : (
+                      <StudioBadge tone="amber" label="Chưa có file CSV" />
+                    )}
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <input
+                      ref={csvInputRef}
+                      type="file"
+                      accept=".csv,text/csv"
+                      onChange={handleUploadTaxonomyFile}
+                      className="hidden"
+                    />
+                    <button
+                      type="button"
+                      disabled={uploadingCsv}
+                      onClick={() => csvInputRef.current?.click()}
+                      className="inline-flex h-7 items-center gap-1.5 rounded border border-[#383838] bg-[#262626] px-2.5 text-xs font-medium text-[#F5F5F5] hover:border-[#525252] cursor-pointer"
+                    >
+                      <UploadSimple size={12} />
+                      {uploadingCsv ? "Đang nạp…" : "Upload CSV mới"}
+                    </button>
+                  </div>
+                </div>
+
+                {taxonomyStats?.exists && (
+                  <p className="text-[11px] text-[#8A8A8A]">
+                    Giữ nguyên văn 100% ({taxonomyStats.clean_tags.toLocaleString()} / {taxonomyStats.total_rows.toLocaleString()} tag trang gốc, không chỉnh sửa hay xóa typo/biến thể). Khóa chéo chủ thể bằng Domain Gate + Whitelist Tag Mềm.
+                  </p>
+                )}
+
+                {csvUploadNote && (
+                  <p className="text-[11px] text-[#D4D4D4]">{csvUploadNote}</p>
+                )}
+
+                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
+                  <label className="flex items-center justify-between gap-2 rounded border border-[#262626] bg-[#1C1C1C] px-2.5 py-2 text-xs text-[#F5F5F5]">
+                    <span>Auto-map tags</span>
+                    <Switch
+                      checked={form.tag_mapping_enabled ?? true}
+                      onCheckedChange={(v) =>
+                        updateForm((f) => ({ ...f, tag_mapping_enabled: v }))
+                      }
+                    />
+                  </label>
+                  <label className="flex items-center justify-between gap-2 rounded border border-[#262626] bg-[#1C1C1C] px-2.5 py-2 text-xs text-[#F5F5F5]">
+                    <span>Giữ Primary Tag đầu</span>
+                    <Switch
+                      checked={form.tag_mapping_keep_primary ?? true}
+                      onCheckedChange={(v) =>
+                        updateForm((f) => ({ ...f, tag_mapping_keep_primary: v }))
+                      }
+                    />
+                  </label>
+                  <label className="flex items-center justify-between gap-2 rounded border border-[#262626] bg-[#1C1C1C] px-2.5 py-2 text-xs text-[#F5F5F5]">
+                    <span>Hybrid AI rerank</span>
+                    <Switch
+                      checked={form.tag_mapping_ai_rerank ?? true}
+                      onCheckedChange={(v) =>
+                        updateForm((f) => ({ ...f, tag_mapping_ai_rerank: v }))
+                      }
+                    />
+                  </label>
+                  <div className="flex items-center justify-between gap-2 rounded border border-[#262626] bg-[#1C1C1C] px-2.5 py-1.5 text-xs text-[#F5F5F5]">
+                    <span>Max tags/ảnh</span>
+                    <input
+                      type="number"
+                      min={1}
+                      max={10}
+                      value={form.tag_mapping_max_tags ?? 5}
+                      onChange={(e) =>
+                        updateForm((f) => ({
+                          ...f,
+                          tag_mapping_max_tags: clampNum(
+                            Number(e.target.value),
+                            1,
+                            10,
+                            5
+                          ),
+                        }))
+                      }
+                      className="h-7 w-14 rounded border border-[#2E2E2E] bg-[#262626] text-center font-mono-tech text-xs text-[#F5F5F5]"
+                    />
+                  </div>
                 </div>
               </div>
             </div>
@@ -1302,6 +1531,105 @@ export function SettingsPanel({
                   </div>
                 </div>
               </div>
+
+              {/* CSV Tag Taxonomy Mapper (final_tag.csv) */}
+              <div className="rounded-md border border-[#2E2E2E] bg-[#171717] p-3.5 flex flex-col gap-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Tag size={14} className="text-[#F5F5F5]" />
+                    <span className="text-xs font-semibold text-[#F5F5F5]">
+                      100% Verbatim Sheet27 CSV Tag Mapper
+                    </span>
+                    {taxonomyStats?.exists ? (
+                      <StudioBadge
+                        tone="emerald"
+                        label={`${taxonomyStats.clean_tags.toLocaleString()} / ${taxonomyStats.total_rows.toLocaleString()} nguyên văn · ${(taxonomyStats.clean_tags - (taxonomyStats.soft_tags || 0)).toLocaleString()} chủ thể / ${(taxonomyStats.soft_tags || 0).toLocaleString()} mềm`}
+                      />
+                    ) : (
+                      <StudioBadge tone="amber" label="Chưa có file CSV" />
+                    )}
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <input
+                      ref={csvInputRef}
+                      type="file"
+                      accept=".csv,text/csv"
+                      onChange={handleUploadTaxonomyFile}
+                      className="hidden"
+                    />
+                    <button
+                      type="button"
+                      disabled={uploadingCsv}
+                      onClick={() => csvInputRef.current?.click()}
+                      className="inline-flex h-7 items-center gap-1.5 rounded border border-[#383838] bg-[#262626] px-2.5 text-xs font-medium text-[#F5F5F5] hover:border-[#525252] cursor-pointer"
+                    >
+                      <UploadSimple size={12} />
+                      {uploadingCsv ? "Đang nạp…" : "Upload CSV mới"}
+                    </button>
+                  </div>
+                </div>
+
+                {taxonomyStats?.exists && (
+                  <p className="text-[11px] text-[#8A8A8A]">
+                    Giữ nguyên văn 100% ({taxonomyStats.clean_tags.toLocaleString()} / {taxonomyStats.total_rows.toLocaleString()} tag trang gốc, không chỉnh sửa hay xóa typo/biến thể). Khóa chéo chủ thể bằng Domain Gate + Whitelist Tag Mềm.
+                  </p>
+                )}
+
+                {csvUploadNote && (
+                  <p className="text-[11px] text-[#D4D4D4]">{csvUploadNote}</p>
+                )}
+
+                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
+                  <label className="flex items-center justify-between gap-2 rounded border border-[#262626] bg-[#1C1C1C] px-2.5 py-2 text-xs text-[#F5F5F5]">
+                    <span>Auto-map tags</span>
+                    <Switch
+                      checked={form.tag_mapping_enabled ?? true}
+                      onCheckedChange={(v) =>
+                        updateForm((f) => ({ ...f, tag_mapping_enabled: v }))
+                      }
+                    />
+                  </label>
+                  <label className="flex items-center justify-between gap-2 rounded border border-[#262626] bg-[#1C1C1C] px-2.5 py-2 text-xs text-[#F5F5F5]">
+                    <span>Giữ Primary Tag đầu</span>
+                    <Switch
+                      checked={form.tag_mapping_keep_primary ?? true}
+                      onCheckedChange={(v) =>
+                        updateForm((f) => ({ ...f, tag_mapping_keep_primary: v }))
+                      }
+                    />
+                  </label>
+                  <label className="flex items-center justify-between gap-2 rounded border border-[#262626] bg-[#1C1C1C] px-2.5 py-2 text-xs text-[#F5F5F5]">
+                    <span>Hybrid AI rerank</span>
+                    <Switch
+                      checked={form.tag_mapping_ai_rerank ?? true}
+                      onCheckedChange={(v) =>
+                        updateForm((f) => ({ ...f, tag_mapping_ai_rerank: v }))
+                      }
+                    />
+                  </label>
+                  <div className="flex items-center justify-between gap-2 rounded border border-[#262626] bg-[#1C1C1C] px-2.5 py-1.5 text-xs text-[#F5F5F5]">
+                    <span>Max tags/ảnh</span>
+                    <input
+                      type="number"
+                      min={1}
+                      max={10}
+                      value={form.tag_mapping_max_tags ?? 5}
+                      onChange={(e) =>
+                        updateForm((f) => ({
+                          ...f,
+                          tag_mapping_max_tags: clampNum(
+                            Number(e.target.value),
+                            1,
+                            10,
+                            5
+                          ),
+                        }))
+                      }
+                      className="h-7 w-14 rounded border border-[#2E2E2E] bg-[#262626] text-center font-mono-tech text-xs text-[#F5F5F5]"
+                    />
+                  </div>
+                </div>
+              </div>
             </div>
           </div>
 
@@ -1395,7 +1723,7 @@ export function SettingsPanel({
                       Drop reference image on final similarity retry
                     </p>
                     <p className="text-[11px] text-[#737373]">
-                      Off by default so retries never lose surface context (e.g. paper vs skin)
+                      Off by default so retries preserve surface context
                     </p>
                   </div>
                   <Switch
@@ -1534,6 +1862,105 @@ export function SettingsPanel({
                   >
                     Reset studio workspace
                   </StudioButton>
+                </div>
+              </div>
+
+              {/* CSV Tag Taxonomy Mapper (final_tag.csv) */}
+              <div className="rounded-md border border-[#2E2E2E] bg-[#171717] p-3.5 flex flex-col gap-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Tag size={14} className="text-[#F5F5F5]" />
+                    <span className="text-xs font-semibold text-[#F5F5F5]">
+                      100% Verbatim Sheet27 CSV Tag Mapper
+                    </span>
+                    {taxonomyStats?.exists ? (
+                      <StudioBadge
+                        tone="emerald"
+                        label={`${taxonomyStats.clean_tags.toLocaleString()} / ${taxonomyStats.total_rows.toLocaleString()} nguyên văn · ${(taxonomyStats.clean_tags - (taxonomyStats.soft_tags || 0)).toLocaleString()} chủ thể / ${(taxonomyStats.soft_tags || 0).toLocaleString()} mềm`}
+                      />
+                    ) : (
+                      <StudioBadge tone="amber" label="Chưa có file CSV" />
+                    )}
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <input
+                      ref={csvInputRef}
+                      type="file"
+                      accept=".csv,text/csv"
+                      onChange={handleUploadTaxonomyFile}
+                      className="hidden"
+                    />
+                    <button
+                      type="button"
+                      disabled={uploadingCsv}
+                      onClick={() => csvInputRef.current?.click()}
+                      className="inline-flex h-7 items-center gap-1.5 rounded border border-[#383838] bg-[#262626] px-2.5 text-xs font-medium text-[#F5F5F5] hover:border-[#525252] cursor-pointer"
+                    >
+                      <UploadSimple size={12} />
+                      {uploadingCsv ? "Đang nạp…" : "Upload CSV mới"}
+                    </button>
+                  </div>
+                </div>
+
+                {taxonomyStats?.exists && (
+                  <p className="text-[11px] text-[#8A8A8A]">
+                    Giữ nguyên văn 100% ({taxonomyStats.clean_tags.toLocaleString()} / {taxonomyStats.total_rows.toLocaleString()} tag trang gốc, không chỉnh sửa hay xóa typo/biến thể). Khóa chéo chủ thể bằng Domain Gate + Whitelist Tag Mềm.
+                  </p>
+                )}
+
+                {csvUploadNote && (
+                  <p className="text-[11px] text-[#D4D4D4]">{csvUploadNote}</p>
+                )}
+
+                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
+                  <label className="flex items-center justify-between gap-2 rounded border border-[#262626] bg-[#1C1C1C] px-2.5 py-2 text-xs text-[#F5F5F5]">
+                    <span>Auto-map tags</span>
+                    <Switch
+                      checked={form.tag_mapping_enabled ?? true}
+                      onCheckedChange={(v) =>
+                        updateForm((f) => ({ ...f, tag_mapping_enabled: v }))
+                      }
+                    />
+                  </label>
+                  <label className="flex items-center justify-between gap-2 rounded border border-[#262626] bg-[#1C1C1C] px-2.5 py-2 text-xs text-[#F5F5F5]">
+                    <span>Giữ Primary Tag đầu</span>
+                    <Switch
+                      checked={form.tag_mapping_keep_primary ?? true}
+                      onCheckedChange={(v) =>
+                        updateForm((f) => ({ ...f, tag_mapping_keep_primary: v }))
+                      }
+                    />
+                  </label>
+                  <label className="flex items-center justify-between gap-2 rounded border border-[#262626] bg-[#1C1C1C] px-2.5 py-2 text-xs text-[#F5F5F5]">
+                    <span>Hybrid AI rerank</span>
+                    <Switch
+                      checked={form.tag_mapping_ai_rerank ?? true}
+                      onCheckedChange={(v) =>
+                        updateForm((f) => ({ ...f, tag_mapping_ai_rerank: v }))
+                      }
+                    />
+                  </label>
+                  <div className="flex items-center justify-between gap-2 rounded border border-[#262626] bg-[#1C1C1C] px-2.5 py-1.5 text-xs text-[#F5F5F5]">
+                    <span>Max tags/ảnh</span>
+                    <input
+                      type="number"
+                      min={1}
+                      max={10}
+                      value={form.tag_mapping_max_tags ?? 5}
+                      onChange={(e) =>
+                        updateForm((f) => ({
+                          ...f,
+                          tag_mapping_max_tags: clampNum(
+                            Number(e.target.value),
+                            1,
+                            10,
+                            5
+                          ),
+                        }))
+                      }
+                      className="h-7 w-14 rounded border border-[#2E2E2E] bg-[#262626] text-center font-mono-tech text-xs text-[#F5F5F5]"
+                    />
+                  </div>
                 </div>
               </div>
             </div>

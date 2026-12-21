@@ -19,12 +19,9 @@ from config import (
     get_recommended_realism_mode_for_category,
     normalize_aspect_ratio_weights,
     normalize_carrier_override,
-    normalize_cdp_slots,
     normalize_export_image_format,
     normalize_filename_style,
     normalize_metadata_export_mode,
-    normalize_picassy_categories,
-    normalize_prompt_csv_categories,
     normalize_realism_mode,
     normalize_reference_strength,
     normalize_subject_focus,
@@ -78,6 +75,8 @@ SCHEMA: Dict[str, str] = {
             include_prompt_csv INTEGER,
             export_image_format TEXT DEFAULT 'original',
             primary_tag TEXT DEFAULT '',
+            subject_tags_json TEXT DEFAULT '[]',
+            tag_domain TEXT DEFAULT 'auto',
             category TEXT DEFAULT '',
             filename_style TEXT DEFAULT 'picassy_slug',
             preferred_cdp_slot INTEGER DEFAULT 0,
@@ -118,6 +117,7 @@ SCHEMA: Dict[str, str] = {
             description TEXT DEFAULT '',
             alt_text TEXT DEFAULT '',
             hashtags TEXT DEFAULT '',
+            tags TEXT DEFAULT '',
             image_file TEXT DEFAULT '',
             image_path TEXT DEFAULT '',
             sidecar_file TEXT DEFAULT '',
@@ -588,6 +588,7 @@ class DatabaseManager:
         data["caption"] = data.get("caption") or ""
         data["alt_text"] = data.get("alt_text") or ""
         data["hashtags"] = data.get("hashtags") or ""
+        data["tags"] = data.get("tags") or ""
         data["caption_file"] = data.get("caption_file") or ""
         try:
             data["fixed_elements"] = json.loads(data.get("fixed_elements_json") or "{}")
@@ -825,6 +826,7 @@ class DatabaseManager:
             "description",
             "alt_text",
             "hashtags",
+            "tags",
             "image_file",
             "image_path",
             "sidecar_file",
@@ -1061,6 +1063,12 @@ class DatabaseManager:
         )
         raw_pt = (data.get("primary_tag") or "").strip() or (data.get("theme") or "")
         data["primary_tag"] = format_picassy_keyword(raw_pt) or raw_pt
+        try:
+            raw_st = json.loads(data.get("subject_tags_json") or "[]")
+            data["subject_tags"] = [str(x).strip() for x in raw_st if str(x or "").strip()] if isinstance(raw_st, list) else []
+        except Exception:
+            data["subject_tags"] = []
+        data["tag_domain"] = str(data.get("tag_domain") or "auto").strip() or "auto"
         data["category"] = (data.get("category") or "").strip()
         data["filename_style"] = normalize_filename_style(
             data.get("filename_style"), default="picassy_slug"
@@ -1163,6 +1171,8 @@ class DatabaseManager:
         include_prompt_csv: Optional[bool] = None,
         export_image_format: str = "original",
         primary_tag: str = "",
+        subject_tags: Optional[List[str]] = None,
+        tag_domain: str = "auto",
         category: str = "",
         filename_style: str = "picassy_slug",
         preferred_cdp_slot: int = 0,
@@ -1212,6 +1222,9 @@ class DatabaseManager:
         clean_focus_weights = normalize_subject_focus_weights(subject_focus_weights)
         clean_ratio_weights = normalize_aspect_ratio_weights(aspect_ratio_weights)
 
+        clean_subject_tags = [str(x).strip() for x in (subject_tags or []) if str(x or "").strip()]
+        clean_tag_domain = str(tag_domain or "auto").strip() or "auto"
+
         now = now_iso()
         with self._conn() as conn:
             cur = conn.execute(
@@ -1221,13 +1234,13 @@ class DatabaseManager:
                     subject_focus, subject_focus_weights_json, run_mode,
                     target_count, batch_size, session_cap, cycle_references,
                     aspect_ratio, aspect_ratio_weights_json, metadata_language, metadata_export_mode, include_prompt_csv,
-                    export_image_format, primary_tag, category, filename_style,
+                    export_image_format, primary_tag, subject_tags_json, tag_domain, category, filename_style,
                     preferred_cdp_slot, active_cdp_slot,
                     caption_prompt, use_ai_caption_prompt, optimize_prompt_english,
                     model, export_dir, preset_id, fixed_elements_json,
                     variation_axes_json, reference_ids_json, status,
                     current_step, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     clean_theme,
@@ -1251,6 +1264,8 @@ class DatabaseManager:
                     1 if clean_inc_prompt else 0,
                     clean_image_format,
                     clean_primary_tag,
+                    json.dumps(clean_subject_tags, ensure_ascii=False),
+                    clean_tag_domain,
                     clean_category,
                     clean_filename_style,
                     clean_pref_slot,
@@ -1407,6 +1422,7 @@ class DatabaseManager:
             "metadata_export_mode",
             "export_image_format",
             "primary_tag",
+            "tag_domain",
             "category",
             "filename_style",
             "preferred_cdp_slot",
@@ -1482,6 +1498,11 @@ class DatabaseManager:
             updates["variation_axes_json"] = json.dumps(fields["variation_axes"], ensure_ascii=False)
         if "reference_ids" in fields and fields["reference_ids"] is not None:
             updates["reference_ids_json"] = json.dumps(fields["reference_ids"])
+        if "subject_tags" in fields and fields["subject_tags"] is not None:
+            clean_st = [str(x).strip() for x in fields["subject_tags"] if str(x or "").strip()]
+            updates["subject_tags_json"] = json.dumps(clean_st, ensure_ascii=False)
+        if "tag_domain" in updates:
+            updates["tag_domain"] = str(updates["tag_domain"] or "auto").strip() or "auto"
 
         cols = ", ".join(f"{k} = ?" for k in updates)
         with self._conn() as conn:

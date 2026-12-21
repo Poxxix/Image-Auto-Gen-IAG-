@@ -14,7 +14,6 @@ from config import (
     normalize_metadata_export_mode,
     normalize_realism_mode,
     normalize_reference_strength,
-    split_api_keys,
 )
 from database.db_manager import db, now_iso
 from modules.app_logging import logger
@@ -32,6 +31,7 @@ from modules.image_providers import (
     list_cdp_slots_status,
 )
 from modules.metadata_writer import write_batch_job_metadata, write_generation_metadata
+from modules.tag_mapper import build_vision_tag_vocabulary
 from modules.prompt_planner import (
     compose_prompt_from_axes,
     mutate_generation_variation,
@@ -419,6 +419,7 @@ class JobRunner:
                 description=meta["description"],
                 alt_text=meta.get("alt_text") or "",
                 hashtags=meta.get("hashtags") or "",
+                tags=meta.get("tags") or "",
                 status="completed",
                 error="",
                 completed_at=gen.get("completed_at") or now_iso(),
@@ -479,6 +480,7 @@ class JobRunner:
                     description=meta["description"],
                     alt_text=meta.get("alt_text") or "",
                     hashtags=meta.get("hashtags") or "",
+                    tags=meta.get("tags") or "",
                     status="completed",
                     error="",
                     completed_at=gen.get("completed_at") or now_iso(),
@@ -821,16 +823,9 @@ class JobRunner:
         )
         use_browser_turn_pref = bool(job.get("use_ai_caption_prompt", True))
         metadata_provider = str(settings.get("metadata_provider") or "auto").strip().lower()
-        has_meta_api_key = bool(
-            split_api_keys(settings.get("metadata_api_key"))
-            or split_api_keys(settings.get("gemini_api_key"))
-            or split_api_keys(settings.get("openai_api_key"))
-            or str(settings.get("metadata_api_base_url") or "").strip()
-        )
         enable_muse_vision_seo = (
             model_id == "chrome-cdp/muse"
             and metadata_provider == "auto"
-            and not has_meta_api_key
         )
         metadata_req: Optional[Dict[str, Any]] = None
         if (
@@ -850,6 +845,16 @@ class JobRunner:
                     recent_examples.append(
                         {"title": st_title, "description": st_desc, "alt_text": st_alt}
                     )
+            vision_tag_vocab: Optional[Dict[str, Any]] = None
+            if bool(settings.get("tag_mapping_enabled", True)) and bool(
+                settings.get("tag_mapping_ai_rerank", True)
+            ):
+                vision_tag_vocab = build_vision_tag_vocabulary(
+                    job,
+                    {**gen, "prompt_final": active_prompt},
+                    max_tags=int(settings.get("tag_mapping_max_tags") or 5),
+                    keep_primary=bool(settings.get("tag_mapping_keep_primary", True)),
+                )
             metadata_req = {
                 "theme": job["theme"],
                 "prompt_final": active_prompt,
@@ -864,7 +869,9 @@ class JobRunner:
                 "include_visual_context": True,
                 "recent_examples": recent_examples[-8:],
                 "vision_in_thread": model_id == "chrome-cdp/muse",
-                "timeout_sec": 20.0 if model_id == "chrome-cdp/muse" else 18.0,
+                "tag_candidates": None,
+                "vision_tag_vocab": vision_tag_vocab,
+                "timeout_sec": 24.0 if model_id == "chrome-cdp/muse" else 18.0,
             }
 
         eff_realism_mode = normalize_realism_mode(
@@ -1212,6 +1219,7 @@ class JobRunner:
                 description=meta["description"],
                 alt_text=meta.get("alt_text") or "",
                 hashtags=meta.get("hashtags") or "",
+                tags=meta.get("tags") or "",
                 status="completed",
                 error="",
                 completed_at=now_iso(),

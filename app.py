@@ -12,7 +12,6 @@ import subprocess
 import sys
 import time
 import webbrowser
-from threading import Timer
 
 import uvicorn
 

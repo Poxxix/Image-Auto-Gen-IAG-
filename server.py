@@ -6,7 +6,7 @@ from typing import Any, Dict, List, Optional
 
 from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, Response
 from pydantic import BaseModel, Field
 from starlette.background import BackgroundTask
 
@@ -95,11 +95,18 @@ from modules.reference_sources import (
     discover_pinterest_references,
     save_uploaded_reference,
 )
+from modules.tag_mapper import (
+    TAG_DOMAIN_OPTIONS,
+    VALID_TAG_DOMAINS,
+    get_tag_taxonomy_stats,
+    map_tags_for_generation,
+    save_uploaded_tag_taxonomy_csv,
+    search_taxonomy_tags,
+)
 from modules.reference_sources.image_utils import inspect_image_bytes
 from modules.watermark_remover import (
     inpaint_image_bytes,
     remove_gemini_watermark_bytes,
-    remove_watermark_for_generation,
     remove_watermarks_for_job,
     replace_generation_image_on_disk,
     trim_image_edges_bytes,
@@ -171,9 +178,9 @@ class CreateJobRequest(BaseModel):
     subject_focus: str = "balanced"              # balanced | hero_spotlight | detail_flatlay | weighted_mix
     subject_focus_weights: Optional[Dict[str, Any]] = None
     run_mode: str = "fixed"                      # fixed | continuous
-    target_count: int = Field(default=6, ge=1, le=1000)
-    batch_size: int = Field(default=4, ge=1, le=50)
-    session_cap: int = Field(default=20, ge=1, le=1000)
+    target_count: int = Field(default=6, ge=1)
+    batch_size: int = Field(default=4, ge=1)
+    session_cap: int = Field(default=20, ge=1)
     cycle_references: bool = True
     aspect_ratio: str = "1:1"
     aspect_ratio_weights: Optional[Dict[str, Any]] = None
@@ -182,6 +189,8 @@ class CreateJobRequest(BaseModel):
     include_prompt_csv: Optional[bool] = None    # None = auto (ON for 'AI Prompts', OFF otherwise)
     export_image_format: Optional[str] = None    # original | png | jpg | webp
     primary_tag: Optional[str] = None
+    subject_tags: List[str] = Field(default_factory=list)
+    tag_domain: str = "auto"
     category: Optional[str] = None
     filename_style: Optional[str] = None         # picassy_slug | studio_seq
     preferred_cdp_slot: int = Field(default=0, ge=0, le=MAX_CDP_SLOTS)
@@ -218,6 +227,8 @@ class UpdateJobRequest(BaseModel):
     include_prompt_csv: Optional[bool] = None
     export_image_format: Optional[str] = None
     primary_tag: Optional[str] = None
+    subject_tags: Optional[List[str]] = None
+    tag_domain: Optional[str] = None
     category: Optional[str] = None
     filename_style: Optional[str] = None
     preferred_cdp_slot: Optional[int] = None
@@ -250,6 +261,7 @@ class UpdateGenerationRequest(BaseModel):
     description: Optional[str] = None
     alt_text: Optional[str] = None
     hashtags: Optional[str] = None
+    tags: Optional[str] = None
     variation_axes: Optional[Dict[str, Any]] = None
     fixed_elements: Optional[Dict[str, Any]] = None
     aspect_ratio: Optional[str] = None
@@ -308,7 +320,7 @@ class SamplePromptRequest(BaseModel):
     theme: str = ""
     base_prompt: str = ""
     template_kind: str = "adaptive"
-    target_count: int = Field(default=20, ge=1, le=1000)
+    target_count: int = Field(default=20, ge=1)
     metadata_language: str = "English"
     category: str = ""
     realism_mode: str = "real_world"
@@ -483,7 +495,7 @@ def api_import_axes(req: ImportAxesRequest) -> Dict[str, Any]:
     enabled = va.get("enabled_axes") or {}
     active_counts = {
         k: len(va.get(k) or [])
-        for k in ("camera_angles", "compositions", "lighting", "atmospheres", "custom_axis")
+        for k in ("camera_angles", "compositions", "lighting", "atmospheres", "color_palettes", "surface_mediums", "custom_axis", "custom_axis_2")
         if enabled.get(k, True) and len(va.get(k) or []) > 0
     }
     db.log_activity(
@@ -819,6 +831,10 @@ def api_create_job(req: CreateJobRequest) -> Dict[str, Any]:
         )
     )
 
+    clean_subject_tags = [str(x).strip() for x in (req.subject_tags or []) if str(x or "").strip()]
+    raw_td = str(req.tag_domain or "auto").strip().lower()
+    clean_tag_domain = raw_td if raw_td in VALID_TAG_DOMAINS else "auto"
+
     job = db.create_job(
         theme=req.theme,
         base_prompt=req.base_prompt,
@@ -840,6 +856,8 @@ def api_create_job(req: CreateJobRequest) -> Dict[str, Any]:
         include_prompt_csv=clean_inc_prompt,
         export_image_format=image_format,
         primary_tag=clean_primary_tag,
+        subject_tags=clean_subject_tags,
+        tag_domain=clean_tag_domain,
         category=clean_category,
         filename_style=fname_style,
         preferred_cdp_slot=req.preferred_cdp_slot,
@@ -897,6 +915,10 @@ def api_update_job(job_id: int, req: UpdateJobRequest) -> Dict[str, Any]:
         updates["theme"] = clean_t
         if not has_saved_images and "primary_tag" not in updates:
             updates["slug"] = slugify_theme(clean_t)
+
+    if "tag_domain" in updates:
+        td_val = str(updates["tag_domain"] or "auto").strip().lower()
+        updates["tag_domain"] = td_val if td_val in VALID_TAG_DOMAINS else "auto"
 
     if "primary_tag" in updates:
         raw_pt_up = str(updates["primary_tag"]).strip()
@@ -1153,6 +1175,7 @@ def api_update_job(job_id: int, req: UpdateJobRequest) -> Dict[str, Any]:
         job_va = updated.get("variation_axes") or {}
         job_enabled = job_va.get("enabled_axes") or {}
         custom_label = str(job_va.get("custom_axis_label") or "Custom Variation")
+        custom_label_2 = str(job_va.get("custom_axis_2_label") or "Secondary Variation")
         ref_str = str(updated.get("reference_strength") or "balanced")
         car_ov = str(updated.get("carrier_override") or "auto")
         job_cat = str(updated.get("category") or "")
@@ -1224,6 +1247,8 @@ def api_update_job(job_id: int, req: UpdateJobRequest) -> Dict[str, Any]:
                 else str(gen.get("aspect_ratio") or job_ar)
             )
             turn_axes["aspect_ratio"] = shot_ratio
+            if custom_label_2 and "custom_axis_2" in turn_axes:
+                turn_axes["custom_axis_2_label"] = custom_label_2
 
             new_prompt = compose_prompt_from_axes(
                 theme=updated["theme"],
@@ -1238,6 +1263,7 @@ def api_update_job(job_id: int, req: UpdateJobRequest) -> Dict[str, Any]:
                 variation_number=int(gen["index_num"]),
                 enabled_axes=turn_enabled,
                 custom_axis_label=turn_label,
+                custom_axis_2_label=custom_label_2,
                 category=job_cat,
                 realism_mode=job_rm,
                 subject_focus=target_tier,
@@ -1271,6 +1297,7 @@ def api_update_job(job_id: int, req: UpdateJobRequest) -> Dict[str, Any]:
                             description=meta["description"],
                             alt_text=meta.get("alt_text") or "",
                             hashtags="",
+                            tags=meta.get("tags") or "",
                         )
                         needs_refresh = True
                     except Exception:
@@ -1280,6 +1307,105 @@ def api_update_job(job_id: int, req: UpdateJobRequest) -> Dict[str, Any]:
 
     sync_job_manifest(job_id, job=updated)
     return {"job": db.get_job(job_id)}
+
+
+class MapJobTagsRequest(BaseModel):
+    overwrite_existing: bool = True
+    max_tags: Optional[int] = Field(default=None, ge=1, le=10)
+    keep_primary: Optional[bool] = None
+
+
+@app.get("/api/tags/taxonomy")
+def api_get_tag_taxonomy() -> Dict[str, Any]:
+    s = db.get_settings(include_secrets=False)
+    return {
+        "taxonomy": get_tag_taxonomy_stats(),
+        "domains": TAG_DOMAIN_OPTIONS,
+        "settings": {
+            "tag_mapping_enabled": bool(s.get("tag_mapping_enabled", True)),
+            "tag_mapping_max_tags": int(s.get("tag_mapping_max_tags") or 5),
+            "tag_mapping_keep_primary": bool(s.get("tag_mapping_keep_primary", True)),
+            "tag_mapping_ai_rerank": bool(s.get("tag_mapping_ai_rerank", True)),
+        },
+    }
+
+
+@app.get("/api/tags/search")
+def api_search_taxonomy_tags(
+    q: str = Query(default=""),
+    domain: str = Query(default="all"),
+    kind: str = Query(default="all"),
+    limit: int = Query(default=20, ge=1, le=60),
+) -> Dict[str, Any]:
+    return {
+        "tags": search_taxonomy_tags(
+            query=q,
+            domain=domain,
+            kind=kind,
+            limit=limit,
+        ),
+        "domains": TAG_DOMAIN_OPTIONS,
+    }
+
+
+@app.post("/api/tags/taxonomy/upload")
+async def api_upload_tag_taxonomy(file: UploadFile = File(...)) -> Dict[str, Any]:
+    raw_bytes = await file.read()
+    try:
+        stats = save_uploaded_tag_taxonomy_csv(raw_bytes)
+    except ValueError as verr:
+        raise HTTPException(status_code=400, detail=str(verr))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to save tag taxonomy CSV: {exc}")
+    db.log_activity(
+        f"Uploaded tag taxonomy CSV '{file.filename}': {stats['clean_tags']} usable tags ({stats['filtered_noise']} noise filtered).",
+        stage="SETTINGS",
+    )
+    return {"taxonomy": stats}
+
+
+@app.post("/api/jobs/{job_id}/map-tags")
+def api_map_job_tags(
+    job_id: int,
+    req: Optional[MapJobTagsRequest] = None,
+) -> Dict[str, Any]:
+    job = db.get_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail=f"Job #{job_id} not found.")
+    eff_req = req or MapJobTagsRequest()
+    settings = db.get_settings(include_secrets=False)
+    eff_max = int(eff_req.max_tags or settings.get("tag_mapping_max_tags") or 5)
+    eff_keep = (
+        bool(eff_req.keep_primary)
+        if eff_req.keep_primary is not None
+        else bool(settings.get("tag_mapping_keep_primary", True))
+    )
+
+    mapped_count = 0
+    sample: List[Dict[str, Any]] = []
+    for gen in job.get("generations") or []:
+        existing_tags = str(gen.get("tags") or "").strip()
+        if existing_tags and not eff_req.overwrite_existing:
+            continue
+        mapped = map_tags_for_generation(
+            job,
+            gen,
+            settings=settings,
+            max_tags=eff_max,
+            keep_primary=eff_keep,
+        )
+        if mapped:
+            db.update_generation(int(gen["id"]), tags=mapped)
+            mapped_count += 1
+            if len(sample) < 6:
+                sample.append({"index_num": int(gen["index_num"]), "tags": mapped})
+
+    sync_job_manifest(job_id, rewrite_all_sidecars=False)
+    return {
+        "job": db.get_job(job_id),
+        "mapped_count": mapped_count,
+        "sample": sample,
+    }
 
 
 @app.post("/api/jobs/{job_id}/metadata/regenerate")
@@ -1550,6 +1676,8 @@ def api_update_generation(gen_id: int, req: UpdateGenerationRequest) -> Dict[str
         updates["alt_text"] = req.alt_text.strip()
     if req.hashtags is not None:
         updates["hashtags"] = req.hashtags.strip()
+    if req.tags is not None:
+        updates["tags"] = " ".join(req.tags.split()).strip(" ,;")
     if req.fixed_elements is not None:
         updates["fixed_elements"] = req.fixed_elements
     if req.variation_axes is not None:
@@ -1599,6 +1727,7 @@ def api_update_generation(gen_id: int, req: UpdateGenerationRequest) -> Dict[str
             variation_number=int(gen["index_num"]),
             enabled_axes=job_va.get("enabled_axes"),
             custom_axis_label=str(turn_axes.get("custom_axis_label") or job_va.get("custom_axis_label") or "Custom Variation"),
+            custom_axis_2_label=str(turn_axes.get("custom_axis_2_label") or job_va.get("custom_axis_2_label") or "Secondary Variation"),
             category=str(job.get("category") or ""),
             realism_mode=job.get("realism_mode"),
             subject_focus=str(
@@ -2011,6 +2140,18 @@ def api_update_settings(updates: Dict[str, Any]) -> Dict[str, Any]:
 
     if "cdp_slots" in updates:
         updates["cdp_slots"] = normalize_cdp_slots(updates["cdp_slots"])
+
+    if "tag_mapping_enabled" in updates:
+        updates["tag_mapping_enabled"] = bool(updates["tag_mapping_enabled"])
+    if "tag_mapping_keep_primary" in updates:
+        updates["tag_mapping_keep_primary"] = bool(updates["tag_mapping_keep_primary"])
+    if "tag_mapping_ai_rerank" in updates:
+        updates["tag_mapping_ai_rerank"] = bool(updates["tag_mapping_ai_rerank"])
+    if "tag_mapping_max_tags" in updates:
+        try:
+            updates["tag_mapping_max_tags"] = max(1, min(10, int(updates["tag_mapping_max_tags"])))
+        except Exception:
+            updates["tag_mapping_max_tags"] = 5
 
     if "export_root_dir" in updates and updates["export_root_dir"]:
         raw_dir = str(updates["export_root_dir"]).strip()

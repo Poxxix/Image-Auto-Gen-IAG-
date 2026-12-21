@@ -373,6 +373,7 @@ def build_generation_csv_row(
         _clean_slug_tokens_in_copy(generation.get("alt_text") or "", raw_theme, prose_tag)[:125].strip()
     )
     category = _sanitize_single_line(job.get("category"))
+    row_tags = _sanitize_single_line(generation.get("tags")) or clean_tag
     peak_flag = "TRUE" if bool(generation.get("is_peak")) else "FALSE"
 
     inc = should_job_include_prompt_csv(job) if include_prompt is None else bool(include_prompt)
@@ -382,7 +383,7 @@ def build_generation_csv_row(
         desc,
         alt_text,
         category,
-        clean_tag,
+        row_tags,
         peak_flag,
     ]
     if inc:

@@ -12,7 +12,6 @@ import threading
 import time
 from typing import Any, Callable, Dict, List, Optional
 from urllib.parse import parse_qs, urlparse, urlunparse
-import numpy as np
 from PIL import Image
 import requests
 
@@ -2747,6 +2746,37 @@ class _CdpNetworkTracker:
             "last_net_event_ts": self.last_net_event_ts,
         }
 
+    def extract_candidate_bytes(
+        self,
+        *,
+        context: Any,
+        page: Any,
+        src: str,
+        ref_dhash: Optional[str],
+        log_fn: Callable[[str], None],
+        ref_info: Optional[Dict[str, Any]] = None,
+        check_ref_similarity: bool = True,
+        reference_strength: str = "balanced",
+        soft_similarity_accept: bool = False,
+    ) -> Optional[Dict[str, Any]]:
+        return _extract_raw_bytes_via_cdp(
+            context=context,
+            page=page,
+            src=src,
+            ref_dhash=ref_dhash,
+            response_cache=self.response_cache,
+            response_objects=self.response_objects,
+            log_fn=log_fn,
+            ref_info=ref_info,
+            check_ref_similarity=check_ref_similarity,
+            reference_strength=reference_strength,
+            soft_similarity_accept=soft_similarity_accept,
+        )
+
+    def clear_caches(self) -> None:
+        self.response_objects.clear()
+        self.response_cache.clear()
+
 
 def _evaluate_cdp_turn_signals(
     engine: str,
@@ -2899,10 +2929,12 @@ def _collect_metadata_on_open_page(
     include_visual_context: bool = False,
     recent_examples: Optional[List[Dict[str, str]]] = None,
     vision_in_thread: bool = False,
+    tag_candidates: Optional[List[str]] = None,
+    vision_tag_vocab: Optional[Dict[str, Any]] = None,
     timeout_sec: float = 18.0,
     should_abort: Optional[Callable[[], bool]] = None,
     heartbeat_fn: Optional[Callable[[], None]] = None,
-) -> Optional[Dict[str, str]]:
+) -> Optional[Dict[str, Any]]:
     """
     Shared Turn-2 caption/title/description collector operating on an ALREADY OPEN engine `page`
     (eliminating redundant CDP reconnects and Playwright subprocess spawns per shot).
@@ -2933,6 +2965,8 @@ def _collect_metadata_on_open_page(
             include_visual_context=include_visual_context,
             recent_examples=recent_examples,
             vision_in_thread=vision_in_thread,
+            tag_candidates=tag_candidates,
+            vision_tag_vocab=vision_tag_vocab,
         )
         _send_chat_message(page, prompt)
         if heartbeat_fn:
@@ -2985,6 +3019,14 @@ def _collect_metadata_on_open_page(
                     allow_freeform=(not streaming or stable_text_ticks >= 2),
                 )
                 if parsed:
+                    if (
+                        streaming
+                        and (vision_tag_vocab or tag_candidates)
+                        and not parsed.get("ai_tags")
+                        and elapsed < timeout_sec - 4.0
+                        and stable_text_ticks < 2
+                    ):
+                        continue
                     return parsed
     except Exception as exc:
         logger.warning("In-session CDP metadata turn fell back cleanly: %s", exc)
@@ -3253,13 +3295,11 @@ def generate_image_via_cdp(
                     for cand in reversed(new_imgs):
                         cand_src = cand.get("src") or ""
                         try:
-                            extracted = _extract_raw_bytes_via_cdp(
+                            extracted = tracker.extract_candidate_bytes(
                                 context=context,
                                 page=page,
                                 src=cand_src,
                                 ref_dhash=ref_dhash,
-                                response_cache=tracker.response_cache,
-                                response_objects=tracker.response_objects,
                                 log_fn=_log,
                                 ref_info=ref_info,
                                 check_ref_similarity=check_ref_similarity,
@@ -3305,12 +3345,18 @@ def generate_image_via_cdp(
                                     vision_in_thread=bool(
                                         metadata_request.get("vision_in_thread", engine == "muse")
                                     ),
+                                    tag_candidates=metadata_request.get("tag_candidates"),
+                                    vision_tag_vocab=metadata_request.get("vision_tag_vocab"),
                                     timeout_sec=float(metadata_request.get("timeout_sec") or 18.0),
                                     should_abort=should_abort,
                                     heartbeat_fn=_hb,
                                 )
                                 if inline_meta:
                                     extracted["inline_meta"] = inline_meta
+                                    n_ai_tags = len(inline_meta.get("ai_tags") or [])
+                                    _log(
+                                        f"Collected Turn-2 Vision metadata (#{idx_num:03d}, {n_ai_tags} tags picked)."
+                                    )
                             return extracted
 
                         nat_w = int(cand.get("naturalWidth") or 0)
@@ -3414,6 +3460,5 @@ def generate_image_via_cdp(
             )
         finally:
             tracker.detach(page)
-            tracker.response_objects.clear()
-            tracker.response_cache.clear()
+            tracker.clear_caches()
             _purge_cdp_download_quarantine()
