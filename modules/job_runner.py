@@ -32,7 +32,7 @@ from modules.image_providers import (
 )
 from modules.metadata_writer import write_batch_job_metadata, write_generation_metadata
 from modules.reverse_prompt import reverse_prompt_single_turn
-from modules.tag_mapper import build_vision_tag_vocabulary
+from modules.tag_mapper import build_vision_tag_vocabulary, should_job_auto_map_tags
 from modules.prompt_planner import (
     compose_prompt_from_axes,
     mutate_generation_variation,
@@ -904,7 +904,7 @@ class JobRunner:
                         {"title": st_title, "description": st_desc, "alt_text": st_alt}
                     )
             vision_tag_vocab: Optional[Dict[str, Any]] = None
-            if bool(settings.get("tag_mapping_enabled", True)) and bool(
+            if should_job_auto_map_tags(job, settings) and bool(
                 settings.get("tag_mapping_ai_rerank", True)
             ):
                 vision_tag_vocab = build_vision_tag_vocabulary(

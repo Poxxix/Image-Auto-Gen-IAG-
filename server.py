@@ -109,6 +109,7 @@ from modules.tag_mapper import (
     map_tags_for_generation,
     save_uploaded_tag_taxonomy_csv,
     search_taxonomy_tags,
+    should_job_auto_map_tags,
 )
 from modules.reference_sources.image_utils import inspect_image_bytes
 from modules.watermark_remover import (
@@ -198,6 +199,7 @@ class CreateJobRequest(BaseModel):
     primary_tag: Optional[str] = None
     subject_tags: List[str] = Field(default_factory=list)
     tag_domain: str = "auto"
+    auto_map_tags: Optional[bool] = None
     reverse_prompt_config: Optional[Dict[str, Any]] = None
     category: Optional[str] = None
     filename_style: Optional[str] = None         # picassy_slug | studio_seq
@@ -237,6 +239,7 @@ class UpdateJobRequest(BaseModel):
     primary_tag: Optional[str] = None
     subject_tags: Optional[List[str]] = None
     tag_domain: Optional[str] = None
+    auto_map_tags: Optional[bool] = None
     reverse_prompt_config: Optional[Dict[str, Any]] = None
     category: Optional[str] = None
     filename_style: Optional[str] = None
@@ -850,6 +853,11 @@ def api_create_job(req: CreateJobRequest) -> Dict[str, Any]:
     clean_subject_tags = [str(x).strip() for x in (req.subject_tags or []) if str(x or "").strip()]
     raw_td = str(req.tag_domain or "auto").strip().lower()
     clean_tag_domain = raw_td if raw_td in VALID_TAG_DOMAINS else "auto"
+    clean_auto_map_tags = (
+        bool(req.auto_map_tags)
+        if req.auto_map_tags is not None
+        else bool(settings_snapshot.get("tag_mapping_enabled", True))
+    )
     clean_rev_cfg = (
         normalize_reverse_prompt_config(req.reverse_prompt_config)
         if req.reverse_prompt_config is not None or req.reference_mode == "ref_to_prompt"
@@ -879,6 +887,7 @@ def api_create_job(req: CreateJobRequest) -> Dict[str, Any]:
         primary_tag=clean_primary_tag,
         subject_tags=clean_subject_tags,
         tag_domain=clean_tag_domain,
+        auto_map_tags=clean_auto_map_tags,
         reverse_prompt_config=clean_rev_cfg,
         category=clean_category,
         filename_style=fname_style,
@@ -1431,6 +1440,7 @@ def api_map_job_tags(
     return {
         "job": db.get_job(job_id),
         "mapped_count": mapped_count,
+        "auto_map_tags": should_job_auto_map_tags(job, settings),
         "sample": sample,
     }
 

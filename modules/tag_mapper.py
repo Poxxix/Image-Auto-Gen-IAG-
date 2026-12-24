@@ -1640,6 +1640,33 @@ def select_and_format_mapped_tags(
     return ", ".join(chosen)
 
 
+def should_job_auto_map_tags(
+    job: Optional[Dict[str, Any]],
+    settings: Optional[Dict[str, Any]] = None,
+) -> bool:
+    """Returns per-job `auto_map_tags` flag, falling back to global `tag_mapping_enabled`."""
+    if isinstance(job, dict) and job.get("auto_map_tags") is not None:
+        return bool(job["auto_map_tags"])
+    eff_s = settings if settings is not None else DEFAULT_SETTINGS
+    return bool(eff_s.get("tag_mapping_enabled", True))
+
+
+def format_primary_tag_only(
+    job: Optional[Dict[str, Any]],
+    *,
+    csv_path: Path = TAG_TAXONOMY_CSV_PATH,
+) -> str:
+    """Returns the single Primary Tag (exact verbatim CSV casing if present, else Title Case)."""
+    if not isinstance(job, dict):
+        return ""
+    raw_pt = _strip_edge_artifacts(job.get("primary_tag") or job.get("theme") or "")
+    if not raw_pt:
+        return ""
+    idx = _load_taxonomy_index(csv_path)
+    exact_csv_pt = (idx.get("canonical_by_lower") or {}).get(raw_pt.lower())
+    return exact_csv_pt or format_picassy_keyword(raw_pt) or raw_pt
+
+
 def map_tags_for_generation(
     job: Dict[str, Any],
     generation: Dict[str, Any],
@@ -1652,6 +1679,8 @@ def map_tags_for_generation(
 ) -> str:
     """High-level helper computing the final 100% Verbatim Sheet27 CSV `tags` cell for a shot."""
     eff_s = settings if settings is not None else DEFAULT_SETTINGS
+    if not should_job_auto_map_tags(job, eff_s):
+        return format_primary_tag_only(job, csv_path=csv_path)
     eff_max = int(max_tags if max_tags is not None else (eff_s.get("tag_mapping_max_tags") or 5))
     eff_keep = bool(keep_primary if keep_primary is not None else eff_s.get("tag_mapping_keep_primary", True))
     (

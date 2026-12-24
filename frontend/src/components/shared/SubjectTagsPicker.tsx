@@ -11,6 +11,7 @@ const DOMAIN_BADGE_LABELS: Record<string, string> = {
   living_room: "Living Room",
   tattoo: "Tattoo",
   fashion: "Fashion",
+  portrait_model: "Portrait/Model",
   car_vehicle: "Car",
   art_drawing: "Art",
   flower: "Flower",

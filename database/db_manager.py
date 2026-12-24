@@ -77,6 +77,7 @@ SCHEMA: Dict[str, str] = {
             primary_tag TEXT DEFAULT '',
             subject_tags_json TEXT DEFAULT '[]',
             tag_domain TEXT DEFAULT 'auto',
+            auto_map_tags INTEGER,
             reverse_prompt_config_json TEXT DEFAULT '{}',
             category TEXT DEFAULT '',
             filename_style TEXT DEFAULT 'picassy_slug',
@@ -1097,6 +1098,12 @@ class DatabaseManager:
         except Exception:
             data["subject_tags"] = []
         data["tag_domain"] = str(data.get("tag_domain") or "auto").strip() or "auto"
+        raw_auto_map = data.get("auto_map_tags")
+        if raw_auto_map is None:
+            cur_settings = self.get_settings(include_secrets=False)
+            data["auto_map_tags"] = bool(cur_settings.get("tag_mapping_enabled", True))
+        else:
+            data["auto_map_tags"] = bool(int(raw_auto_map))
         try:
             raw_rpc = json.loads(data.get("reverse_prompt_config_json") or "{}")
             data["reverse_prompt_config"] = raw_rpc if isinstance(raw_rpc, dict) else {}
@@ -1206,6 +1213,7 @@ class DatabaseManager:
         primary_tag: str = "",
         subject_tags: Optional[List[str]] = None,
         tag_domain: str = "auto",
+        auto_map_tags: Optional[bool] = None,
         reverse_prompt_config: Optional[Dict[str, Any]] = None,
         category: str = "",
         filename_style: str = "picassy_slug",
@@ -1258,6 +1266,11 @@ class DatabaseManager:
 
         clean_subject_tags = [str(x).strip() for x in (subject_tags or []) if str(x or "").strip()]
         clean_tag_domain = str(tag_domain or "auto").strip() or "auto"
+        if auto_map_tags is None:
+            cur_s_am = self.get_settings(include_secrets=False)
+            clean_auto_map = bool(cur_s_am.get("tag_mapping_enabled", True))
+        else:
+            clean_auto_map = bool(auto_map_tags)
 
         now = now_iso()
         with self._conn() as conn:
@@ -1268,13 +1281,13 @@ class DatabaseManager:
                     subject_focus, subject_focus_weights_json, run_mode,
                     target_count, batch_size, session_cap, cycle_references,
                     aspect_ratio, aspect_ratio_weights_json, metadata_language, metadata_export_mode, include_prompt_csv,
-                    export_image_format, primary_tag, subject_tags_json, tag_domain, reverse_prompt_config_json, category, filename_style,
+                    export_image_format, primary_tag, subject_tags_json, tag_domain, auto_map_tags, reverse_prompt_config_json, category, filename_style,
                     preferred_cdp_slot, active_cdp_slot,
                     caption_prompt, use_ai_caption_prompt, optimize_prompt_english,
                     model, export_dir, preset_id, fixed_elements_json,
                     variation_axes_json, reference_ids_json, status,
                     current_step, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     clean_theme,
@@ -1300,6 +1313,7 @@ class DatabaseManager:
                     clean_primary_tag,
                     json.dumps(clean_subject_tags, ensure_ascii=False),
                     clean_tag_domain,
+                    1 if clean_auto_map else 0,
                     json.dumps(reverse_prompt_config or {}, ensure_ascii=False),
                     clean_category,
                     clean_filename_style,
@@ -1538,6 +1552,8 @@ class DatabaseManager:
             updates["subject_tags_json"] = json.dumps(clean_st, ensure_ascii=False)
         if "tag_domain" in updates:
             updates["tag_domain"] = str(updates["tag_domain"] or "auto").strip() or "auto"
+        if "auto_map_tags" in fields and fields["auto_map_tags"] is not None:
+            updates["auto_map_tags"] = 1 if fields["auto_map_tags"] else 0
         if "reverse_prompt_config" in fields and fields["reverse_prompt_config"] is not None:
             updates["reverse_prompt_config_json"] = json.dumps(
                 fields["reverse_prompt_config"], ensure_ascii=False

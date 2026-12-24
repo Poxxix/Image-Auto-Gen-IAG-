@@ -20,6 +20,7 @@ import {
 } from "@phosphor-icons/react"
 import { ReviewDeckModal } from "@/components/studio/ReviewDeckModal"
 import { SubjectTagsPicker } from "@/components/shared/SubjectTagsPicker"
+import { Switch } from "@/components/ui/switch"
 import {
   StudioPanel,
   StudioButton,
@@ -146,6 +147,7 @@ export function GalleryScreen({
   const [primaryTagDraft, setPrimaryTagDraft] = React.useState("")
   const [subjectTagsDraft, setSubjectTagsDraft] = React.useState<string[]>([])
   const [tagDomainDraft, setTagDomainDraft] = React.useState<string>("auto")
+  const [autoMapTagsDraft, setAutoMapTagsDraft] = React.useState<boolean>(true)
   const [categoryDraft, setCategoryDraft] = React.useState("")
   const [captionPromptDraft, setCaptionPromptDraft] = React.useState("")
   const [savingJobConfig, setSavingJobConfig] = React.useState(false)
@@ -221,6 +223,7 @@ export function GalleryScreen({
       setPrimaryTagDraft(currentJob.primary_tag || currentJob.theme || "")
       setSubjectTagsDraft(currentJob.subject_tags || [])
       setTagDomainDraft(currentJob.tag_domain || "auto")
+      setAutoMapTagsDraft(currentJob.auto_map_tags ?? true)
       setCategoryDraft(currentJob.category || categoryOptions[0] || "Art")
       setCaptionPromptDraft(currentJob.caption_prompt || "")
     }
@@ -301,6 +304,7 @@ export function GalleryScreen({
         primary_tag: primaryTagDraft.trim() || themeDraft.trim(),
         subject_tags: subjectTagsDraft,
         tag_domain: tagDomainDraft || "auto",
+        auto_map_tags: autoMapTagsDraft,
         category: categoryDraft.trim(),
         caption_prompt: captionPromptDraft.trim(),
       })
@@ -390,6 +394,7 @@ export function GalleryScreen({
   const includePromptCsv =
     currentJob.include_prompt_csv ??
     resolveDefaultIncludePromptCsv(currentJob.category || "")
+  const autoMapTags = currentJob.auto_map_tags ?? true
 
   const buildCsvRowPreview = (gen: GenerationItem, withHeader = true) => {
     const rawDesc = descDrafts[gen.id] ?? gen.description ?? ""
@@ -497,6 +502,33 @@ export function GalleryScreen({
             </button>
           )}
 
+          {exportMode === "csv" && (
+            <button
+              type="button"
+              onClick={() =>
+                onUpdateJob(currentJob.id, {
+                  auto_map_tags: !autoMapTags,
+                })
+              }
+              title={
+                autoMapTags
+                  ? "Đang bật tự động map tags từ CSV. Bấm để tắt và chỉ map đúng 1 Primary Tag"
+                  : "Đang tắt tự động map tags (chỉ 1 tag chính). Bấm để bật lại auto-map từ CSV"
+              }
+              className={cn(
+                "inline-flex h-9 items-center gap-1.5 rounded-md border px-2.5 text-xs font-medium transition-colors duration-150 cursor-pointer",
+                autoMapTags
+                  ? "border-[#FAFAFA]/40 bg-[#262626] text-[#FAFAFA] hover:border-[#FAFAFA]"
+                  : "border-[#2E2E2E] bg-[#1C1C1C] text-[#A3A3A3] hover:border-[#404040] hover:text-[#F5F5F5]"
+              )}
+            >
+              <span>Auto-map tags:</span>
+              <span className="font-mono-tech font-semibold">
+                {autoMapTags ? "ON" : "OFF (1 tag chính)"}
+              </span>
+            </button>
+          )}
+
           <StudioButton
             variant="secondary"
             onClick={() => onOpenFolder(currentJob.id)}
@@ -547,9 +579,13 @@ export function GalleryScreen({
                 loading={mappingTags}
                 onClick={handleMapTagsClick}
                 icon={<Tag size={14} />}
-                title="Tự động map tags chuẩn từ data/tag_taxonomy.csv cho toàn bộ ảnh trong set & cập nhật pin-import.csv"
+                title={
+                  autoMapTags
+                    ? "Tự động map tags chuẩn từ data/tag_taxonomy.csv cho toàn bộ ảnh trong set & cập nhật pin-import.csv"
+                    : "Cập nhật đúng 1 tag chính (Primary Tag) cho toàn bộ ảnh trong set & cập nhật pin-import.csv"
+                }
               >
-                Map tags (CSV)
+                {autoMapTags ? "Map tags (CSV)" : "Map 1 tag chính"}
               </StudioButton>
             )}
 
@@ -668,32 +704,63 @@ export function GalleryScreen({
                   className="h-9 rounded-md border border-[#2E2E2E] bg-[#262626] px-3 text-xs text-[#F5F5F5] outline-none focus:border-[#A3A3A3]"
                 />
               </div>
-              <div className="sm:col-span-2 flex flex-col gap-1">
-                <label className="text-xs font-medium text-[#A3A3A3]">
-                  Tag chủ thể cố định từ đầu (thêm sau Primary Tag khi bấm Map tags CSV)
-                </label>
-                <SubjectTagsPicker
-                  value={subjectTagsDraft}
-                  onChange={setSubjectTagsDraft}
-                  domain={tagDomainDraft}
-                  compact
-                />
-              </div>
-              <div className="flex flex-col gap-1">
-                <label className="text-xs font-medium text-[#A3A3A3]">
-                  Khóa chủ thể (Domain Gate)
-                </label>
-                <select
-                  value={tagDomainDraft}
-                  onChange={(e) => setTagDomainDraft(e.target.value)}
-                  className="h-8 rounded-md border border-[#2E2E2E] bg-[#262626] px-2.5 text-xs text-[#F5F5F5] outline-none focus:border-[#A3A3A3]"
-                >
-                  {TAG_DOMAIN_OPTIONS.map((opt) => (
-                    <option key={opt.id} value={opt.id}>
-                      {opt.label}
-                    </option>
-                  ))}
-                </select>
+              <div className="sm:col-span-3 flex flex-col gap-3 rounded-md border border-[#262626] bg-[#171717] p-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2.5">
+                    <Switch
+                      checked={autoMapTagsDraft}
+                      onCheckedChange={setAutoMapTagsDraft}
+                    />
+                    <span className="text-xs font-medium text-[#F5F5F5]">
+                      Tự động map tags (CSV)
+                    </span>
+                  </div>
+                  <span className="text-[11px] text-[#8A8A8A]">
+                    {autoMapTagsDraft
+                      ? "Auto-map từ tag_taxonomy.csv"
+                      : "Tắt auto-map — chỉ 1 tag chính"}
+                  </span>
+                </div>
+
+                {autoMapTagsDraft ? (
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-12">
+                    <div className="sm:col-span-8 flex flex-col gap-1">
+                      <label className="text-xs font-medium text-[#A3A3A3]">
+                        Tag chủ thể cố định từ đầu (thêm sau Primary Tag khi bấm Map tags CSV)
+                      </label>
+                      <SubjectTagsPicker
+                        value={subjectTagsDraft}
+                        onChange={setSubjectTagsDraft}
+                        domain={tagDomainDraft}
+                        compact
+                      />
+                    </div>
+                    <div className="sm:col-span-4 flex flex-col gap-1">
+                      <label className="text-xs font-medium text-[#A3A3A3]">
+                        Khóa chủ thể (Domain Gate)
+                      </label>
+                      <select
+                        value={tagDomainDraft}
+                        onChange={(e) => setTagDomainDraft(e.target.value)}
+                        className="h-8 rounded-md border border-[#2E2E2E] bg-[#262626] px-2.5 text-xs text-[#F5F5F5] outline-none focus:border-[#A3A3A3]"
+                      >
+                        {TAG_DOMAIN_OPTIONS.map((opt) => (
+                          <option key={opt.id} value={opt.id}>
+                            {opt.label}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="rounded border border-[#2E2E2E] bg-[#1C1C1C] px-3 py-2 text-xs text-[#A3A3A3]">
+                    Chỉ map đúng 1 Primary Tag:{" "}
+                    <strong className="font-medium text-[#F5F5F5]">
+                      {formatPicassyKeyword(primaryTagDraft.trim() || themeDraft.trim()) ||
+                        "(chưa nhập)"}
+                    </strong>
+                  </div>
+                )}
               </div>
             </div>
 

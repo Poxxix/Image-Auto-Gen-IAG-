@@ -294,6 +294,10 @@ export function CreateScreen({
   const [primaryTagSuggestOpen, setPrimaryTagSuggestOpen] = React.useState(false)
   const [subjectTags, setSubjectTags] = React.useState<string[]>([])
   const [tagDomain, setTagDomain] = React.useState<string>("auto")
+  const [autoMapTags, setAutoMapTags] = React.useState<boolean>(
+    () => settings?.tag_mapping_enabled ?? true
+  )
+  const restoredAutoMapRef = React.useRef(false)
   const primaryTagManualRef = React.useRef(false)
   const refModeManualRef = React.useRef(false)
   const realismManualRef = React.useRef(false)
@@ -405,6 +409,13 @@ export function CreateScreen({
             settings.prompt_csv_categories
           )
         )
+      }
+      if (
+        !restoredAutoMapRef.current &&
+        !editingJob &&
+        typeof settings.tag_mapping_enabled === "boolean"
+      ) {
+        setAutoMapTags(settings.tag_mapping_enabled)
       }
       if (settings.default_filename_style) {
         setFilenameStyle(settings.default_filename_style)
@@ -576,6 +587,10 @@ export function CreateScreen({
     setPrimaryTag(editingJob.primary_tag || editingJob.theme || "")
     setSubjectTags(editingJob.subject_tags || [])
     setTagDomain(editingJob.tag_domain || "auto")
+    restoredAutoMapRef.current = true
+    setAutoMapTags(
+      editingJob.auto_map_tags ?? settings?.tag_mapping_enabled ?? true
+    )
     primaryTagManualRef.current = true
     refModeManualRef.current = true
     realismManualRef.current = true
@@ -702,6 +717,12 @@ export function CreateScreen({
         setPrimaryTag(d.primaryTag)
         primaryTagManualRef.current = true
       }
+      if (Array.isArray(d.subjectTags)) setSubjectTags(d.subjectTags)
+      if (typeof d.tagDomain === "string" && d.tagDomain) setTagDomain(d.tagDomain)
+      if (typeof d.autoMapTags === "boolean") {
+        restoredAutoMapRef.current = true
+        setAutoMapTags(d.autoMapTags)
+      }
       if (d.category) setCategory(d.category)
       if (d.realismMode) {
         setRealismMode(d.realismMode)
@@ -768,7 +789,7 @@ export function CreateScreen({
       sessionStorage.setItem(
         "studio_create_draft_v2",
         JSON.stringify({
-          theme, primaryTag, category, realismMode, subjectFocus, subjectFocusWeights,
+          theme, primaryTag, subjectTags, tagDomain, autoMapTags, category, realismMode, subjectFocus, subjectFocusWeights,
           includePromptCsv, basePrompt, referenceMode, referenceStrength, carrierOverride,
           selectedRefIds, aspectRatio, multiRatioEnabled, aspectRatioWeights, targetCount, runMode, batchSize, sessionCap,
           cycleReferences, preferredCdpSlot, selectedModel, metadataLanguage,
@@ -781,7 +802,7 @@ export function CreateScreen({
       // ignore quota error
     }
   }, [
-    editingJob, theme, primaryTag, category, realismMode, subjectFocus, subjectFocusWeights,
+    editingJob, theme, primaryTag, subjectTags, tagDomain, autoMapTags, category, realismMode, subjectFocus, subjectFocusWeights,
     includePromptCsv, basePrompt, referenceMode, referenceStrength, carrierOverride,
     selectedRefIds, aspectRatio, multiRatioEnabled, aspectRatioWeights, targetCount, runMode, batchSize, sessionCap,
     cycleReferences, preferredCdpSlot, selectedModel, metadataLanguage, metadataExportMode,
@@ -1053,6 +1074,7 @@ export function CreateScreen({
       primary_tag: primaryTag.trim() || theme.trim(),
       subject_tags: subjectTags,
       tag_domain: tagDomain || "auto",
+      auto_map_tags: autoMapTags,
       category: category.trim(),
       filename_style: filenameStyle,
       preferred_cdp_slot: preferredCdpSlot,
@@ -1428,33 +1450,65 @@ export function CreateScreen({
                 </div>
 
                 {/* Fixed Subject Tags + Domain Lock (Sheet27 CSV) */}
-                <div className="grid grid-cols-1 gap-3 sm:grid-cols-12 rounded-md border border-[#262626] bg-[#171717] p-3">
-                  <div className="sm:col-span-8 flex flex-col gap-1">
-                    <label className="text-xs font-medium text-[#A3A3A3]">
-                      Tag chủ thể cố định từ đầu (tùy chọn — gõ để chọn từ Sheet27.csv)
-                    </label>
-                    <SubjectTagsPicker
-                      value={subjectTags}
-                      onChange={setSubjectTags}
-                      domain={tagDomain}
-                    />
+                <div className="flex flex-col gap-3 rounded-md border border-[#262626] bg-[#171717] p-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2.5">
+                      <Switch
+                        checked={autoMapTags}
+                        onCheckedChange={(v) => {
+                          restoredAutoMapRef.current = true
+                          setAutoMapTags(v)
+                        }}
+                      />
+                      <span className="text-xs font-medium text-[#F5F5F5]">
+                        Tự động map tags (CSV)
+                      </span>
+                    </div>
+                    <span className="text-[11px] text-[#8A8A8A]">
+                      {autoMapTags
+                        ? "Auto-map từ tag_taxonomy.csv"
+                        : "Tắt auto-map — chỉ 1 tag chính"}
+                    </span>
                   </div>
-                  <div className="sm:col-span-4 flex flex-col gap-1">
-                    <label className="text-xs font-medium text-[#A3A3A3]">
-                      Khóa chủ thể (Domain Gate)
-                    </label>
-                    <select
-                      value={tagDomain}
-                      onChange={(e) => setTagDomain(e.target.value)}
-                      className="h-9 rounded-md border border-[#2E2E2E] bg-[#262626] px-2.5 text-xs text-[#F5F5F5] outline-none focus:border-[#A3A3A3]"
-                    >
-                      {TAG_DOMAIN_OPTIONS.map((opt) => (
-                        <option key={opt.id} value={opt.id}>
-                          {opt.label}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
+
+                  {autoMapTags ? (
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-12">
+                      <div className="sm:col-span-8 flex flex-col gap-1">
+                        <label className="text-xs font-medium text-[#A3A3A3]">
+                          Tag chủ thể cố định từ đầu (tùy chọn — gõ để chọn từ Sheet27.csv)
+                        </label>
+                        <SubjectTagsPicker
+                          value={subjectTags}
+                          onChange={setSubjectTags}
+                          domain={tagDomain}
+                        />
+                      </div>
+                      <div className="sm:col-span-4 flex flex-col gap-1">
+                        <label className="text-xs font-medium text-[#A3A3A3]">
+                          Khóa chủ thể (Domain Gate)
+                        </label>
+                        <select
+                          value={tagDomain}
+                          onChange={(e) => setTagDomain(e.target.value)}
+                          className="h-9 rounded-md border border-[#2E2E2E] bg-[#262626] px-2.5 text-xs text-[#F5F5F5] outline-none focus:border-[#A3A3A3]"
+                        >
+                          {TAG_DOMAIN_OPTIONS.map((opt) => (
+                            <option key={opt.id} value={opt.id}>
+                              {opt.label}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="rounded border border-[#2E2E2E] bg-[#1C1C1C] px-3 py-2 text-xs text-[#A3A3A3]">
+                      Chỉ map đúng 1 Primary Tag:{" "}
+                      <strong className="font-medium text-[#F5F5F5]">
+                        {formatPicassyKeyword(primaryTag.trim() || theme.trim()) ||
+                          "(chưa nhập)"}
+                      </strong>
+                    </div>
+                  )}
                 </div>
 
                 {/* Shared Visual Direction */}

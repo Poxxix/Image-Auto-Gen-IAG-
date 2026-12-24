@@ -65,6 +65,7 @@ function isSameJobSnapshot(prev: ImageSetJob, next: ImageSetJob): boolean {
     prev.error !== next.error ||
     prev.active_cdp_slot !== next.active_cdp_slot ||
     prev.include_prompt_csv !== next.include_prompt_csv ||
+    prev.auto_map_tags !== next.auto_map_tags ||
     prev.metadata_export_mode !== next.metadata_export_mode ||
     prev.category !== next.category ||
     prev.primary_tag !== next.primary_tag ||

@@ -33,8 +33,10 @@ from modules.metadata_parser import (
 from modules.reference_sources.image_utils import inspect_image_bytes
 from modules.tag_mapper import (
     build_vision_tag_vocabulary,
+    format_primary_tag_only,
     map_tags_for_generation,
     rank_csv_tag_candidates,
+    should_job_auto_map_tags,
 )
 
 _KEY_ROTATION_LOCK = threading.Lock()
@@ -599,7 +601,7 @@ def write_generation_metadata(
         "atmosphere": _clean_axis_phrase(str(variation_axes.get("atmosphere") or ""), "calm backdrop"),
     }
 
-    tag_map_enabled = bool(settings.get("tag_mapping_enabled", True))
+    tag_map_enabled = should_job_auto_map_tags(job, settings)
     tag_ai_rerank = bool(settings.get("tag_mapping_ai_rerank", True))
     tag_max = int(settings.get("tag_mapping_max_tags") or 5)
     keep_primary_flag = bool(settings.get("tag_mapping_keep_primary", True))
@@ -619,6 +621,8 @@ def write_generation_metadata(
                 settings=settings,
                 ai_selected=ai_sel,
             )
+        else:
+            fitted["tags"] = format_primary_tag_only(job)
         return fitted
 
     if isinstance(inline_meta, dict) and inline_meta.get("title"):
@@ -808,7 +812,7 @@ def write_batch_job_metadata(
     if cdp_engine not in AI_ENGINES:
         cdp_engine = "muse"
 
-    tag_map_enabled = bool(settings.get("tag_mapping_enabled", True))
+    tag_map_enabled = should_job_auto_map_tags(job, settings)
     tag_ai_rerank = bool(settings.get("tag_mapping_ai_rerank", True))
     tag_max = int(settings.get("tag_mapping_max_tags") or 5)
 
@@ -898,6 +902,8 @@ def write_batch_job_metadata(
                     settings=settings,
                     ai_selected=ai_sel,
                 )
+            else:
+                fitted_row["tags"] = format_primary_tag_only(job)
             results[gid] = fitted_row
     return results
 

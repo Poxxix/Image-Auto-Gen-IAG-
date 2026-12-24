@@ -916,6 +916,7 @@ export interface ImageSetJob {
   primary_tag?: string
   subject_tags?: string[]
   tag_domain?: string
+  auto_map_tags?: boolean
   reverse_prompt_config?: ReversePromptConfig
   category?: string
   filename_style?: FilenameStyle
@@ -1101,6 +1102,7 @@ export interface CreateJobPayload {
   primary_tag?: string
   subject_tags?: string[]
   tag_domain?: string
+  auto_map_tags?: boolean
   reverse_prompt_config?: ReversePromptConfig
   category?: string
   filename_style?: FilenameStyle

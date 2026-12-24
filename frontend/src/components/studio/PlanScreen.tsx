@@ -58,6 +58,7 @@ import {
   TAG_DOMAIN_OPTIONS,
   computeFocusQuotasPreview,
   fetchReversePromptsStatus,
+  formatPicassyKeyword,
   getRecommendedRealismModeForCategory,
   getReferenceImageUrl,
   normalizeReversePromptConfig,
@@ -187,6 +188,7 @@ export function PlanScreen({
   const [primaryTagDraft, setPrimaryTagDraft] = React.useState("")
   const [subjectTagsDraft, setSubjectTagsDraft] = React.useState<string[]>([])
   const [tagDomainDraft, setTagDomainDraft] = React.useState<string>("auto")
+  const [autoMapTagsDraft, setAutoMapTagsDraft] = React.useState<boolean>(true)
   const [categoryDraft, setCategoryDraft] = React.useState("Art")
   const [filenameStyleDraft, setFilenameStyleDraft] =
     React.useState<FilenameStyle>("picassy_slug")
@@ -316,6 +318,7 @@ export function PlanScreen({
     setPrimaryTagDraft(job.primary_tag || job.theme || "")
     setSubjectTagsDraft(job.subject_tags || [])
     setTagDomainDraft(job.tag_domain || "auto")
+    setAutoMapTagsDraft(job.auto_map_tags ?? true)
     setCategoryDraft(job.category || categoryOptions[0] || "Art")
     setFilenameStyleDraft((job.filename_style as FilenameStyle) || "picassy_slug")
     setIncludePromptDraft(
@@ -753,6 +756,7 @@ export function PlanScreen({
         primary_tag: primaryTagDraft.trim() || themeDraft.trim(),
         subject_tags: subjectTagsDraft,
         tag_domain: tagDomainDraft || "auto",
+        auto_map_tags: autoMapTagsDraft,
         category: categoryDraft.trim(),
         filename_style: filenameStyleDraft,
         ...(includePromptDraft !== currentIncludePromptCsv
@@ -1546,34 +1550,63 @@ export function PlanScreen({
               </div>
             </div>
 
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-12 rounded-md border border-[#262626] bg-[#171717] p-3">
-              <div className="sm:col-span-8 flex flex-col gap-1">
-                <label className="text-xs font-medium text-[#A3A3A3]">
-                  Tag chủ thể cố định từ đầu (CSV Autocomplete)
-                </label>
-                <SubjectTagsPicker
-                  value={subjectTagsDraft}
-                  onChange={setSubjectTagsDraft}
-                  domain={tagDomainDraft}
-                  compact
-                />
+            <div className="flex flex-col gap-3 rounded-md border border-[#262626] bg-[#171717] p-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2.5">
+                  <Switch
+                    checked={autoMapTagsDraft}
+                    onCheckedChange={setAutoMapTagsDraft}
+                  />
+                  <span className="text-xs font-medium text-[#F5F5F5]">
+                    Tự động map tags (CSV)
+                  </span>
+                </div>
+                <span className="text-[11px] text-[#8A8A8A]">
+                  {autoMapTagsDraft
+                    ? "Auto-map từ tag_taxonomy.csv"
+                    : "Tắt auto-map — chỉ 1 tag chính"}
+                </span>
               </div>
-              <div className="sm:col-span-4 flex flex-col gap-1">
-                <label className="text-xs font-medium text-[#A3A3A3]">
-                  Khóa chủ thể (Domain Gate)
-                </label>
-                <select
-                  value={tagDomainDraft}
-                  onChange={(e) => setTagDomainDraft(e.target.value)}
-                  className="h-8 rounded-md border border-[#2E2E2E] bg-[#262626] px-2 text-xs text-[#F5F5F5] outline-none focus:border-[#A3A3A3]"
-                >
-                  {TAG_DOMAIN_OPTIONS.map((opt) => (
-                    <option key={opt.id} value={opt.id}>
-                      {opt.label}
-                    </option>
-                  ))}
-                </select>
-              </div>
+
+              {autoMapTagsDraft ? (
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-12">
+                  <div className="sm:col-span-8 flex flex-col gap-1">
+                    <label className="text-xs font-medium text-[#A3A3A3]">
+                      Tag chủ thể cố định từ đầu (CSV Autocomplete)
+                    </label>
+                    <SubjectTagsPicker
+                      value={subjectTagsDraft}
+                      onChange={setSubjectTagsDraft}
+                      domain={tagDomainDraft}
+                      compact
+                    />
+                  </div>
+                  <div className="sm:col-span-4 flex flex-col gap-1">
+                    <label className="text-xs font-medium text-[#A3A3A3]">
+                      Khóa chủ thể (Domain Gate)
+                    </label>
+                    <select
+                      value={tagDomainDraft}
+                      onChange={(e) => setTagDomainDraft(e.target.value)}
+                      className="h-8 rounded-md border border-[#2E2E2E] bg-[#262626] px-2 text-xs text-[#F5F5F5] outline-none focus:border-[#A3A3A3]"
+                    >
+                      {TAG_DOMAIN_OPTIONS.map((opt) => (
+                        <option key={opt.id} value={opt.id}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+              ) : (
+                <div className="rounded border border-[#2E2E2E] bg-[#1C1C1C] px-3 py-2 text-xs text-[#A3A3A3]">
+                  Chỉ map đúng 1 Primary Tag:{" "}
+                  <strong className="font-medium text-[#F5F5F5]">
+                    {formatPicassyKeyword(primaryTagDraft.trim() || themeDraft.trim()) ||
+                      "(chưa nhập)"}
+                  </strong>
+                </div>
+              )}
             </div>
 
             <div className="flex items-center justify-between gap-3 rounded-md border border-[#2E2E2E] bg-[#171717] px-3.5 py-2.5">
