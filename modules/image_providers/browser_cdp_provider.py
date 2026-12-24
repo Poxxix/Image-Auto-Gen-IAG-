@@ -2195,11 +2195,37 @@ def _adapt_prompt_for_muse(
         has_explicit_light = bool(_MUSE_EXPLICIT_LIGHT_RE.search(txt))
         v_idx = hashlib.sha256(txt.encode("utf-8")).digest()[0] % 3
 
-        is_flat_art = bool(
+        is_photo_prompt = bool(
             re.search(
-                r"\b(?:watercolor|pencil|charcoal|sketch|drawing|acrylic|oil\s+paint|"
-                r"gouache|pastel|flash\s+sheet|illustration|flat\s+2d|tattoo\s+flash|"
-                r"woodblock|linocut|ink\s+wash)\b",
+                r"\b(?:photograph|photo|photography|portrait|selfie|smartphone|35mm|film|"
+                r"camera|editorial|headshot|photoshoot|snapshot|lookbook|candid|"
+                r"silver[- ]gelatin|flash\s+press|studio\s+portrait|dslr|polaroid|lens)\b",
+                txt,
+                flags=re.IGNORECASE,
+            )
+        )
+        is_flat_art = (not is_photo_prompt) and bool(
+            re.search(
+                r"\b(?:watercolor(?:\s+(?:painting|art|artwork|wash|illustration))?|"
+                r"pencil\s+(?:drawing|sketch|art|artwork|illustration)|"
+                r"charcoal\s+(?:drawing|sketch|art|artwork|portrait)|"
+                r"acrylic\s+(?:painting|paint|art|artwork|portrait|canvas)|"
+                r"oil\s+paint(?:ing)?|"
+                r"pastel\s+(?:drawing|painting|art|artwork|chalk)|"
+                r"gouache|flash\s+sheet|flat\s+2d|tattoo\s+flash|"
+                r"woodblock|linocut|ink\s+wash|"
+                r"hand[- ]drawn\s+(?:sketch|illustration)|line\s+drawing|"
+                r"digital\s+illustration|(?<!framed\s)(?:sketch|drawing))\b",
+                txt,
+                flags=re.IGNORECASE,
+            )
+        )
+        has_own_optics = bool(
+            re.search(
+                r"\b(?:lifted\s+blacks|rolled[- ]?off\s+highlights|micro[- ]contrast|"
+                r"halation|bloom|shallow\s+depth|soft[- ]focus|silver[- ]gelatin|"
+                r"35mm|85mm|medium[- ]format|smartphone|headshot|direct[- ]flash|"
+                r"ulzzang|editorial)\b",
                 txt,
                 flags=re.IGNORECASE,
             )
@@ -2245,25 +2271,33 @@ def _adapt_prompt_for_muse(
                 f"Tactile traditional medium on real textured rag paper in {light_clause}, visible honest brushwork and ink lines, no airbrushed glow, no borders or text.",
                 f"Flat-scanned physical artwork showing natural paper grain and matte hand-applied strokes with {light_clause}, free of CGI sheen, borders, or text.",
             )
+            grounding = groundings[v_idx]
+        elif is_human and has_own_optics:
+            grounding = (
+                "Authentic real-life photograph faithful to the described lens optics, color grade, and lighting, "
+                "zero CGI sheen or illustration style, no borders or text."
+            )
         elif is_human:
             groundings = (
                 f"Unedited candid everyday photograph with natural f/5.6 readable background (no heavy bokeh), {light_clause}, unretouched skin pores and natural imperfections with tactile fabric weave, zero studio glow or beauty retouching, no borders or text.",
                 f"Authentic documentary portrait capture at natural f/5.6 depth under {light_clause}, honest skin micro-texture, natural hair and garment seams, zero airbrushing or CGI glow, no borders or text.",
                 f"Unretouched real-life snapshot using {light_clause}, crisp readable background depth, genuine skin pores and fabric texture, no studio gloss, borders, or text.",
             )
+            grounding = groundings[v_idx]
         elif is_vehicle_or_arch:
             groundings = (
                 f"Unedited real-world location photograph with crisp f/5.6-f/8 depth across foreground and background, {light_clause}, raw tactile physical materials (painted metal, glass reflections, weathered asphalt, concrete, stone, or wood), zero CGI showroom render gloss, no borders or text.",
                 f"Candid on-location documentary capture at natural f/5.6-f/8 depth featuring {light_clause}, honest metal, glass, asphalt, concrete, or timber grain, free of CGI polish, borders, or text.",
                 f"Authentic real-world architectural or automotive photograph with {light_clause}, sharp readable environment depth and believable surface wear, zero synthetic 3D render sheen, no borders or text.",
             )
+            grounding = groundings[v_idx]
         else:
             groundings = (
                 f"Unedited real-world photograph with natural f/5.6 depth of field and readable background, {light_clause}, authentic organic micro-textures and natural imperfections, zero glossy AI polish or artificial glow, no borders or text.",
                 f"Candid documentary nature and physical-object capture at natural f/5.6 focus under {light_clause}, genuine surface irregularities and tactile material grain, zero CGI glow, no borders or text.",
                 f"Honest everyday photograph featuring {light_clause}, clear natural background detail, organic weathered textures, and zero synthetic polish, borders, or text.",
             )
-        grounding = groundings[v_idx]
+            grounding = groundings[v_idx]
         if not txt.endswith((".", "!", "?")):
             txt += "."
         txt = f"{txt} {grounding}"

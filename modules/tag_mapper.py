@@ -183,8 +183,12 @@ _RE_DOM_PORTRAIT_MODEL = re.compile(
     re.IGNORECASE,
 )
 _RE_PM_MALE = re.compile(r"\b(?:male|man|men|mens|guy|guys|boy)\b", re.IGNORECASE)
+_RE_PM_FEMALE_STRICT = re.compile(
+    r"\b(?:female|woman|women|girl|girls|ladies|bikinis?|lingerie|boudoir|maternity|gravure)\b",
+    re.IGNORECASE,
+)
 _RE_PM_FEMALE = re.compile(
-    r"\b(?:female|woman|women|girl|girls|ladies|bikini|lingerie|boudoir|maternity|gravure)\b",
+    r"\b(?:female|woman|women|girl|girls|ladies|bikinis?|lingerie|boudoir|maternity|gravure|curvy|plus\s+size)\b",
     re.IGNORECASE,
 )
 _RE_PM_SENSITIVE = re.compile(
@@ -193,6 +197,21 @@ _RE_PM_SENSITIVE = re.compile(
 )
 _RE_PM_MULTI = re.compile(r"\b(?:couple|duo|family)\b", re.IGNORECASE)
 _RE_PM_HEADSHOT = re.compile(r"\b(?:headshots?|corporate|business\s+professional|actor)\b", re.IGNORECASE)
+_RE_PM_REVIEW_HOLD = re.compile(
+    r"\b(?:teen|teens|teenage|tweens?|10\s*year|10year|nn)\b"
+    r"|\byoung\b.*\b(?:bikini|swimsuit|lingerie|underwear)\b"
+    r"|\bdti\b|dress\s+to\s+impress|\bgta\s*5\b|\biron\s+man\b|\bwow\s+female\s+troll\b"
+    r"|\bsquirrel\s+girl\b|\bpillar\s+men\b|\bmagical\s+girl\b|\bpower\s+girl\b"
+    r"|\bartstation\b|\bbody\s+bases\b|\bsketch\b|\bpose\s+reference\s+idle\b"
+    r"|\bchanel\s+supermodel\s+tote\b|\bcharlotte\s+tilbury\b|\breproductive\s+system\b"
+    r"|\bfashion\s+design\s+kit\b|\bsmart\s+home\s+devices\b"
+    r"|america's\s+(?:next\s+)?top\s+model|\btop\s+model\s+cycle\b|\bseason\s+[0-9]+\b"
+    r"|\bsheena\b|\belyse\b|\bjade\b|\bkylie\s+jenner\b|\bkathy\s+ireland\b"
+    r"|\bshemar\s+moore\b|\bmissy\s+peregrym\b|\bali\s+lee\b|\banastasia\b|\byuma\b"
+    r"|let's\s+make\s+a\s+deal|\bjc\s+penney\b|\bflickr\b|\babercrombie\b"
+    r"|\bboutinela\b|\bcalvin\s+klein\b",
+    re.IGNORECASE,
+)
 _RE_DOM_ANIME = re.compile(
     r"\b(?:anime|manga|demon\s+slayer|kimetsu|attack\s+on\s+titan|naruto|one\s+piece|"
     r"one[- ]punch\s+man|gojo|sukuna|sasuke|tatsumaki|cyberpunk|spider[- ]man|batman|"
@@ -479,8 +498,9 @@ def _infer_pm_gender(tag_low: str, csv_gender: str = "") -> str:
     if g in ("male", "female", "unspecified"):
         return g
     has_m = bool(_RE_PM_MALE.search(tag_low))
+    has_f_strict = bool(_RE_PM_FEMALE_STRICT.search(tag_low))
     has_f = bool(_RE_PM_FEMALE.search(tag_low))
-    if has_m and not has_f:
+    if has_m and not has_f_strict:
         return "male"
     if has_f and not has_m:
         return "female"
@@ -606,7 +626,10 @@ def _build_taxonomy_index_from_rows(
         low = tag.lower()
         dom = classify_tag_domain(tag, model_group=model_group)
         is_soft = dom == "soft_universal"
-        is_review_hold = auto_map_policy == "review_hold"
+        is_review_hold = (
+            auto_map_policy == "review_hold"
+            or (dom == "portrait_model" and bool(_RE_PM_REVIEW_HOLD.search(low)))
+        )
         if is_review_hold:
             review_hold_count += 1
         root_set = _DOMAIN_ROOT_TOKENS.get(dom, set())
