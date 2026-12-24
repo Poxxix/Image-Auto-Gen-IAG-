@@ -39,6 +39,7 @@ TAG_DOMAIN_OPTIONS: List[Dict[str, str]] = [
     {"id": "living_room", "label": "Living Room / Interior"},
     {"id": "tattoo", "label": "Tattoo / Ink"},
     {"id": "fashion", "label": "Fashion / Apparel"},
+    {"id": "portrait_model", "label": "Portrait / Model / Poses"},
     {"id": "car_vehicle", "label": "Car / Vehicle"},
     {"id": "art_drawing", "label": "Art / Painting / Drawing"},
     {"id": "flower", "label": "Flower / Botanical"},
@@ -126,6 +127,13 @@ _DOMAIN_ROOT_TOKENS: Dict[str, Set[str]] = {
     "living_room": {"living", "lounge", "sitting", "family", "drawing", "room", "rooms", "interior", "decor", "decorating", "space"},
     "tattoo": {"tattoo", "tattoos", "tatuaje", "tatuagem", "ink", "flash"},
     "fashion": {"dress", "dresses", "skirt", "skirts", "outfit", "outfits", "clothing", "apparel", "fashion"},
+    "portrait_model": {
+        "model", "models", "modeling", "modelling", "portrait", "portraits",
+        "photography", "photoshoot", "photoshoots", "pose", "poses", "posing",
+        "headshot", "headshots", "supermodel", "supermodels", "editorial", "lookbook",
+        "photo", "photos", "pic", "pics", "picture", "pictures", "image", "images",
+        "female", "male", "woman", "women", "man", "men", "guy", "guys", "girl", "boy",
+    },
     "car_vehicle": {"car", "cars", "vehicle", "automobile"},
     "art_drawing": {"art", "painting", "paintings", "drawing", "drawings", "clip"},
     "flower": {"flower", "flowers", "floral", "botanical"},
@@ -169,6 +177,22 @@ _RE_DOM_ART = re.compile(
     r"oil\s+drawing|oil\s+clip|oil\s+abstract|color\s+chart|canvas)\b",
     re.IGNORECASE,
 )
+_RE_DOM_PORTRAIT_MODEL = re.compile(
+    r"\b(?:models?|modeling|modelling|supermodels?|portraits?|headshots?|photoshoots?|"
+    r"poses?|posing|ulzzang|lookbook|catwalk|runway|boudoir|gravure)\b",
+    re.IGNORECASE,
+)
+_RE_PM_MALE = re.compile(r"\b(?:male|man|men|mens|guy|guys|boy)\b", re.IGNORECASE)
+_RE_PM_FEMALE = re.compile(
+    r"\b(?:female|woman|women|girl|girls|ladies|bikini|lingerie|boudoir|maternity|gravure)\b",
+    re.IGNORECASE,
+)
+_RE_PM_SENSITIVE = re.compile(
+    r"\b(?:bikini|swimsuit|swimwear|bathing\s+suit|lingerie|underwear|undergarments|boudoir|gravure)\b",
+    re.IGNORECASE,
+)
+_RE_PM_MULTI = re.compile(r"\b(?:couple|duo|family)\b", re.IGNORECASE)
+_RE_PM_HEADSHOT = re.compile(r"\b(?:headshots?|corporate|business\s+professional|actor)\b", re.IGNORECASE)
 _RE_DOM_ANIME = re.compile(
     r"\b(?:anime|manga|demon\s+slayer|kimetsu|attack\s+on\s+titan|naruto|one\s+piece|"
     r"one[- ]punch\s+man|gojo|sukuna|sasuke|tatsumaki|cyberpunk|spider[- ]man|batman|"
@@ -353,12 +377,13 @@ def _expand_domain_aliases(raw_text: str) -> List[str]:
     return [_lemma(t) for t in extra]
 
 
-def classify_tag_domain(raw_tag: str) -> str:
+def classify_tag_domain(raw_tag: str, *, model_group: str = "") -> str:
     """
-    Classifies any Sheet27 tag into:
+    Classifies any Sheet27 / merged taxonomy tag into:
     - `soft_universal` (ONLY if explicitly in `_SOFT_UNIVERSAL_WHITELIST`)
-    - One of 10 concrete Subject Domains (`nail`, `living_room`, `tattoo`, `fashion`,
-      `car_vehicle`, `art_drawing`, `flower`, `nature_landscape`, `animal`, `anime_popculture`)
+    - One of 11 concrete Subject Domains (`nail`, `living_room`, `tattoo`, `fashion`,
+      `portrait_model`, `car_vehicle`, `art_drawing`, `flower`, `nature_landscape`,
+      `animal`, `anime_popculture`)
     - `other_hard` (any remaining subject-specific entry so it NEVER leaks into unrelated jobs)
     """
     tag = _strip_edge_artifacts(raw_tag)
@@ -372,14 +397,16 @@ def classify_tag_domain(raw_tag: str) -> str:
         return "nail"
     if _RE_DOM_LIVING_ROOM.search(low):
         return "living_room"
+    if _RE_DOM_ART.search(low):
+        return "art_drawing"
+    if str(model_group or "").strip() or _RE_DOM_PORTRAIT_MODEL.search(low):
+        return "portrait_model"
     if _RE_DOM_TATTOO.search(low):
         return "tattoo"
     if _RE_DOM_FASHION.search(low):
         return "fashion"
     if _RE_DOM_CAR.search(low):
         return "car_vehicle"
-    if _RE_DOM_ART.search(low):
-        return "art_drawing"
     if _RE_DOM_ANIME.search(low):
         return "anime_popculture"
     if _RE_DOM_FLOWER.search(low):
@@ -395,7 +422,8 @@ def detect_job_tag_domain(job: Dict[str, Any]) -> str:
     """
     Determines the authoritative Subject Domain for a job:
     1. Respects explicit `job["tag_domain"]` when set (not `auto`/`""`).
-    2. Infers cleanly from `category`, `primary_tag`, `theme`, and fixed `subject_tags`.
+    2. Smart auto-routing for Category `Fashions`: routes portrait/model/pose/headshot
+       jobs into `portrait_model` while keeping pure garment/outfit jobs in `fashion`.
     3. Keeps broad visual categories like `Luxury Pattern` or `Architectural Photography` in
        `soft_universal` unless a concrete subject (nail, car, painting, dress, flower, etc.) exists.
     """
@@ -418,6 +446,9 @@ def detect_job_tag_domain(job: Dict[str, Any]) -> str:
     if cat_low == "tattoos":
         return "tattoo"
     if cat_low == "fashions":
+        pt_low_check = pt_theme.lower()
+        if _RE_DOM_PORTRAIT_MODEL.search(pt_low_check) and not _RE_DOM_ART.search(pt_low_check):
+            return "portrait_model"
         return "fashion"
     if cat_low == "anime":
         return "anime_popculture"
@@ -443,9 +474,60 @@ def is_noise_csv_tag(raw_tag: str) -> bool:
     return not bool(_strip_edge_artifacts(raw_tag))
 
 
-def _parse_csv_rows(raw_text: str) -> Tuple[int, List[Tuple[str, int]]]:
-    """Loads 100% verbatim CSV rows, preserving every tag string as authored in the source CSV."""
-    cleaned_rows: List[Tuple[str, int]] = []
+def _infer_pm_gender(tag_low: str, csv_gender: str = "") -> str:
+    g = str(csv_gender or "").strip().lower()
+    if g in ("male", "female", "unspecified"):
+        return g
+    has_m = bool(_RE_PM_MALE.search(tag_low))
+    has_f = bool(_RE_PM_FEMALE.search(tag_low))
+    if has_m and not has_f:
+        return "male"
+    if has_f and not has_m:
+        return "female"
+    return "unspecified"
+
+
+def _extract_portrait_context(pt_theme_low: str, all_text_low: str) -> Dict[str, Any]:
+    if _RE_PM_MULTI.search(pt_theme_low):
+        pm_gender = "multi"
+    else:
+        pt_m = bool(_RE_PM_MALE.search(pt_theme_low))
+        pt_f = bool(_RE_PM_FEMALE.search(pt_theme_low))
+        if pt_m and not pt_f:
+            pm_gender = "male"
+        elif pt_f and not pt_m:
+            pm_gender = "female"
+        elif not pt_m and not pt_f:
+            all_m = bool(_RE_PM_MALE.search(all_text_low))
+            all_f = bool(_RE_PM_FEMALE.search(all_text_low))
+            if all_m and not all_f:
+                pm_gender = "male"
+            elif all_f and not all_m:
+                pm_gender = "female"
+            else:
+                pm_gender = "any"
+        else:
+            pm_gender = "any"
+
+    return {
+        "pm_gender": pm_gender,
+        "pm_allow_sensitive": bool(
+            _RE_PM_SENSITIVE.search(pt_theme_low) or _RE_PM_SENSITIVE.search(all_text_low)
+        ),
+        "pm_allow_multi": bool(
+            _RE_PM_MULTI.search(pt_theme_low) or _RE_PM_MULTI.search(all_text_low)
+        ),
+        "pm_is_headshot": bool(_RE_PM_HEADSHOT.search(pt_theme_low)),
+    }
+
+
+def _parse_csv_rows(raw_text: str) -> Tuple[int, List[Tuple[str, int, str, str, str]]]:
+    """
+    Loads 100% verbatim CSV rows, preserving every tag string as authored in the source CSV.
+    Supports optional `model_group`, `gender`, and `auto_map_policy` columns (backward-compatible
+    with single-column `tag_name` CSVs).
+    """
+    cleaned_rows: List[Tuple[str, int, str, str, str]] = []
     seen_exact: Set[str] = set()
     total_rows = 0
 
@@ -462,6 +544,9 @@ def _parse_csv_rows(raw_text: str) -> Tuple[int, List[Tuple[str, int]]]:
         or field_map.get("keyword")
     )
     cnt_col = field_map.get("image_count") or field_map.get("count") or field_map.get("freq")
+    mg_col = field_map.get("model_group")
+    gender_col = field_map.get("gender")
+    policy_col = field_map.get("auto_map_policy")
 
     if not tag_col:
         non_empty_headers = [h for h in reader.fieldnames if str(h or "").strip()]
@@ -484,13 +569,16 @@ def _parse_csv_rows(raw_text: str) -> Tuple[int, List[Tuple[str, int]]]:
                 cnt_val = max(1, int(float(str(row.get(cnt_col)).strip())))
             except Exception:
                 cnt_val = 1
-        cleaned_rows.append((raw_t, cnt_val))
+        mg_val = str(row.get(mg_col) or "").strip() if mg_col else ""
+        gender_val = str(row.get(gender_col) or "").strip().lower() if gender_col else ""
+        policy_val = str(row.get(policy_col) or "").strip().lower() if policy_col else ""
+        cleaned_rows.append((raw_t, cnt_val, mg_val, gender_val, policy_val))
     return total_rows, cleaned_rows
 
 
 def _build_taxonomy_index_from_rows(
     total_rows: int,
-    cleaned_rows: List[Tuple[str, int]],
+    cleaned_rows: List[Tuple[str, ...]],
     *,
     file_path: Path,
     mtime: float,
@@ -499,16 +587,28 @@ def _build_taxonomy_index_from_rows(
     canonical_by_lower: Dict[str, str] = {}
     canonical_by_lemma_tuple: Dict[Tuple[str, ...], str] = {}
     domain_by_lower: Dict[str, str] = {}
+    entry_by_lower: Dict[str, Dict[str, Any]] = {}
     by_lemma_token: Dict[str, List[int]] = {}
     domain_counts: Dict[str, int] = {}
+    review_hold_count = 0
 
-    for tag, count in cleaned_rows:
+    for row_tuple in cleaned_rows:
+        tag = row_tuple[0]
+        count = int(row_tuple[1])
+        model_group = str(row_tuple[2]) if len(row_tuple) > 2 else ""
+        csv_gender = str(row_tuple[3]) if len(row_tuple) > 3 else ""
+        auto_map_policy = str(row_tuple[4]).strip().lower() if len(row_tuple) > 4 else ""
+
         raw_tokens = _tokenize_raw(tag)
         lemma_tokens = [_lemma(t, apply_typo_map=True) for t in raw_tokens]
         if not lemma_tokens:
             continue
-        dom = classify_tag_domain(tag)
+        low = tag.lower()
+        dom = classify_tag_domain(tag, model_group=model_group)
         is_soft = dom == "soft_universal"
+        is_review_hold = auto_map_policy == "review_hold"
+        if is_review_hold:
+            review_hold_count += 1
         root_set = _DOMAIN_ROOT_TOKENS.get(dom, set())
         distinguishing = [
             lt
@@ -516,27 +616,39 @@ def _build_taxonomy_index_from_rows(
             if lt not in root_set and lt not in _FORMAT_FILLER_TOKENS and lt not in {"s", "of", "the", "a", "for", "with"}
         ]
         species_lemmas = [lt for lt in lemma_tokens if lt in _FLOWER_SPECIES_LEMMAS] if dom == "flower" else []
+        pm_gender = _infer_pm_gender(low, csv_gender) if dom == "portrait_model" else "unspecified"
+        pm_is_sensitive = bool(_RE_PM_SENSITIVE.search(low)) if dom == "portrait_model" else False
+        pm_is_multi = bool(_RE_PM_MULTI.search(low)) if dom == "portrait_model" else False
+        pm_is_headshot = bool(_RE_PM_HEADSHOT.search(low)) if dom == "portrait_model" else False
         idx = len(entries)
-        entries.append(
-            {
-                "tag": tag,
-                "lower": tag.lower(),
-                "domain": dom,
-                "is_soft": is_soft,
-                "is_system_meta": tag.lower() in _SYSTEM_META_EXACT_LOWER,
-                "has_wallpaper_token": any(t in _WALLPAPER_FORMAT_TOKENS for t in raw_tokens),
-                "raw_tokens": raw_tokens,
-                "lemma_tokens": lemma_tokens,
-                "norm_lemma_tuple": tuple(lemma_tokens),
-                "distinguishing": distinguishing,
-                "species_lemmas": species_lemmas,
-                "n_words": len(lemma_tokens),
-                "count": count,
-                "log_pop": math.log1p(count),
-            }
-        )
-        canonical_by_lower[tag.lower()] = tag
-        domain_by_lower[tag.lower()] = dom
+        entry_obj = {
+            "tag": tag,
+            "lower": low,
+            "domain": dom,
+            "is_soft": is_soft,
+            "is_system_meta": low in _SYSTEM_META_EXACT_LOWER,
+            "model_group": model_group,
+            "gender": csv_gender,
+            "auto_map_policy": auto_map_policy,
+            "is_review_hold": is_review_hold,
+            "pm_gender": pm_gender,
+            "pm_is_sensitive": pm_is_sensitive,
+            "pm_is_multi": pm_is_multi,
+            "pm_is_headshot": pm_is_headshot,
+            "has_wallpaper_token": any(t in _WALLPAPER_FORMAT_TOKENS for t in raw_tokens),
+            "raw_tokens": raw_tokens,
+            "lemma_tokens": lemma_tokens,
+            "norm_lemma_tuple": tuple(lemma_tokens),
+            "distinguishing": distinguishing,
+            "species_lemmas": species_lemmas,
+            "n_words": len(lemma_tokens),
+            "count": count,
+            "log_pop": math.log1p(count),
+        }
+        entries.append(entry_obj)
+        canonical_by_lower[low] = tag
+        domain_by_lower[low] = dom
+        entry_by_lower[low] = entry_obj
         domain_counts[dom] = domain_counts.get(dom, 0) + 1
         l_key = tuple(lemma_tokens)
         if l_key not in canonical_by_lemma_tuple:
@@ -552,6 +664,7 @@ def _build_taxonomy_index_from_rows(
         "total_rows": total_rows,
         "clean_tags": len(entries),
         "soft_tags": int(domain_counts.get("soft_universal", 0)),
+        "review_hold_tags": review_hold_count,
         "filtered_noise": max(0, total_rows - len(entries)),
         "domain_counts": domain_counts,
         "top_tags": sample_tags,
@@ -559,6 +672,7 @@ def _build_taxonomy_index_from_rows(
         "canonical_by_lower": canonical_by_lower,
         "canonical_by_lemma_tuple": canonical_by_lemma_tuple,
         "domain_by_lower": domain_by_lower,
+        "entry_by_lower": entry_by_lower,
         "by_lemma_token": by_lemma_token,
     }
 
@@ -581,6 +695,7 @@ def _load_taxonomy_index(csv_path: Path = TAG_TAXONOMY_CSV_PATH) -> Dict[str, An
             "total_rows": 0,
             "clean_tags": 0,
             "soft_tags": 0,
+            "review_hold_tags": 0,
             "filtered_noise": 0,
             "domain_counts": {},
             "top_tags": [],
@@ -588,6 +703,7 @@ def _load_taxonomy_index(csv_path: Path = TAG_TAXONOMY_CSV_PATH) -> Dict[str, An
             "canonical_by_lower": {},
             "canonical_by_lemma_tuple": {},
             "domain_by_lower": {},
+            "entry_by_lower": {},
             "by_lemma_token": {},
         }
 
@@ -629,6 +745,7 @@ def get_tag_taxonomy_stats(csv_path: Path = TAG_TAXONOMY_CSV_PATH) -> Dict[str, 
         "total_rows": int(idx["total_rows"]),
         "clean_tags": int(idx["clean_tags"]),
         "soft_tags": int(idx["soft_tags"]),
+        "review_hold_tags": int(idx.get("review_hold_tags", 0)),
         "filtered_noise": int(idx["filtered_noise"]),
         "domain_counts": dict(idx["domain_counts"]),
         "top_tags": list(idx["top_tags"]),
@@ -654,9 +771,10 @@ def search_taxonomy_tags(
     kind_filter = str(kind or "all").strip().lower()
     max_res = max(1, min(60, int(limit or 20)))
 
-    matches: List[Tuple[int, int, str, str, bool]] = []
+    matches: List[Tuple[int, int, str, str, bool, bool]] = []
     for e in entries:
         is_soft = bool(e["is_soft"])
+        is_hold = bool(e.get("is_review_hold"))
         if kind_filter == "soft" and not is_soft:
             continue
         if kind_filter == "hard" and is_soft:
@@ -679,12 +797,12 @@ def search_taxonomy_tags(
         else:
             rank = 0 if e["n_words"] <= 2 else 1
 
-        matches.append((rank, len(e["tag"]), e["tag"], e["domain"], is_soft))
+        matches.append((rank, len(e["tag"]), e["tag"], e["domain"], is_soft, is_hold))
 
     matches.sort(key=lambda item: (item[0], item[1], item[2]))
     return [
-        {"tag": t, "domain": d, "is_soft": s}
-        for _, _, t, d, s in matches[:max_res]
+        {"tag": t, "domain": d, "is_soft": s, "review_hold": h}
+        for _, _, t, d, s, h in matches[:max_res]
     ]
 
 
@@ -729,8 +847,9 @@ def _is_entry_allowed_for_domain(
     *,
     is_wallpaper_job: bool,
     pt_anchor_lemmas: Set[str],
+    portrait_ctx: Optional[Dict[str, Any]] = None,
 ) -> bool:
-    if entry.get("is_system_meta"):
+    if entry.get("is_system_meta") or entry.get("is_review_hold"):
         return False
     if entry.get("has_wallpaper_token") and not is_wallpaper_job:
         return False
@@ -744,7 +863,28 @@ def _is_entry_allowed_for_domain(
             and bool(pt_anchor_lemmas)
             and any(lt in pt_anchor_lemmas for lt in entry["lemma_tokens"] if lt not in _FORMAT_FILLER_TOKENS)
         )
-    return entry["domain"] == job_domain
+    if entry["domain"] != job_domain:
+        return False
+    if job_domain == "portrait_model" and portrait_ctx:
+        # 1. Gender Gate
+        job_gender = str(portrait_ctx.get("pm_gender") or "any")
+        ent_gender = str(entry.get("pm_gender") or "unspecified")
+        if job_gender == "male" and ent_gender == "female":
+            return False
+        if job_gender == "female" and ent_gender == "male":
+            return False
+        if job_gender == "multi" and ent_gender in ("male", "female") and not entry.get("pm_is_multi"):
+            return False
+        # 2. Sensitive Sub-Niche Gate (bikini / swimsuit / lingerie / underwear / boudoir / gravure)
+        if entry.get("pm_is_sensitive") and not portrait_ctx.get("pm_allow_sensitive"):
+            return False
+        # 3. Multi-person Gate (couple / duo / family)
+        if entry.get("pm_is_multi") and not portrait_ctx.get("pm_allow_multi"):
+            return False
+        # 4. Headshot Gate (corporate / actor / headshot)
+        if entry.get("pm_is_headshot") and not portrait_ctx.get("pm_is_headshot"):
+            return False
+    return True
 
 
 def _is_soft_tag_applicable_for_domain(
@@ -764,6 +904,7 @@ def _is_soft_tag_applicable_for_domain(
         "nail",
         "living_room",
         "fashion",
+        "portrait_model",
         "flower",
         "car_vehicle",
         "nature_landscape",
@@ -772,6 +913,7 @@ def _is_soft_tag_applicable_for_domain(
     if low == "sports" and not has_real_sport and job_domain in (
         "nail",
         "living_room",
+        "portrait_model",
         "flower",
         "nature_landscape",
         "tattoo",
@@ -781,6 +923,7 @@ def _is_soft_tag_applicable_for_domain(
         "nail",
         "living_room",
         "fashion",
+        "portrait_model",
         "car_vehicle",
         "nature_landscape",
         "flower",
@@ -792,6 +935,7 @@ def _is_soft_tag_applicable_for_domain(
         "nail",
         "tattoo",
         "fashion",
+        "portrait_model",
         "animal",
         "flower",
         "car_vehicle",
@@ -942,6 +1086,14 @@ def rank_csv_tag_candidates(
     has_cosmic_space = bool(_HAS_COSMIC_SPACE_RE.search(all_raw_unscrubbed))
     has_real_sport = bool(_HAS_REAL_SPORT_RE.search(all_raw_unscrubbed))
     has_explicit_backdrop = bool(_EXPLICIT_BACKDROP_RE.search(all_raw_unscrubbed))
+    portrait_ctx = (
+        _extract_portrait_context(
+            f"{raw_pt} {raw_theme} {fixed_subject_tags}".lower(),
+            all_raw_unscrubbed.lower(),
+        )
+        if job_domain == "portrait_model"
+        else None
+    )
 
     z1_real = _tokenize_lemma(zone1_clean)
     z2_real = _tokenize_lemma(zone2_clean)
@@ -984,6 +1136,7 @@ def rank_csv_tag_candidates(
             job_domain,
             is_wallpaper_job=is_wallpaper_job,
             pt_anchor_lemmas=pt_anchor_lemmas,
+            portrait_ctx=portrait_ctx,
         ):
             continue
 
@@ -1143,6 +1296,27 @@ def build_vision_tag_vocabulary(
     slots_needed = max(1, min(6, int(max_tags or 5) - len(already_pinned)))
 
     gen_obj = generation if isinstance(generation, dict) else {}
+    portrait_ctx: Optional[Dict[str, Any]] = None
+    if job_domain == "portrait_model":
+        va_gen = gen_obj.get("variation_axes") if isinstance(gen_obj.get("variation_axes"), dict) else {}
+        all_pm_text = " ".join(
+            str(x or "")
+            for x in (
+                raw_pt,
+                raw_theme,
+                " ".join(fixed_subs_list),
+                va_gen.get("custom_axis"),
+                va_gen.get("custom_axis_2"),
+                gen_obj.get("title"),
+                gen_obj.get("alt_text"),
+                gen_obj.get("description"),
+                _NEGATION_CLAUSE_RE.sub(" ", str(gen_obj.get("prompt_final") or "")),
+            )
+        ).lower()
+        portrait_ctx = _extract_portrait_context(
+            f"{raw_pt} {raw_theme} {' '.join(fixed_subs_list)}".lower(),
+            all_pm_text,
+        )
     tier1_hits = rank_csv_tag_candidates(job, gen_obj, limit=30, csv_path=csv_path)
     tier1_rank_by_lower: Dict[str, int] = {t.lower(): i for i, t in enumerate(tier1_hits)}
 
@@ -1159,13 +1333,14 @@ def build_vision_tag_vocabulary(
 
     for entry in entries:
         e_low = entry["lower"]
-        if e_low in pinned_lower or entry.get("is_system_meta"):
+        if e_low in pinned_lower or entry.get("is_system_meta") or entry.get("is_review_hold"):
             continue
         if not _is_entry_allowed_for_domain(
             entry,
             job_domain,
             is_wallpaper_job=is_wallpaper_job,
             pt_anchor_lemmas=pt_anchor_lemmas,
+            portrait_ctx=portrait_ctx,
         ):
             continue
 
@@ -1273,6 +1448,7 @@ def select_and_format_mapped_tags(
     has_cosmic_space: bool = False,
     has_real_sport: bool = False,
     has_explicit_backdrop: bool = False,
+    portrait_ctx: Optional[Dict[str, Any]] = None,
     csv_path: Path = TAG_TAXONOMY_CSV_PATH,
 ) -> str:
     """
@@ -1287,6 +1463,7 @@ def select_and_format_mapped_tags(
     idx = _load_taxonomy_index(csv_path)
     by_lower: Dict[str, str] = idx["canonical_by_lower"]
     dom_by_lower: Dict[str, str] = idx["domain_by_lower"]
+    entry_by_lower: Dict[str, Dict[str, Any]] = idx.get("entry_by_lower") or {}
     safe_max = max(1, min(10, int(max_tags or 5)))
 
     chosen: List[str] = []
@@ -1347,6 +1524,9 @@ def select_and_format_mapped_tags(
             e_low = exact.lower()
             if e_low in _SYSTEM_META_EXACT_LOWER:
                 continue
+            cand_entry = entry_by_lower.get(e_low)
+            if cand_entry and cand_entry.get("is_review_hold"):
+                continue
             cand_dom = dom_by_lower.get(e_low, "other_hard")
             if cand_dom == "soft_universal":
                 if not _is_soft_tag_applicable_for_domain(
@@ -1360,6 +1540,14 @@ def select_and_format_mapped_tags(
                     continue
             else:
                 if cand_dom != job_domain:
+                    continue
+                if cand_entry and not _is_entry_allowed_for_domain(
+                    cand_entry,
+                    job_domain,
+                    is_wallpaper_job=is_wallpaper_job,
+                    pt_anchor_lemmas=pt_anchor_lemmas or set(_tokenize_lemma(primary_tag)),
+                    portrait_ctx=portrait_ctx,
+                ):
                     continue
                 if job_domain == "other_hard":
                     anchors = pt_anchor_lemmas or set(_tokenize_lemma(primary_tag))
@@ -1456,6 +1644,27 @@ def map_tags_for_generation(
         has_explicit_backdrop,
     ) = _extract_context_flags(job, generation)
     raw_pt_or_theme = raw_pt or raw_theme
+    portrait_ctx: Optional[Dict[str, Any]] = None
+    if job_domain == "portrait_model":
+        va_gen = generation.get("variation_axes") if isinstance(generation.get("variation_axes"), dict) else {}
+        all_pm_text = " ".join(
+            str(x or "")
+            for x in (
+                raw_pt,
+                raw_theme,
+                " ".join(fixed_subs),
+                va_gen.get("custom_axis"),
+                va_gen.get("custom_axis_2"),
+                generation.get("title"),
+                generation.get("alt_text"),
+                generation.get("description"),
+                _NEGATION_CLAUSE_RE.sub(" ", str(generation.get("prompt_final") or "")),
+            )
+        ).lower()
+        portrait_ctx = _extract_portrait_context(
+            f"{raw_pt} {raw_theme} {' '.join(fixed_subs)}".lower(),
+            all_pm_text,
+        )
 
     candidates = rank_csv_tag_candidates(
         job,
@@ -1476,5 +1685,6 @@ def map_tags_for_generation(
         has_cosmic_space=has_cosmic_space,
         has_real_sport=has_real_sport,
         has_explicit_backdrop=has_explicit_backdrop,
+        portrait_ctx=portrait_ctx,
         csv_path=csv_path,
     )

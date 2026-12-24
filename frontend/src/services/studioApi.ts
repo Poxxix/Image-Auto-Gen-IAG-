@@ -1758,6 +1758,7 @@ export const TAG_DOMAIN_OPTIONS: ReadonlyArray<TagDomainOption> = [
   { id: "living_room", label: "Living Room / Interior" },
   { id: "tattoo", label: "Tattoo / Ink" },
   { id: "fashion", label: "Fashion / Apparel" },
+  { id: "portrait_model", label: "Portrait / Model / Poses" },
   { id: "car_vehicle", label: "Car / Vehicle" },
   { id: "art_drawing", label: "Art / Painting / Drawing" },
   { id: "flower", label: "Flower / Botanical" },
