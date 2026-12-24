@@ -77,6 +77,7 @@ SCHEMA: Dict[str, str] = {
             primary_tag TEXT DEFAULT '',
             subject_tags_json TEXT DEFAULT '[]',
             tag_domain TEXT DEFAULT 'auto',
+            reverse_prompt_config_json TEXT DEFAULT '{}',
             category TEXT DEFAULT '',
             filename_style TEXT DEFAULT 'picassy_slug',
             preferred_cdp_slot INTEGER DEFAULT 0,
@@ -469,6 +470,33 @@ class DatabaseManager:
             conn.execute(
                 'UPDATE "references" SET title = ? WHERE id = ?',
                 (title.strip(), ref_id),
+            )
+        return self.get_reference(ref_id)
+
+    def update_reference_metadata(
+        self,
+        ref_id: int,
+        patch: Dict[str, Any],
+    ) -> Optional[Dict[str, Any]]:
+        if not ref_id or not isinstance(patch, dict):
+            return self.get_reference(ref_id) if ref_id else None
+        with self._conn() as conn:
+            row = conn.execute(
+                'SELECT metadata_json FROM "references" WHERE id = ?',
+                (ref_id,),
+            ).fetchone()
+            if not row:
+                return None
+            try:
+                cur_meta = json.loads(row["metadata_json"] or "{}")
+                if not isinstance(cur_meta, dict):
+                    cur_meta = {}
+            except Exception:
+                cur_meta = {}
+            cur_meta.update(patch)
+            conn.execute(
+                'UPDATE "references" SET metadata_json = ? WHERE id = ?',
+                (json.dumps(cur_meta, ensure_ascii=False), ref_id),
             )
         return self.get_reference(ref_id)
 
@@ -1069,6 +1097,11 @@ class DatabaseManager:
         except Exception:
             data["subject_tags"] = []
         data["tag_domain"] = str(data.get("tag_domain") or "auto").strip() or "auto"
+        try:
+            raw_rpc = json.loads(data.get("reverse_prompt_config_json") or "{}")
+            data["reverse_prompt_config"] = raw_rpc if isinstance(raw_rpc, dict) else {}
+        except Exception:
+            data["reverse_prompt_config"] = {}
         data["category"] = (data.get("category") or "").strip()
         data["filename_style"] = normalize_filename_style(
             data.get("filename_style"), default="picassy_slug"
@@ -1173,6 +1206,7 @@ class DatabaseManager:
         primary_tag: str = "",
         subject_tags: Optional[List[str]] = None,
         tag_domain: str = "auto",
+        reverse_prompt_config: Optional[Dict[str, Any]] = None,
         category: str = "",
         filename_style: str = "picassy_slug",
         preferred_cdp_slot: int = 0,
@@ -1234,13 +1268,13 @@ class DatabaseManager:
                     subject_focus, subject_focus_weights_json, run_mode,
                     target_count, batch_size, session_cap, cycle_references,
                     aspect_ratio, aspect_ratio_weights_json, metadata_language, metadata_export_mode, include_prompt_csv,
-                    export_image_format, primary_tag, subject_tags_json, tag_domain, category, filename_style,
+                    export_image_format, primary_tag, subject_tags_json, tag_domain, reverse_prompt_config_json, category, filename_style,
                     preferred_cdp_slot, active_cdp_slot,
                     caption_prompt, use_ai_caption_prompt, optimize_prompt_english,
                     model, export_dir, preset_id, fixed_elements_json,
                     variation_axes_json, reference_ids_json, status,
                     current_step, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     clean_theme,
@@ -1266,6 +1300,7 @@ class DatabaseManager:
                     clean_primary_tag,
                     json.dumps(clean_subject_tags, ensure_ascii=False),
                     clean_tag_domain,
+                    json.dumps(reverse_prompt_config or {}, ensure_ascii=False),
                     clean_category,
                     clean_filename_style,
                     clean_pref_slot,
@@ -1503,6 +1538,10 @@ class DatabaseManager:
             updates["subject_tags_json"] = json.dumps(clean_st, ensure_ascii=False)
         if "tag_domain" in updates:
             updates["tag_domain"] = str(updates["tag_domain"] or "auto").strip() or "auto"
+        if "reverse_prompt_config" in fields and fields["reverse_prompt_config"] is not None:
+            updates["reverse_prompt_config_json"] = json.dumps(
+                fields["reverse_prompt_config"], ensure_ascii=False
+            )
 
         cols = ", ".join(f"{k} = ?" for k in updates)
         with self._conn() as conn:

@@ -26,6 +26,7 @@ import { StudioPanel, StudioButton, StudioBadge } from "@/components/shared/Stud
 import { BrandIcon } from "@/components/shared/BrandIcon"
 import { SubjectTagsPicker } from "@/components/shared/SubjectTagsPicker"
 import { ExternalAiImportDialog } from "@/components/studio/ExternalAiImportDialog"
+import { ReversePromptPanel } from "@/components/studio/ReversePromptPanel"
 import { ReferenceProfileEditorDialog } from "@/components/studio/ReferenceProfileEditorDialog"
 import {
   Dialog,
@@ -44,6 +45,7 @@ import {
 import { Switch } from "@/components/ui/switch"
 import {
   CARRIER_OVERRIDE_OPTIONS,
+  DEFAULT_REVERSE_PROMPT_CONFIG,
   DEFAULT_SUBJECT_FOCUS_WEIGHTS,
   EXPORT_IMAGE_FORMAT_OPTIONS,
   REALISM_MODE_OPTIONS,
@@ -59,6 +61,7 @@ import {
   getRecommendedRealismModeForCategory,
   getRecommendedRefModeForCategory,
   getReferenceImageUrl,
+  normalizeReversePromptConfig,
   rebalanceFocusWeights,
   resolveDefaultIncludePromptCsv,
   searchTaxonomyTags,
@@ -85,6 +88,7 @@ import {
   type ProviderModel,
   type ReferenceItem,
   type ReferenceMode,
+  type ReversePromptConfig,
   type RunMode,
   type StudioPreset,
   type StudioSettings,
@@ -321,6 +325,14 @@ export function CreateScreen({
     React.useState<ReferenceStrengthMode>("balanced")
   const [carrierOverride, setCarrierOverride] =
     React.useState<CarrierOverrideMode>("auto")
+  const [reverseConfig, setReverseConfig] =
+    React.useState<ReversePromptConfig>({
+      ...DEFAULT_REVERSE_PROMPT_CONFIG,
+      mutation_levels: { ...DEFAULT_REVERSE_PROMPT_CONFIG.mutation_levels },
+    })
+  const [refPickerTab, setRefPickerTab] = React.useState<
+    "all" | "local_upload" | "pinterest"
+  >("all")
   const [editingProfileModeId, setEditingProfileModeId] =
     React.useState<ReferenceStrengthMode | null>(null)
   const [preflightOpen, setPreflightOpen] = React.useState(false)
@@ -589,6 +601,9 @@ export function CreateScreen({
     setCarrierOverride(
       (editingJob.carrier_override as CarrierOverrideMode) || "auto"
     )
+    if (editingJob.reverse_prompt_config) {
+      setReverseConfig(normalizeReversePromptConfig(editingJob.reverse_prompt_config))
+    }
     setSelectedRefIds(editingJob.reference_ids || [])
     setRunMode(editingJob.run_mode || "fixed")
     setTargetCount(editingJob.target_count || 6)
@@ -1045,6 +1060,8 @@ export function CreateScreen({
       reference_mode: referenceMode,
       reference_strength: referenceStrength,
       carrier_override: carrierOverride,
+      reverse_prompt_config:
+        referenceMode === "ref_to_prompt" ? reverseConfig : undefined,
       realism_mode: realismMode,
       subject_focus: subjectFocus,
       subject_focus_weights: subjectFocusWeights,
@@ -1163,11 +1180,21 @@ export function CreateScreen({
     if (referenceMode === "pinterest") {
       return references.filter((r) => r.source_type === "pinterest")
     }
+    if (referenceMode === "ref_to_prompt") {
+      if (refPickerTab === "local_upload") {
+        return references.filter((r) => r.source_type === "local_upload")
+      }
+      if (refPickerTab === "pinterest") {
+        return references.filter((r) => r.source_type === "pinterest")
+      }
+      return references
+    }
     return []
-  }, [references, referenceMode])
+  }, [references, referenceMode, refPickerTab])
 
   const referenceUnsupported =
     referenceMode !== "prompt_only" &&
+    referenceMode !== "ref_to_prompt" &&
     selectedRefIds.length > 0 &&
     currentModelInfo &&
     !currentModelInfo.supports_reference_image
@@ -1183,6 +1210,7 @@ export function CreateScreen({
 
   const isRefPresetOff =
     referenceMode !== "prompt_only" &&
+    referenceMode !== "ref_to_prompt" &&
     (!usePresetInRef || selectedPresetId === REFERENCE_ADAPTIVE_PRESET_ID)
 
   const activePresetLabel = isRefPresetOff
@@ -1708,13 +1736,19 @@ export function CreateScreen({
                     </span>
                   </div>
 
-                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4">
                     {[
                       {
                         id: "prompt_only" as ReferenceMode,
                         label: "Pure prompt",
                         sub: "Text brief & variation axes only",
                         icon: <Sparkle size={15} />,
+                      },
+                      {
+                        id: "ref_to_prompt" as ReferenceMode,
+                        label: "Ref → Prompt",
+                        sub: "AI đọc ảnh mẫu → biến đổi prompt → vẽ thuần prompt",
+                        icon: <MagicWand size={15} />,
                       },
                       {
                         id: "local_upload" as ReferenceMode,
@@ -1766,7 +1800,41 @@ export function CreateScreen({
 
                 {referenceMode !== "prompt_only" && (
                   <div className="flex flex-col gap-4 pt-1">
-                    {/* 6 Intent-Based Reference Modes + Edit & Reset */}
+                    {referenceMode === "ref_to_prompt" ? (
+                      <div className="flex flex-col gap-2.5">
+                        <ReversePromptPanel
+                          value={reverseConfig}
+                          onChange={setReverseConfig}
+                        />
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="text-[11px] text-[#737373] mr-1">
+                            Nguồn ảnh mẫu:
+                          </span>
+                          {(
+                            [
+                              ["all", "All refs"],
+                              ["local_upload", "Uploaded"],
+                              ["pinterest", "Pinterest"],
+                            ] as const
+                          ).map(([tabId, tabLabel]) => (
+                            <button
+                              key={tabId}
+                              type="button"
+                              onClick={() => setRefPickerTab(tabId)}
+                              className={cn(
+                                "rounded border px-2.5 py-1 text-[11px] font-medium cursor-pointer",
+                                refPickerTab === tabId
+                                  ? "border-[#FAFAFA] bg-[#FAFAFA] text-[#121212] font-semibold"
+                                  : "border-[#2E2E2E] bg-[#171717] text-[#A3A3A3] hover:text-[#F5F5F5]"
+                              )}
+                            >
+                              {tabLabel}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    ) : (
+                    /* 6 Intent-Based Reference Modes + Edit & Reset */
                     <div className="flex flex-col gap-2.5">
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <label className="text-xs font-medium text-[#F5F5F5]">
@@ -1908,8 +1976,11 @@ export function CreateScreen({
                         </div>
                       </div>
                     </div>
+                    )}
 
-                    {referenceMode === "local_upload" ? (
+                    {referenceMode === "local_upload" ||
+                    (referenceMode === "ref_to_prompt" &&
+                      refPickerTab !== "pinterest") ? (
                       <div
                         onDragOver={(e) => {
                           e.preventDefault()
@@ -3750,7 +3821,9 @@ export function CreateScreen({
               <span className="font-medium text-[#F5F5F5] text-right">
                 {referenceMode === "prompt_only"
                   ? "Pure prompt (no reference images)"
-                  : `${selectedRefIds.length} ref(s) · ${
+                  : referenceMode === "ref_to_prompt"
+                    ? `${selectedRefIds.length} ref(s) → Ref → Prompt (${reverseConfig.engine} · ${reverseConfig.preset}${reverseConfig.mix_variation_axes ? " + axes" : ""})`
+                    : `${selectedRefIds.length} ref(s) · ${
                       referenceProfiles?.[referenceStrength]?.label ||
                       REFERENCE_STRENGTH_OPTIONS.find((o) => o.id === referenceStrength)
                         ?.label ||

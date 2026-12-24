@@ -406,6 +406,7 @@ def run_cdp_batch_text_turn_isolated(
     batch_prompt: str,
     cdp_port: Optional[int] = None,
     timeout_sec: float = 45.0,
+    reference_path: Optional[str] = None,
     should_abort: Optional[Callable[[], bool]] = None,
 ) -> str:
     done = run_cdp_worker_task(
@@ -415,9 +416,10 @@ def run_cdp_batch_text_turn_isolated(
             "batch_prompt": batch_prompt,
             "cdp_port": cdp_port,
             "timeout_sec": timeout_sec,
+            "reference_path": reference_path,
         },
-        watchdog_sec=32.0,
-        hard_timeout_sec=max(55.0, timeout_sec + 15.0),
+        watchdog_sec=36.0 if reference_path else 32.0,
+        hard_timeout_sec=max(55.0, timeout_sec + 20.0),
         should_abort=should_abort,
     )
     return str(done.get("text") or "").strip()
@@ -497,6 +499,7 @@ def _worker_entrypoint() -> None:
                 timeout_sec=float(payload.get("timeout_sec") or 45.0),
                 heartbeat_fn=lambda: _emit("heartbeat"),
                 cdp_port=payload.get("cdp_port"),
+                reference_path=payload.get("reference_path"),
             )
             _emit("done", text=raw_text or "")
             return

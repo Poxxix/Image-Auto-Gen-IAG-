@@ -31,6 +31,7 @@ from modules.image_providers import (
     list_cdp_slots_status,
 )
 from modules.metadata_writer import write_batch_job_metadata, write_generation_metadata
+from modules.reverse_prompt import reverse_prompt_single_turn
 from modules.tag_mapper import build_vision_tag_vocabulary
 from modules.prompt_planner import (
     compose_prompt_from_axes,
@@ -584,6 +585,7 @@ class JobRunner:
             subject_focus=str(job.get("subject_focus") or "balanced"),
             subject_focus_weights=job.get("subject_focus_weights"),
             aspect_ratio_weights=job.get("aspect_ratio_weights"),
+            reverse_prompt_config=job.get("reverse_prompt_config"),
         )
         db.create_generations_bulk(job_id, new_turns)
         db.log_activity(
@@ -720,15 +722,20 @@ class JobRunner:
             return False
 
         all_fp = db.list_job_generation_fingerprints(job_id)
-        prior_same_prompt = [
-            g
-            for g in all_fp
-            if g["id"] != gen_id
-            and g["index_num"] < idx
-            and (g.get("prompt_final") or "").strip().lower()
-            == (gen.get("prompt_final") or "").strip().lower()
-            and g.get("reference_id") == gen.get("reference_id")
-        ]
+        is_ref_to_prompt_job = str(job.get("reference_mode") or "") == "ref_to_prompt"
+        prior_same_prompt = (
+            []
+            if is_ref_to_prompt_job
+            else [
+                g
+                for g in all_fp
+                if g["id"] != gen_id
+                and g["index_num"] < idx
+                and (g.get("prompt_final") or "").strip().lower()
+                == (gen.get("prompt_final") or "").strip().lower()
+                and g.get("reference_id") == gen.get("reference_id")
+            ]
+        )
         if prior_same_prompt and not gen.get("is_locked"):
             mutated = mutate_generation_variation(
                 job,
@@ -785,6 +792,7 @@ class JobRunner:
         ref_strength = str(job.get("reference_strength") or "balanced")
         soft_sim_accept = prev_sim_fails >= 1
 
+        is_ref_to_prompt = str(job.get("reference_mode") or "") == "ref_to_prompt"
         active_prompt = gen["prompt_final"]
         active_ratio = str(
             gen.get("aspect_ratio")
@@ -792,31 +800,81 @@ class JobRunner:
             or job.get("aspect_ratio")
             or "1:1"
         )
-        active_ref_path = None if drop_ref_now else ref_path
-        if drop_ref_now and ref_path:
-            active_prompt = compose_prompt_from_axes(
-                theme=job["theme"],
-                base_prompt=job.get("base_prompt") or "",
-                aspect_ratio=active_ratio,
-                fixed_elements=gen.get("fixed_elements") or (job.get("fixed_elements") or {}),
-                turn_axes=gen.get("variation_axes") or {},
-                has_reference=False,
-                reference_reused=False,
-                reference_strength=str(job.get("reference_strength") or "balanced"),
-                variation_number=idx,
-                strong_variation=True,
-                enabled_axes=(job.get("variation_axes") or {}).get("enabled_axes"),
-                custom_axis_label=str((job.get("variation_axes") or {}).get("custom_axis_label") or "Custom Variation"),
-                category=str(job.get("category") or ""),
-                realism_mode=job.get("realism_mode"),
-                subject_focus=str(
-                    (gen.get("variation_axes") or {}).get("focus_tier")
-                    or job.get("subject_focus")
-                    or "balanced"
-                ),
-            )
-            gen = db.update_generation(gen_id, prompt_final=active_prompt) or gen
-            _log("Retrying with style-DNA prompt only (dropped sticky input reference).")
+        if is_ref_to_prompt:
+            # Always generate pure prompt (NEVER attach raw ref image during Turn-1 draw!)
+            active_ref_path = None
+            cur_axes_rt = dict(gen.get("variation_axes") or {})
+            if ref_path and not bool(cur_axes_rt.get("reverse_prompt_ready")):
+                _log(f"Turn-0 Ref #{ref_obj.get('id')} -> extracting Vibe-First DNA & prompt...")
+                rev_res = reverse_prompt_single_turn(
+                    job=job,
+                    generation=gen,
+                    ref_obj=ref_obj,
+                    settings=settings,
+                    cdp_port=cdp_port,
+                    should_abort=lambda: self._should_abort_turn(job_id, gen_id),
+                    log_fn=_log,
+                )
+                if rev_res.get("prompt_final"):
+                    active_prompt = str(rev_res["prompt_final"])
+                    active_ratio = str(rev_res.get("aspect_ratio") or active_ratio)
+                    cur_axes_rt["reverse_prompt_ready"] = True
+                    cur_axes_rt["reverse_prompt_source"] = str(rev_res.get("source") or "muse_cdp")
+                    cur_axes_rt["aspect_ratio"] = active_ratio
+                    gen = (
+                        db.update_generation(
+                            gen_id,
+                            prompt_final=active_prompt,
+                            aspect_ratio=active_ratio,
+                            variation_axes=cur_axes_rt,
+                        )
+                        or gen
+                    )
+                    cache_note = " (cached DNA)" if rev_res.get("used_cache") else ""
+                    _log(
+                        f"Turn-0 Ref #{ref_obj.get('id')} -> Vibe-First prompt ready via {cur_axes_rt['reverse_prompt_source']}{cache_note} ({active_ratio})."
+                    )
+                else:
+                    err_msg = (
+                        f"Turn-0 reverse-prompt analysis failed on Ref #{ref_obj.get('id')} — "
+                        "queued for automatic retry (skipped drawing unanalyzed placeholder)."
+                    )
+                    db.update_generation(gen_id, status="failed", error=err_msg)
+                    db.log_activity(
+                        f"[Slot #{slot_id}] {err_msg}",
+                        level="WARN",
+                        stage="GENERATE",
+                        job_id=job_id,
+                        generation_id=gen_id,
+                    )
+                    sync_job_manifest(job_id, rewrite_all_sidecars=False)
+                    return True
+        else:
+            active_ref_path = None if drop_ref_now else ref_path
+            if drop_ref_now and ref_path:
+                active_prompt = compose_prompt_from_axes(
+                    theme=job["theme"],
+                    base_prompt=job.get("base_prompt") or "",
+                    aspect_ratio=active_ratio,
+                    fixed_elements=gen.get("fixed_elements") or (job.get("fixed_elements") or {}),
+                    turn_axes=gen.get("variation_axes") or {},
+                    has_reference=False,
+                    reference_reused=False,
+                    reference_strength=str(job.get("reference_strength") or "balanced"),
+                    variation_number=idx,
+                    strong_variation=True,
+                    enabled_axes=(job.get("variation_axes") or {}).get("enabled_axes"),
+                    custom_axis_label=str((job.get("variation_axes") or {}).get("custom_axis_label") or "Custom Variation"),
+                    category=str(job.get("category") or ""),
+                    realism_mode=job.get("realism_mode"),
+                    subject_focus=str(
+                        (gen.get("variation_axes") or {}).get("focus_tier")
+                        or job.get("subject_focus")
+                        or "balanced"
+                    ),
+                )
+                gen = db.update_generation(gen_id, prompt_final=active_prompt) or gen
+                _log("Retrying with style-DNA prompt only (dropped sticky input reference).")
 
         export_mode_pref = normalize_metadata_export_mode(
             job.get("metadata_export_mode"), default="csv"

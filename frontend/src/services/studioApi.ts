@@ -1,6 +1,188 @@
 export type StudioTab = "create" | "plan" | "run" | "gallery" | "settings"
 
-export type ReferenceMode = "prompt_only" | "local_upload" | "pinterest"
+export type ReferenceMode = "prompt_only" | "local_upload" | "pinterest" | "ref_to_prompt"
+export type ReverseMutationLevel = "lock" | "shift" | "wild"
+export type ReversePromptEngine = "muse_cdp" | "vision_api" | "muse_only"
+export type ReverseDnaField =
+  | "era_medium_aesthetic"
+  | "color_tone_optics"
+  | "lighting_mood"
+  | "framing_camera"
+  | "subject_cast"
+  | "pose_expression"
+  | "outfit_and_scene"
+
+export interface ReversePromptConfig {
+  engine: ReversePromptEngine
+  preset: string
+  mix_variation_axes: boolean
+  match_ref_orientation: boolean
+  mutation_levels: Record<ReverseDnaField, ReverseMutationLevel>
+  extra_instruction?: string
+}
+
+export interface ReversePromptPreset {
+  id: string
+  label: string
+  description: string
+  mutation_levels: Record<ReverseDnaField, ReverseMutationLevel>
+}
+
+export const REVERSE_DNA_FIELD_LABELS: Array<{ id: ReverseDnaField; label: string }> = [
+  { id: "era_medium_aesthetic", label: "Era / Medium" },
+  { id: "color_tone_optics", label: "Color / Optics" },
+  { id: "lighting_mood", label: "Lighting / Mood" },
+  { id: "framing_camera", label: "Framing / Camera" },
+  { id: "subject_cast", label: "Subject / Cast" },
+  { id: "pose_expression", label: "Pose / Expression" },
+  { id: "outfit_and_scene", label: "Outfit & Scene" },
+]
+
+export const REVERSE_PROMPT_PRESETS_FALLBACK: ReversePromptPreset[] = [
+  {
+    id: "editorial_vibe_lock",
+    label: "Editorial · Vibe Lock",
+    description: "Khóa chặt chất ảnh/thập niên, màu/quang học, ánh sáng, bố cục & dáng; đổi mặt mẫu và biến nhẹ đồ/nền cùng tông sáng.",
+    mutation_levels: {
+      era_medium_aesthetic: "lock",
+      color_tone_optics: "lock",
+      lighting_mood: "lock",
+      framing_camera: "lock",
+      subject_cast: "shift",
+      pose_expression: "lock",
+      outfit_and_scene: "shift",
+    },
+  },
+  {
+    id: "pose_study_lock",
+    label: "Pose Study · Lock Geometry",
+    description: "Khóa chặt hình học tư thế, góc máy & chất quang học; đổi mạnh người mẫu và đổi nhẹ đồ/bối cảnh.",
+    mutation_levels: {
+      era_medium_aesthetic: "lock",
+      color_tone_optics: "lock",
+      lighting_mood: "shift",
+      framing_camera: "lock",
+      subject_cast: "wild",
+      pose_expression: "lock",
+      outfit_and_scene: "shift",
+    },
+  },
+  {
+    id: "headshot_commercial",
+    label: "Headshot · Clean Commercial",
+    description: "Khóa ánh sáng, framing & độ nét studio thương mại; thay người mẫu mới, biến nhẹ dáng mặt & trang phục công sở/nền sạch.",
+    mutation_levels: {
+      era_medium_aesthetic: "lock",
+      color_tone_optics: "lock",
+      lighting_mood: "lock",
+      framing_camera: "lock",
+      subject_cast: "wild",
+      pose_expression: "shift",
+      outfit_and_scene: "shift",
+    },
+  },
+  {
+    id: "full_scene_remix",
+    label: "Full Scene Remix",
+    description: "Giữ nguyên chất ảnh & đường cong màu của ref; đổi mạnh người mẫu, dáng và toàn bộ trang phục/bối cảnh.",
+    mutation_levels: {
+      era_medium_aesthetic: "lock",
+      color_tone_optics: "lock",
+      lighting_mood: "shift",
+      framing_camera: "shift",
+      subject_cast: "wild",
+      pose_expression: "wild",
+      outfit_and_scene: "wild",
+    },
+  },
+]
+
+const LEGACY_REVERSE_PRESET_MAP: Record<string, string> = {
+  real_human_new_person: "editorial_vibe_lock",
+  same_outfit_new_model: "editorial_vibe_lock",
+  close_variation: "editorial_vibe_lock",
+  full_scene_remix: "full_scene_remix",
+}
+
+const VALID_MUTATION_LEVELS: ReadonlyArray<ReverseMutationLevel> = ["lock", "shift", "wild"]
+const VALID_REVERSE_ENGINES: ReadonlyArray<ReversePromptEngine> = [
+  "muse_cdp",
+  "vision_api",
+  "muse_only",
+]
+
+export const DEFAULT_REVERSE_PROMPT_CONFIG: ReversePromptConfig = {
+  engine: "muse_cdp",
+  preset: "editorial_vibe_lock",
+  mix_variation_axes: false,
+  match_ref_orientation: true,
+  mutation_levels: { ...REVERSE_PROMPT_PRESETS_FALLBACK[0].mutation_levels },
+  extra_instruction: "",
+}
+
+export function normalizeReversePromptConfig(
+  raw?: Partial<ReversePromptConfig> | Record<string, unknown> | null
+): ReversePromptConfig {
+  const src = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>
+  const engRaw = String(src.engine ?? DEFAULT_REVERSE_PROMPT_CONFIG.engine)
+    .trim()
+    .toLowerCase() as ReversePromptEngine
+  const engine: ReversePromptEngine = VALID_REVERSE_ENGINES.includes(engRaw)
+    ? engRaw
+    : "muse_cdp"
+
+  const rawPreset = String(src.preset ?? DEFAULT_REVERSE_PROMPT_CONFIG.preset).trim()
+  const presetId = LEGACY_REVERSE_PRESET_MAP[rawPreset] || rawPreset
+  const foundPreset = REVERSE_PROMPT_PRESETS_FALLBACK.find((p) => p.id === presetId)
+  const mutationLevels: Record<ReverseDnaField, ReverseMutationLevel> = {
+    ...(foundPreset
+      ? foundPreset.mutation_levels
+      : DEFAULT_REVERSE_PROMPT_CONFIG.mutation_levels),
+  }
+
+  const pickLevel = (val: unknown, fallback: ReverseMutationLevel): ReverseMutationLevel => {
+    const low = String(val ?? "").trim().toLowerCase() as ReverseMutationLevel
+    return VALID_MUTATION_LEVELS.includes(low) ? low : fallback
+  }
+
+  const rawLevels = src.mutation_levels
+  if (rawLevels && typeof rawLevels === "object") {
+    const lvlMap = rawLevels as Record<string, unknown>
+    const hasV2Keys = REVERSE_DNA_FIELD_LABELS.some(
+      (f) => f.id !== "pose_expression" && f.id in lvlMap
+    )
+    if (hasV2Keys) {
+      for (const f of REVERSE_DNA_FIELD_LABELS) {
+        if (f.id in lvlMap) {
+          mutationLevels[f.id] = pickLevel(lvlMap[f.id], mutationLevels[f.id])
+        }
+      }
+    } else {
+      const cam = pickLevel(lvlMap.camera_realism, "lock")
+      const lit = pickLevel(lvlMap.lighting_color, "lock")
+      mutationLevels.era_medium_aesthetic = cam
+      mutationLevels.framing_camera = cam
+      mutationLevels.color_tone_optics = lit
+      mutationLevels.lighting_mood = lit
+      mutationLevels.subject_cast = pickLevel(lvlMap.person_identity, "shift")
+      mutationLevels.pose_expression = pickLevel(lvlMap.pose_expression, "lock")
+      const outfit = pickLevel(lvlMap.outfit_styling, "shift")
+      const setting = pickLevel(lvlMap.setting_environment, "shift")
+      const rank: Record<ReverseMutationLevel, number> = { lock: 0, shift: 1, wild: 2 }
+      mutationLevels.outfit_and_scene = rank[outfit] >= rank[setting] ? outfit : setting
+    }
+  }
+
+  return {
+    engine,
+    preset: foundPreset || presetId === "custom" ? presetId : "custom",
+    mix_variation_axes: Boolean(src.mix_variation_axes ?? false),
+    match_ref_orientation:
+      typeof src.match_ref_orientation === "boolean" ? src.match_ref_orientation : true,
+    mutation_levels: mutationLevels,
+    extra_instruction: String(src.extra_instruction ?? "").replace(/\s+/g, " ").trim().slice(0, 360),
+  }
+}
 export type ReferenceStrengthMode =
   | "balanced"
   | "fashion_vibe"
@@ -659,6 +841,8 @@ export interface TurnVariationAxes {
   custom_axis_label?: string
   custom_axis_2?: string
   custom_axis_2_label?: string
+  reverse_prompt_ready?: boolean
+  reverse_prompt_source?: string
   focus_tier?: "balanced" | "hero_spotlight" | "detail_flatlay"
   aspect_ratio?: string
 }
@@ -732,6 +916,7 @@ export interface ImageSetJob {
   primary_tag?: string
   subject_tags?: string[]
   tag_domain?: string
+  reverse_prompt_config?: ReversePromptConfig
   category?: string
   filename_style?: FilenameStyle
   preferred_cdp_slot?: number
@@ -916,6 +1101,7 @@ export interface CreateJobPayload {
   primary_tag?: string
   subject_tags?: string[]
   tag_domain?: string
+  reverse_prompt_config?: ReversePromptConfig
   category?: string
   filename_style?: FilenameStyle
   preferred_cdp_slot?: number
@@ -1653,6 +1839,45 @@ export async function mapJobTagsFromCsv(
   }>(`/api/jobs/${jobId}/map-tags`, {
     method: "POST",
     body: JSON.stringify(options),
+  })
+}
+
+export async function triggerReversePrompts(
+  jobId: number,
+  options: {
+    force_extract?: boolean
+    re_mutate_only?: boolean
+    chunk_size?: number
+  } = {}
+): Promise<{
+  started: boolean
+  running: boolean
+  job: ImageSetJob
+}> {
+  return apiJson<{
+    started: boolean
+    running: boolean
+    job: ImageSetJob
+  }>(`/api/jobs/${jobId}/reverse-prompts`, {
+    method: "POST",
+    body: JSON.stringify(options),
+  })
+}
+
+export async function fetchReversePromptsStatus(
+  jobId: number
+): Promise<{
+  running: boolean
+  result: {
+    updated_count: number
+    total_candidates: number
+    cached_reused: number
+    errors: string[]
+  } | null
+  error: string | null
+}> {
+  return apiJson(`/api/jobs/${jobId}/reverse-prompts/status`, {
+    method: "GET",
   })
 }
 

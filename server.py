@@ -2,6 +2,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 import re
 import shutil
+import threading
 from typing import Any, Dict, List, Optional
 
 from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
@@ -91,6 +92,12 @@ from modules.prompt_planner import (
     suggest_axes_for_theme,
 )
 from modules.realism_finisher import apply_natural_realism_finish_bytes
+from modules.reverse_prompt import (
+    DEFAULT_REVERSE_PROMPT_CONFIG,
+    REVERSE_PROMPT_PRESETS,
+    build_job_reverse_prompts,
+    normalize_reverse_prompt_config,
+)
 from modules.reference_sources import (
     discover_pinterest_references,
     save_uploaded_reference,
@@ -191,6 +198,7 @@ class CreateJobRequest(BaseModel):
     primary_tag: Optional[str] = None
     subject_tags: List[str] = Field(default_factory=list)
     tag_domain: str = "auto"
+    reverse_prompt_config: Optional[Dict[str, Any]] = None
     category: Optional[str] = None
     filename_style: Optional[str] = None         # picassy_slug | studio_seq
     preferred_cdp_slot: int = Field(default=0, ge=0, le=MAX_CDP_SLOTS)
@@ -229,6 +237,7 @@ class UpdateJobRequest(BaseModel):
     primary_tag: Optional[str] = None
     subject_tags: Optional[List[str]] = None
     tag_domain: Optional[str] = None
+    reverse_prompt_config: Optional[Dict[str, Any]] = None
     category: Optional[str] = None
     filename_style: Optional[str] = None
     preferred_cdp_slot: Optional[int] = None
@@ -382,6 +391,8 @@ def get_system_status() -> Dict[str, Any]:
             settings.get("reference_mode_profiles")
         ),
         "factory_reference_profiles": DEFAULT_REFERENCE_PROFILES,
+        "reverse_prompt_presets": REVERSE_PROMPT_PRESETS,
+        "default_reverse_prompt_config": DEFAULT_REVERSE_PROMPT_CONFIG,
         "metadata_providers": METADATA_PROVIDERS,
         "metadata_model_presets": METADATA_MODEL_PRESETS,
         "metadata_vision_modes": METADATA_VISION_MODES,
@@ -663,7 +674,7 @@ def api_create_job(req: CreateJobRequest) -> Dict[str, Any]:
         raise HTTPException(status_code=400, detail=f"Unknown model provider: {req.model}")
 
     ref_ids = list(req.reference_ids) if req.reference_mode != "prompt_only" else []
-    if ref_ids and not model_info.get("supports_reference_image", True):
+    if ref_ids and req.reference_mode != "ref_to_prompt" and not model_info.get("supports_reference_image", True):
         raise HTTPException(
             status_code=400,
             detail=f"Model '{model_info['label']}' does not support reference images.",
@@ -740,7 +751,7 @@ def api_create_job(req: CreateJobRequest) -> Dict[str, Any]:
     effective_preset_id = (
         req.preset_id
         if req.preset_id
-        else ("reference_adaptive" if req.reference_mode != "prompt_only" else "")
+        else ("reference_adaptive" if req.reference_mode not in ("prompt_only", "ref_to_prompt") else "")
     )
     resolved_fixed, resolved_axes = resolve_axes_and_fixed(
         preset_id=effective_preset_id,
@@ -787,6 +798,11 @@ def api_create_job(req: CreateJobRequest) -> Dict[str, Any]:
             subject_focus=clean_subject_focus,
             subject_focus_weights=clean_focus_weights,
             aspect_ratio_weights=clean_ratio_weights,
+            reverse_prompt_config=(
+                normalize_reverse_prompt_config(req.reverse_prompt_config)
+                if req.reverse_prompt_config is not None or req.reference_mode == "ref_to_prompt"
+                else None
+            ),
         )
     except ValueError as verr:
         raise HTTPException(status_code=400, detail=str(verr))
@@ -834,6 +850,11 @@ def api_create_job(req: CreateJobRequest) -> Dict[str, Any]:
     clean_subject_tags = [str(x).strip() for x in (req.subject_tags or []) if str(x or "").strip()]
     raw_td = str(req.tag_domain or "auto").strip().lower()
     clean_tag_domain = raw_td if raw_td in VALID_TAG_DOMAINS else "auto"
+    clean_rev_cfg = (
+        normalize_reverse_prompt_config(req.reverse_prompt_config)
+        if req.reverse_prompt_config is not None or req.reference_mode == "ref_to_prompt"
+        else {}
+    )
 
     job = db.create_job(
         theme=req.theme,
@@ -858,6 +879,7 @@ def api_create_job(req: CreateJobRequest) -> Dict[str, Any]:
         primary_tag=clean_primary_tag,
         subject_tags=clean_subject_tags,
         tag_domain=clean_tag_domain,
+        reverse_prompt_config=clean_rev_cfg,
         category=clean_category,
         filename_style=fname_style,
         preferred_cdp_slot=req.preferred_cdp_slot,
@@ -1090,6 +1112,10 @@ def api_update_job(job_id: int, req: UpdateJobRequest) -> Dict[str, Any]:
 
     if "reference_mode" in updates and updates["reference_mode"] == "prompt_only":
         updates["reference_ids"] = []
+    if "reverse_prompt_config" in updates:
+        updates["reverse_prompt_config"] = normalize_reverse_prompt_config(
+            updates["reverse_prompt_config"]
+        )
 
     updated = db.update_job(job_id, **updates) or existing
 
@@ -1150,6 +1176,7 @@ def api_update_job(job_id: int, req: UpdateJobRequest) -> Dict[str, Any]:
                 subject_focus=str(refreshed.get("subject_focus") or "balanced"),
                 subject_focus_weights=refreshed.get("subject_focus_weights"),
                 aspect_ratio_weights=refreshed.get("aspect_ratio_weights"),
+                reverse_prompt_config=refreshed.get("reverse_prompt_config"),
             )
             db.create_generations_bulk(job_id, new_turns)
         updated = db.get_job(job_id) or refreshed
@@ -1470,6 +1497,7 @@ def api_replan_job(job_id: int) -> Dict[str, Any]:
         subject_focus=str(refreshed.get("subject_focus") or "balanced"),
         subject_focus_weights=refreshed.get("subject_focus_weights"),
         aspect_ratio_weights=refreshed.get("aspect_ratio_weights"),
+        reverse_prompt_config=refreshed.get("reverse_prompt_config"),
     )
 
     db.create_generations_bulk(job_id, new_turns)
@@ -1481,6 +1509,57 @@ def api_replan_job(job_id: int) -> Dict[str, Any]:
 class RewritePromptsRequest(BaseModel):
     use_browser_turn: bool = True
     chunk_size: int = Field(default=15, ge=5, le=25)
+
+
+_REVERSE_TASKS_LOCK = threading.Lock()
+_REVERSE_TASKS: Dict[int, Dict[str, Any]] = {}
+
+
+class ReversePromptsRequest(BaseModel):
+    force_extract: bool = False
+    re_mutate_only: bool = False
+    chunk_size: int = Field(default=12, ge=1, le=20)
+
+
+@app.post("/api/jobs/{job_id}/reverse-prompts")
+def api_reverse_job_prompts(
+    job_id: int,
+    req: Optional[ReversePromptsRequest] = None,
+) -> Dict[str, Any]:
+    job = db.get_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail=f"Job #{job_id} not found.")
+    eff_req = req or ReversePromptsRequest()
+    with _REVERSE_TASKS_LOCK:
+        cur = _REVERSE_TASKS.get(job_id)
+        if cur and cur.get("running"):
+            return {"started": False, "running": True, "job": job, "result": None, "error": None}
+        _REVERSE_TASKS[job_id] = {"running": True, "result": None, "error": None}
+
+    def _bg_worker() -> None:
+        try:
+            res = build_job_reverse_prompts(
+                job_id=job_id,
+                force_extract=eff_req.force_extract,
+                re_mutate_only=eff_req.re_mutate_only,
+                chunk_size=eff_req.chunk_size,
+            )
+            with _REVERSE_TASKS_LOCK:
+                _REVERSE_TASKS[job_id] = {"running": False, "result": res, "error": None}
+        except Exception as exc:
+            logger.exception("Reverse prompt background task failed for job #%s", job_id)
+            with _REVERSE_TASKS_LOCK:
+                _REVERSE_TASKS[job_id] = {"running": False, "result": None, "error": str(exc)}
+
+    threading.Thread(target=_bg_worker, name=f"ReversePromptJob{job_id}", daemon=True).start()
+    return {"started": True, "running": True, "job": db.get_job(job_id)}
+
+
+@app.get("/api/jobs/{job_id}/reverse-prompts/status")
+def api_reverse_job_prompts_status(job_id: int) -> Dict[str, Any]:
+    with _REVERSE_TASKS_LOCK:
+        st = dict(_REVERSE_TASKS.get(job_id) or {"running": False, "result": None, "error": None})
+    return st
 
 
 @app.post("/api/jobs/{job_id}/rewrite-prompts")
@@ -1550,6 +1629,7 @@ def api_add_generation(job_id: int, req: AddGenerationRequest) -> Dict[str, Any]
             subject_focus=str(job.get("subject_focus") or "balanced"),
             subject_focus_weights=job.get("subject_focus_weights"),
             aspect_ratio_weights=job.get("aspect_ratio_weights"),
+            reverse_prompt_config=job.get("reverse_prompt_config"),
         )[0]
         prompt_final = planned["prompt_final"]
         turn_axes = planned["variation_axes"]

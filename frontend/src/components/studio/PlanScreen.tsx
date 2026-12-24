@@ -34,6 +34,7 @@ import {
   StudioPagination,
 } from "@/components/shared/StudioPrimitives"
 import { ExternalAiImportDialog } from "@/components/studio/ExternalAiImportDialog"
+import { ReversePromptPanel } from "@/components/studio/ReversePromptPanel"
 import { SubjectTagsPicker } from "@/components/shared/SubjectTagsPicker"
 import {
   Select,
@@ -45,6 +46,7 @@ import {
 import { Switch } from "@/components/ui/switch"
 import {
   CARRIER_OVERRIDE_OPTIONS,
+  DEFAULT_REVERSE_PROMPT_CONFIG,
   DEFAULT_SUBJECT_FOCUS_WEIGHTS,
   EXPORT_IMAGE_FORMAT_OPTIONS,
   REALISM_MODE_OPTIONS,
@@ -55,11 +57,14 @@ import {
   SUBJECT_FOCUS_OPTIONS,
   TAG_DOMAIN_OPTIONS,
   computeFocusQuotasPreview,
+  fetchReversePromptsStatus,
   getRecommendedRealismModeForCategory,
   getReferenceImageUrl,
+  normalizeReversePromptConfig,
   rebalanceFocusWeights,
   resolveDefaultIncludePromptCsv,
   suggestVariationAxes,
+  triggerReversePrompts,
   type CarrierOverrideMode,
   type CdpSlotStatus,
   type CreateJobPayload,
@@ -75,6 +80,7 @@ import {
   type ReferenceItem,
   type ReferenceModeProfile,
   type ReferenceStrengthMode,
+  type ReversePromptConfig,
   type SubjectFocusMode,
   type SubjectFocusWeights,
   type StudioPreset,
@@ -245,6 +251,14 @@ export function PlanScreen({
   const [suggestingAxes, setSuggestingAxes] = React.useState(false)
   const [aiSuggestLabel, setAiSuggestLabel] = React.useState<string | null>(null)
   const [suggestError, setSuggestError] = React.useState<string | null>(null)
+  const [reverseBusy, setReverseBusy] = React.useState(false)
+  const [reverseStatusMsg, setReverseStatusMsg] = React.useState<string | null>(null)
+  const [showReverseEditor, setShowReverseEditor] = React.useState(false)
+  const [reverseConfigDraft, setReverseConfigDraft] =
+    React.useState<ReversePromptConfig>({
+      ...DEFAULT_REVERSE_PROMPT_CONFIG,
+      mutation_levels: { ...DEFAULT_REVERSE_PROMPT_CONFIG.mutation_levels },
+    })
 
   React.useEffect(() => {
     setPageIndex(1)
@@ -355,6 +369,9 @@ export function PlanScreen({
     )
     setCustomAxis2LabelDraft(
       job.variation_axes?.custom_axis_2_label || "Custom Variation Axis 2"
+    )
+    setReverseConfigDraft(
+      normalizeReversePromptConfig(job.reverse_prompt_config)
     )
     setEnabledAxesDraft({
       camera_angles: job.variation_axes?.enabled_axes?.camera_angles ?? true,
@@ -834,6 +851,49 @@ export function PlanScreen({
     }
   }
 
+  const handleRunReversePrompts = async (
+    options: { force_extract?: boolean; re_mutate_only?: boolean } = {}
+  ) => {
+    setReverseBusy(true)
+    setReverseStatusMsg(
+      options.re_mutate_only
+        ? "Đang biến đổi lại prompt từ DNA đã cache..."
+        : "Đang trích DNA & sinh prompt từ ảnh mẫu (Muse CDP ưu tiên)..."
+    )
+    try {
+      await onUpdateJob(job.id, {
+        reverse_prompt_config: reverseConfigDraft,
+      })
+      await triggerReversePrompts(job.id, options)
+      let done = false
+      while (!done) {
+        await new Promise((r) => setTimeout(r, 1500))
+        const st = await fetchReversePromptsStatus(job.id)
+        if (!st.running) {
+          done = true
+          if (st.error) {
+            setReverseStatusMsg(`Lỗi: ${st.error}`)
+          } else if (st.result) {
+            setReverseStatusMsg(
+              `Hoàn tất: ${st.result.updated_count}/${st.result.total_candidates} prompt (${st.result.cached_reused} dùng DNA cache)${
+                st.result.errors?.length ? ` · ${st.result.errors.length} lỗi` : ""
+              }`
+            )
+          } else {
+            setReverseStatusMsg("Đã hoàn tất Ref → Prompt.")
+          }
+          await onUpdateJob(job.id, {}).catch(() => undefined)
+        }
+      }
+    } catch (err) {
+      setReverseStatusMsg(
+        err instanceof Error ? `Lỗi: ${err.message}` : "Không thể chạy Ref → Prompt."
+      )
+    } finally {
+      setReverseBusy(false)
+    }
+  }
+
   const handleReplanClick = async () => {
     setReplanning(true)
     try {
@@ -1055,6 +1115,67 @@ export function PlanScreen({
       </div>
 
       {/* Interactive Post-Create Config Audit Strip (Catch & Fix Mistakes in 1 Click) */}
+      {job.reference_mode === "ref_to_prompt" && (
+        <div className="flex flex-col gap-3 rounded-lg border border-[#383838] bg-[#171717] p-3.5">
+          <div className="flex flex-wrap items-center justify-between gap-2.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="inline-flex items-center gap-1.5 rounded border border-[#404040] bg-[#262626] px-2 py-0.5 text-[11px] font-semibold text-[#F5F5F5]">
+                <MagicWand size={12} />
+                Ref → Prompt (DNA)
+              </span>
+              <span className="font-mono-tech text-xs text-[#D4D4D4]">
+                {
+                  job.generations.filter(
+                    (g) => Boolean(g.variation_axes?.reverse_prompt_ready)
+                  ).length
+                }
+                /{job.generations.length} ready
+              </span>
+              <span className="rounded border border-[#2E2E2E] bg-[#121212] px-2 py-0.5 font-mono-tech text-[10px] text-[#A3A3A3]">
+                {reverseConfigDraft.engine}
+              </span>
+              {reverseStatusMsg && (
+                <span className="text-[11px] text-[#D4D4D4]">
+                  {reverseStatusMsg}
+                </span>
+              )}
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <StudioButton
+                variant="secondary"
+                onClick={() => setShowReverseEditor((v) => !v)}
+                icon={<Sliders size={13} />}
+              >
+                {showReverseEditor ? "Hide DNA controls" : "DNA controls"}
+              </StudioButton>
+              <StudioButton
+                variant="secondary"
+                loading={reverseBusy}
+                onClick={() => handleRunReversePrompts({ re_mutate_only: true })}
+                icon={<ArrowsClockwise size={13} />}
+              >
+                Re-mutate (Cached)
+              </StudioButton>
+              <StudioButton
+                variant="primary"
+                loading={reverseBusy}
+                onClick={() => handleRunReversePrompts({ force_extract: false })}
+                icon={<MagicWand size={13} />}
+              >
+                Build Prompts
+              </StudioButton>
+            </div>
+          </div>
+          {showReverseEditor && (
+            <ReversePromptPanel
+              value={reverseConfigDraft}
+              onChange={setReverseConfigDraft}
+              compact
+            />
+          )}
+        </div>
+      )}
+
       <div className="grid grid-cols-2 gap-2.5 rounded-lg border border-[#2E2E2E] bg-[#171717] p-3 sm:grid-cols-4 lg:grid-cols-8">
         {/* 1. Category */}
         <div className="flex flex-col gap-1 rounded border border-[#262626] bg-[#1C1C1C] px-2.5 py-2">
@@ -2393,6 +2514,20 @@ export function PlanScreen({
                                   : gen.variation_axes?.focus_tier === "detail_flatlay"
                                     ? "DETAIL"
                                     : "SCENE"}
+                              </span>
+                            )}
+                            {job.reference_mode === "ref_to_prompt" && (
+                              <span
+                                className={cn(
+                                  "rounded border px-1.5 py-0.5 font-mono-tech text-[9px]",
+                                  gen.variation_axes?.reverse_prompt_ready
+                                    ? "border-[#22C55E]/40 bg-[#22C55E]/10 text-[#86EFAC]"
+                                    : "border-[#383838] bg-[#171717] text-[#A3A3A3]"
+                                )}
+                              >
+                                {gen.variation_axes?.reverse_prompt_ready
+                                  ? `DNA (${gen.variation_axes?.reverse_prompt_source || "ok"})`
+                                  : "DNA PENDING"}
                               </span>
                             )}
                             <select

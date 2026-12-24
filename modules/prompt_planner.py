@@ -234,7 +234,7 @@ def resolve_axes_and_fixed(
 ) -> TupleAxesFixed:
     norm_preset_id = (preset_id or "").strip()
     is_ref_adaptive = norm_preset_id == REFERENCE_ADAPTIVE_PRESET_ID or (
-        not norm_preset_id and (reference_mode or "prompt_only") != "prompt_only"
+        not norm_preset_id and (reference_mode or "prompt_only") not in ("prompt_only", "ref_to_prompt")
     )
 
     if is_ref_adaptive:
@@ -1967,6 +1967,52 @@ def _build_orthogonal_axis_schedule(
     return out
 
 
+def resolve_ref_matched_aspect_ratio(
+    ref_obj: Optional[Dict[str, Any]],
+    requested_ratio: str,
+    match_ref_orientation: bool = True,
+) -> str:
+    """
+    Matches `requested_ratio` to the reference image's orientation (portrait / landscape / square)
+    so image generators do not hallucinate extra background padding on mismatched aspect ratios.
+    """
+    req = str(requested_ratio or "1:1").strip()
+    if req not in ASPECT_RATIOS:
+        req = "1:1"
+    if not match_ref_orientation or not isinstance(ref_obj, dict):
+        return req
+
+    w = int(ref_obj.get("width") or 0)
+    h = int(ref_obj.get("height") or 0)
+    if (w <= 0 or h <= 0) and ref_obj.get("file_path"):
+        try:
+            fp = Path(str(ref_obj["file_path"]))
+            if fp.exists():
+                from PIL import Image
+
+                with Image.open(fp) as im:
+                    w, h = im.size
+        except Exception:
+            w, h = 0, 0
+    if w <= 0 or h <= 0:
+        return req
+
+    ratio = w / float(h)
+    if ratio < 0.90:
+        if req in ("2:3", "4:5", "9:16"):
+            return req
+        if ratio <= 0.64:
+            return "9:16"
+        if ratio <= 0.74:
+            return "2:3"
+        return "4:5"
+    if ratio > 1.12:
+        if req in ("3:2", "16:9"):
+            return req
+        return "16:9" if ratio >= 1.58 else "3:2"
+    return "1:1"
+
+
 def plan_job_variations(
     theme: str,
     count: int = 6,
@@ -1988,6 +2034,7 @@ def plan_job_variations(
     subject_focus: str = "balanced",
     subject_focus_weights: Optional[Dict[str, Any]] = None,
     aspect_ratio_weights: Optional[Dict[str, Any]] = None,
+    reverse_prompt_config: Optional[Dict[str, Any]] = None,
 ) -> List[Dict[str, Any]]:
     """
     Plans `count` distinct turns starting at `start_index` (scales cleanly from 1 to 1000+):
@@ -1998,8 +2045,23 @@ def plan_job_variations(
     """
     model_info = PROVIDER_MODELS.get(model) or PROVIDER_MODELS["chrome-cdp/gemini"]
     refs = list(reference_ids or []) if reference_mode != "prompt_only" else []
+    is_ref_to_prompt = reference_mode == "ref_to_prompt"
+    match_ref_orientation = (
+        bool(reverse_prompt_config.get("match_ref_orientation", True))
+        if isinstance(reverse_prompt_config, dict)
+        else True
+    )
+    ref_obj_map: Dict[int, Dict[str, Any]] = {}
+    if is_ref_to_prompt and refs and match_ref_orientation:
+        for rid in set(refs):
+            try:
+                robj = db.get_reference(int(rid))
+                if robj:
+                    ref_obj_map[int(rid)] = robj
+            except Exception:
+                continue
 
-    if refs and not model_info.get("supports_reference_image", True):
+    if refs and not is_ref_to_prompt and not model_info.get("supports_reference_image", True):
         raise ValueError(
             f"Selected model '{model_info['label']}' does not support reference image inputs. "
             "Switch to a model with reference support or select 'Prompt Only' mode."
@@ -2216,13 +2278,32 @@ def plan_job_variations(
             if cycle_tier > 0 or attempt > 0:
                 nuance = MICRO_VARIATION_NUANCES[(cycle_tier + attempt + step) % len(MICRO_VARIATION_NUANCES)]
 
+            if is_ref_to_prompt:
+                if ref_id is not None and match_ref_orientation:
+                    turn_ratio = resolve_ref_matched_aspect_ratio(
+                        ref_obj_map.get(int(ref_id)),
+                        turn_ratio,
+                        match_ref_orientation=True,
+                    )
+                if ref_id is not None:
+                    prompt_final = (
+                        f"[Pending Ref → Prompt analysis] {theme.strip()} — "
+                        f"awaiting Turn-0 Vibe-First DNA extraction from Ref #{ref_id}."
+                    )
+                else:
+                    prompt_final = (
+                        f"[Pending Ref → Prompt analysis] {theme.strip()} — "
+                        "no reference attached for Turn-0 DNA extraction."
+                    )
+                break
+
             prompt_final = compose_prompt_from_axes(
                 theme=theme,
                 base_prompt=base_prompt,
                 aspect_ratio=turn_ratio,
                 fixed_elements=resolved_fixed,
                 turn_axes=turn_axes,
-                has_reference=(ref_id is not None),
+                has_reference=(ref_id is not None and not is_ref_to_prompt),
                 reference_reused=ref_reused,
                 reference_strength=reference_strength,
                 carrier_override=carrier_override,
@@ -2242,6 +2323,8 @@ def plan_job_variations(
             attempt += 1
 
         turn_axes["aspect_ratio"] = turn_ratio
+        if is_ref_to_prompt:
+            turn_axes["reverse_prompt_ready"] = False
         planned_turns.append(
             {
                 "index_num": idx,
