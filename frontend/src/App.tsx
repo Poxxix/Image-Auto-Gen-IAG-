@@ -14,7 +14,9 @@ import {
   deleteGeneration,
   deleteJob,
   deleteReference,
+  autoCuratePinterestReferences,
   discoverPinterestReferences,
+  launchPinterestCdp,
   fetchActivityLogs,
   fetchJob,
   fetchJobs,
@@ -42,6 +44,7 @@ import {
   updateStudioSettings,
   uploadReferenceFiles,
   type ActivityLog,
+  type AutoCurateReferencesPayload,
   type CreateJobPayload,
   type ImageSetJob,
   type MetadataExportMode,
@@ -326,9 +329,10 @@ export function App() {
       const allRefs = await fetchReferences()
       setReferences(allRefs)
       setNotice({
-        tone: res.count > 0 ? "emerald" : "amber",
-        message:
-          res.count > 0
+        tone: res.auth_required ? "amber" : res.count > 0 ? "emerald" : "amber",
+        message: res.auth_required
+          ? res.auth_message || "Pinterest requires sign-in on Chrome :9226."
+          : res.count > 0
             ? `Found ${res.count} Pinterest candidate image(s) for ${res.input_info.label}.`
             : `No Pinterest candidates found for ${res.input_info.label}. Try another keyword or upload local references.`,
       })
@@ -339,6 +343,60 @@ export function App() {
         message: err instanceof Error ? err.message : "Pinterest discovery failed.",
       })
       return []
+    }
+  }
+
+  const handleAutoCuratePinterest = async (
+    payload: AutoCurateReferencesPayload
+  ) => {
+    try {
+      const res = await autoCuratePinterestReferences(payload)
+      const allRefs = await fetchReferences()
+      setReferences(allRefs)
+      if (res.auth_required) {
+        setNotice({
+          tone: "amber",
+          message:
+            res.auth_message ||
+            "Pinterest requires login/verification in the dedicated Chrome :9226 window.",
+        })
+      } else {
+        setNotice({
+          tone: res.count > 0 ? "emerald" : "amber",
+          message:
+            res.count > 0
+              ? `Auto-Curated ${res.count} clean ref(s) (source=${res.discovery_via}, curator=${res.curated_via}, harvested=${res.harvested_count}, filtered=${res.mechanical_kept}).`
+              : `No clean Pinterest refs found for '${payload.query_or_url}'.`,
+        })
+      }
+      return res.references
+    } catch (err) {
+      setNotice({
+        tone: "rose",
+        message:
+          err instanceof Error ? err.message : "Auto-Curate Pinterest failed.",
+      })
+      return []
+    }
+  }
+
+  const handleLaunchPinterestCdp = async (forceRestart = false) => {
+    try {
+      const res = await launchPinterestCdp(forceRestart)
+      setNotice({
+        tone: res.launched || res.already_running ? "emerald" : "amber",
+        message: res.message,
+      })
+      const fresh = await fetchSystemStatus()
+      setStatus(fresh)
+    } catch (err) {
+      setNotice({
+        tone: "rose",
+        message:
+          err instanceof Error
+            ? err.message
+            : "Failed to launch Pinterest Chrome :9226.",
+      })
     }
   }
 
@@ -1073,11 +1131,14 @@ export function App() {
           }
           picassyCategories={status?.picassy_categories || []}
           cdpSlots={status?.cdp_slots || []}
+          pinterestCdp={status?.pinterest_cdp || null}
           settings={status?.settings || null}
           references={references}
           recentJobs={jobs}
           onUploadReferences={handleUploadReferences}
           onDiscoverPinterest={handleDiscoverPinterest}
+          onAutoCuratePinterest={handleAutoCuratePinterest}
+          onLaunchPinterestCdp={handleLaunchPinterestCdp}
           onDeleteReference={handleDeleteReference}
           onBulkDeleteReferences={handleBulkDeleteReferences}
           onCreateJob={handleCreateJob}
@@ -1198,6 +1259,7 @@ export function App() {
           providers={status?.providers || []}
           cdp={status?.cdp || null}
           cdpSlots={status?.cdp_slots || []}
+          pinterestCdp={status?.pinterest_cdp || null}
           picassyCategories={status?.picassy_categories || []}
           aspectRatios={status?.aspect_ratios || ["1:1", "4:5", "2:3", "9:16", "16:9", "3:2"]}
           metadataLanguages={
@@ -1206,6 +1268,7 @@ export function App() {
           onSaveSettings={handleSaveSettings}
           onPickExportFolder={() => handlePickExportFolder()}
           onLaunchCdp={handleLaunchCdp}
+          onLaunchPinterestCdp={handleLaunchPinterestCdp}
           onResetWorkspace={handleResetWorkspace}
         />
       )}

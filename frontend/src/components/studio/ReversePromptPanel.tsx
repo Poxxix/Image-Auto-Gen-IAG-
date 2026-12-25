@@ -185,6 +185,88 @@ export function ReversePromptPanel({
           className="h-8 flex-1 rounded border border-[#2E2E2E] bg-[#121212] px-2.5 text-xs text-[#F5F5F5] placeholder:text-[#737373] outline-none sm:max-w-sm focus:border-[#525252]"
         />
       </div>
+
+      {/* Full-Auto Pinterest Ref Discovery (runs when job has 0 manually selected refs) */}
+      <div className="flex flex-col gap-2 border-t border-[#262626] pt-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <label className="inline-flex items-center gap-2 text-xs font-medium text-[#F5F5F5] cursor-pointer">
+            <Switch
+              checked={Boolean(value.auto_discover_refs)}
+              onCheckedChange={(checked) =>
+                onChange({ ...value, auto_discover_refs: checked })
+              }
+            />
+            <span>Tự động kiếm &amp; lọc Ref khi chạy (Full-Auto)</span>
+          </label>
+          <span className="text-[11px] text-[#737373]">
+            {value.auto_discover_refs
+              ? "Tự chạy Pinterest Chrome (:9226) + Muse Contact-Sheet khi chưa chọn ref"
+              : "Chọn ref thủ công hoặc bấm Auto-Find & Curate"}
+          </span>
+        </div>
+        {value.auto_discover_refs && (
+          <div className="grid grid-cols-1 gap-2 rounded border border-[#262626] bg-[#121212] p-2.5 sm:grid-cols-12 sm:items-center">
+            <input
+              type="text"
+              value={value.auto_discover_query || ""}
+              onChange={(e) =>
+                onChange({ ...value, auto_discover_query: e.target.value })
+              }
+              placeholder="Query / Board URL / Pin URL (để trống = dùng Theme)"
+              className="h-8 rounded border border-[#2E2E2E] bg-[#1C1C1C] px-2.5 text-xs text-[#F5F5F5] placeholder:text-[#737373] outline-none sm:col-span-6 focus:border-[#525252]"
+            />
+            <div className="flex items-center gap-1.5 sm:col-span-2">
+              <span className="text-[11px] text-[#A3A3A3] shrink-0">Số ref</span>
+              <input
+                type="number"
+                min={0}
+                value={value.auto_discover_limit === 0 ? "" : (value.auto_discover_limit ?? "")}
+                placeholder="Auto"
+                onChange={(e) => {
+                  const raw = e.target.value.trim()
+                  if (!raw) {
+                    onChange({ ...value, auto_discover_limit: 0 })
+                    return
+                  }
+                  const n = Math.max(0, Math.round(Number(raw) || 0))
+                  onChange({ ...value, auto_discover_limit: n })
+                }}
+                title="Để trống hoặc 0 = tự động 1:1 theo số ảnh trong set"
+                className="h-8 w-full rounded border border-[#2E2E2E] bg-[#1C1C1C] px-2 text-center font-mono-tech text-xs text-[#F5F5F5] placeholder:text-[#737373]"
+              />
+            </div>
+            <div className="flex flex-wrap items-center gap-3 sm:col-span-4 sm:justify-end">
+              <label className="inline-flex items-center gap-1.5 text-[11px] text-[#D4D4D4] cursor-pointer">
+                <Switch
+                  checked={value.unique_ref_per_shot !== false}
+                  onCheckedChange={(checked) =>
+                    onChange({ ...value, unique_ref_per_shot: checked })
+                  }
+                />
+                <span>1 ảnh = 1 ref riêng</span>
+              </label>
+              <label className="inline-flex items-center gap-1.5 text-[11px] text-[#D4D4D4] cursor-pointer">
+                <Switch
+                  checked={value.auto_discover_curate !== false}
+                  onCheckedChange={(checked) =>
+                    onChange({ ...value, auto_discover_curate: checked })
+                  }
+                />
+                <span>Lọc AI Sheet</span>
+              </label>
+              <label className="inline-flex items-center gap-1.5 text-[11px] text-[#D4D4D4] cursor-pointer">
+                <Switch
+                  checked={Boolean(value.auto_discover_reuse_local)}
+                  onCheckedChange={(checked) =>
+                    onChange({ ...value, auto_discover_reuse_local: checked })
+                  }
+                />
+                <span>Dùng kho cũ</span>
+              </label>
+            </div>
+          </div>
+        )}
+      </div>
     </div>
   )
 }

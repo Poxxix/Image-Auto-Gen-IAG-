@@ -191,6 +191,17 @@ def build_metadata_prompt(
                 + "\n"
             )
 
+    cat_low_seo = (category or "").strip().lower()
+    is_wp_seo = cat_low_seo == "wallpaper" or "wallpaper" in f"{keyword} {theme}".lower()
+    if is_wp_seo:
+        lsi_guidance = "2-3 natural wallpaper/lockscreen modifiers describing the visible subject, colors, and mood (vary wording across shots)"
+    else:
+        lsi_guidance = (
+            "2-3 concrete visual search modifiers derived strictly from what is actually visible in THIS photo "
+            "(specific garments, materials, colors, setting, or lighting) — vary wording on every shot and NEVER repeat "
+            "generic stock phrases like 'editorial styling', 'tailored menswear', 'outfit inspiration', 'vertical background', or 'phone lockscreen'"
+        )
+
     return (
         f"Write fresh, search-intent human SEO image metadata in {metadata_language} for item #{index_num}. "
         f'Core primary keyword: "{keyword}" (write as "{kw_prose}" inside sentences). '
@@ -200,7 +211,7 @@ def build_metadata_prompt(
         f"{anti_repeat_block}"
         "STRICT PICASSY SEARCH-INTENT SCHEMA RULES (write like a human curator for Pinterest & Google Images; NEVER keyword-stuff):\n"
         f'1. "title": MAX 60 characters total. MUST start directly with exact Title-Case keyword "{keyword}", followed by concrete search-intent long-tail modifiers seen on the image (e.g. "Silver DB5 Night Lockscreen", "Short Milky Squoval Gel Idea", "Pressed Wildflower Cotton Paper"). STRICTLY BANNED empty filler tails: "in Balanced Natural Daylight", "Featuring Clean Proportions", "in Everyday Candid Framing", "Framed with Breathing Space", "with Refined Line and Form", "for Effortless Appeal".\n'
-        f'2. "description": MAX 160 characters total, complete finished grammar (NEVER end mid-clause). Sentence case ONLY (capitalize ONLY the first letter of each sentence — do NOT Title-Case "{kw_prose}" mid-sentence). Blend "{kw_prose}" with 2-3 natural related search keywords (LSI terms like phone lockscreen, vertical background, salon manicure idea, botanical wall art, everyday knit outfit). Vary where "{kw_prose}" appears. ZERO hashtags (#).\n'
+        f'2. "description": MAX 160 characters total, complete finished grammar (NEVER end mid-clause). Sentence case ONLY (capitalize ONLY the first letter of each sentence — do NOT Title-Case "{kw_prose}" mid-sentence). Blend "{kw_prose}" with {lsi_guidance}. Vary where "{kw_prose}" appears. ZERO hashtags (#).\n'
         f'3. "alt_text": STRICTLY 100 to 125 characters (count carefully!). Sentence case ONLY. Concrete literal visual description for screen readers & Google Images describing visible colors, subject, texture, and lighting while naturally containing "{kw_prose}", with a different opening from description. ZERO hashtags.{tag_rule}\n'
         "Reply with a single valid JSON object ONLY:\n"
         "{\n"
@@ -250,6 +261,13 @@ def build_batch_metadata_prompt(
         else '[{"id": 1, "title": "...", "description": "...", "alt_text": "..."}]'
     )
 
+    is_wp_batch = (category or "").strip().lower() == "wallpaper" or "wallpaper" in f"{keyword} {theme}".lower()
+    batch_wp_guard = (
+        ""
+        if is_wp_batch
+        else " NEVER use 'vertical background' or 'phone lockscreen' for non-wallpaper images."
+    )
+
     return (
         f"You are writing a diverse, non-repetitive Picassy Search-Intent SEO CSV batch in {metadata_language} for {len(items)} distinct images.\n"
         f'Primary keyword: "{keyword}" (inside sentences write lowercase "{kw_prose}").\n'
@@ -257,7 +275,7 @@ def build_batch_metadata_prompt(
         "CRITICAL DIVERSITY & SEARCH-INTENT REQUIREMENTS:\n"
         "- Every item MUST use a DIFFERENT sentence structure, DIFFERENT opening 3 words, DIFFERENT main verb, and a DIFFERENT specific search-intent title tail (actual object, color, finish, mood, or setting details).\n"
         "- STRICTLY BANNED filler title tails & stock templates: 'in Balanced Natural Daylight', 'Featuring Clean Proportions', 'in Everyday Candid Framing', 'Framed with Breathing Space', 'with Refined Line and Form', 'showcased through', 'Explore ... framed in', 'Thoughtfully composed'.\n"
-        f'- Blend "{kw_prose}" with 2-3 natural long-tail LSI search keywords in description and vary the position of "{kw_prose}" across items so the CSV reads like curated human copywriting.\n\n'
+        f'- Blend "{kw_prose}" with 2-3 natural long-tail LSI search keywords in description and vary the position of "{kw_prose}" across items so the CSV reads like curated human copywriting.{batch_wp_guard}\n\n'
         "STRICT PICASSY CHARACTER & CASE RULES FOR EVERY ITEM:\n"
         f'1. "title": <= 60 chars. MUST start with exact Title-Case "{keyword}" + unique search-intent visual modifier.\n'
         f'2. "description": <= 160 chars, complete finished sentence(s). Sentence case ONLY (only first letter of sentence capitalized). Naturally includes "{kw_prose}". Zero hashtags.\n'

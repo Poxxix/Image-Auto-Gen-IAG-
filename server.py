@@ -30,6 +30,8 @@ from config import (
     METADATA_MODEL_PRESETS,
     METADATA_PROVIDERS,
     METADATA_VISION_MODES,
+    PINTEREST_AUTO_CURATE_ENGINES,
+    PINTEREST_CDP_PORT,
     PROVIDER_MODELS,
     REALISM_MODES,
     REFERENCE_STRENGTH_MODES,
@@ -99,7 +101,10 @@ from modules.reverse_prompt import (
     normalize_reverse_prompt_config,
 )
 from modules.reference_sources import (
+    auto_discover_and_curate_references,
+    check_pinterest_cdp_status,
     discover_pinterest_references,
+    launch_pinterest_chrome,
     save_uploaded_reference,
 )
 from modules.tag_mapper import (
@@ -159,7 +164,7 @@ class LaunchCDPRequest(BaseModel):
 
 class PinterestDiscoverRequest(BaseModel):
     query_or_url: str
-    limit: int = Field(default=6, ge=1, le=20)
+    limit: int = Field(default=10, ge=1)
 
 
 class UpdateReferenceRequest(BaseModel):
@@ -371,10 +376,12 @@ def get_system_status() -> Dict[str, Any]:
     settings = db.get_settings(include_secrets=False)
     slots_info = _build_enriched_cdp_slots(settings)
     primary_cdp = slots_info[0] if slots_info else check_cdp_status()
+    pin_port = int(settings.get("pinterest_cdp_port") or PINTEREST_CDP_PORT)
     return {
         "ok": True,
         "cdp": primary_cdp,
         "cdp_slots": slots_info,
+        "pinterest_cdp": check_pinterest_cdp_status(port=pin_port, force=False),
         "providers": list_available_providers(),
         "presets": STUDIO_PRESETS,
         "caption_style_presets": CAPTION_STYLE_PRESETS,
@@ -530,7 +537,7 @@ def api_import_axes(req: ImportAxesRequest) -> Dict[str, Any]:
 @app.get("/api/references")
 def api_list_references(
     source_type: Optional[str] = Query(default=None),
-    limit: int = Query(default=500, ge=1, le=2000),
+    limit: int = Query(default=1000, ge=1),
 ) -> Dict[str, Any]:
     return {
         "references": db.list_references(source_type=source_type, limit=limit),
@@ -564,6 +571,62 @@ async def api_upload_references(
         "references": saved,
         "errors": errors,
     }
+
+
+class LaunchPinterestCDPRequest(BaseModel):
+    force_restart: bool = False
+    port: Optional[int] = None
+
+
+class AutoCurateReferencesRequest(BaseModel):
+    query_or_url: str
+    theme: str = ""
+    category: str = ""
+    limit: int = Field(default=10, ge=1)
+    curate: bool = True
+    curator_engine: Optional[str] = None
+    reuse_local_pool: bool = False
+    include_related: bool = True
+
+
+@app.get("/api/references/pinterest/cdp/status")
+def api_get_pinterest_cdp_status(force: bool = False) -> Dict[str, Any]:
+    s = db.get_settings(include_secrets=False)
+    port = int(s.get("pinterest_cdp_port") or PINTEREST_CDP_PORT)
+    return {
+        "pinterest_cdp": check_pinterest_cdp_status(port=port, force=force),
+        "enabled": bool(s.get("pinterest_cdp_enabled", True)),
+        "curator_engine": str(s.get("pinterest_auto_curate_engine") or "muse_cdp"),
+    }
+
+
+@app.post("/api/references/pinterest/cdp/launch")
+def api_launch_pinterest_cdp(req: Optional[LaunchPinterestCDPRequest] = None) -> Dict[str, Any]:
+    eff = req or LaunchPinterestCDPRequest()
+    s = db.get_settings(include_secrets=False)
+    port = int(eff.port or s.get("pinterest_cdp_port") or PINTEREST_CDP_PORT)
+    return launch_pinterest_chrome(port=port, force_restart=eff.force_restart)
+
+
+@app.post("/api/references/auto-curate")
+def api_auto_curate_references(req: AutoCurateReferencesRequest) -> Dict[str, Any]:
+    if not (req.query_or_url or req.theme).strip():
+        raise HTTPException(
+            status_code=400,
+            detail="Enter a theme, keyword, Pin URL, or Board URL.",
+        )
+    result = auto_discover_and_curate_references(
+        query_or_url=req.query_or_url.strip() or req.theme.strip(),
+        theme=req.theme.strip(),
+        category=req.category.strip(),
+        limit=req.limit,
+        curate=req.curate,
+        curator_engine=req.curator_engine,
+        reuse_local_pool=req.reuse_local_pool,
+        include_related=req.include_related,
+        log_fn=lambda m: db.log_activity(m, stage="PINTEREST"),
+    )
+    return result
 
 
 @app.post("/api/references/pinterest/discover")
@@ -2230,6 +2293,20 @@ def api_update_settings(updates: Dict[str, Any]) -> Dict[str, Any]:
 
     if "cdp_slots" in updates:
         updates["cdp_slots"] = normalize_cdp_slots(updates["cdp_slots"])
+
+    if "pinterest_cdp_enabled" in updates:
+        updates["pinterest_cdp_enabled"] = bool(updates["pinterest_cdp_enabled"])
+    if "pinterest_cdp_port" in updates:
+        try:
+            p_val = int(updates["pinterest_cdp_port"])
+            updates["pinterest_cdp_port"] = p_val if 9000 <= p_val <= 65000 else PINTEREST_CDP_PORT
+        except Exception:
+            updates["pinterest_cdp_port"] = PINTEREST_CDP_PORT
+    if "pinterest_auto_curate_engine" in updates:
+        eng = str(updates["pinterest_auto_curate_engine"] or "").strip().lower()
+        updates["pinterest_auto_curate_engine"] = (
+            eng if eng in PINTEREST_AUTO_CURATE_ENGINES else "muse_cdp"
+        )
 
     if "tag_mapping_enabled" in updates:
         updates["tag_mapping_enabled"] = bool(updates["tag_mapping_enabled"])

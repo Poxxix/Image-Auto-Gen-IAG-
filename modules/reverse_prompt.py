@@ -112,6 +112,12 @@ DEFAULT_REVERSE_PROMPT_CONFIG: Dict[str, Any] = {
     "preset": "editorial_vibe_lock",
     "mix_variation_axes": False,
     "match_ref_orientation": True,
+    "unique_ref_per_shot": True,
+    "auto_discover_refs": False,
+    "auto_discover_query": "",
+    "auto_discover_limit": 0,
+    "auto_discover_curate": True,
+    "auto_discover_reuse_local": False,
     "mutation_levels": dict(REVERSE_PROMPT_PRESETS[0]["mutation_levels"]),
     "extra_instruction": "",
 }
@@ -128,8 +134,13 @@ _RATIO_LABELS: Dict[str, str] = {
 # Only strip truly synthetic / AI-plastic buzzwords — NEVER strip photographic vibe terms
 # such as soft focus, halation, subtle glow, studio beauty, dreamy, luminous, matte, or creamy bokeh.
 _EXTRA_ANTI_GLAMOUR_TERMS = (
-    (r"\bairbrushed\s+skin\b", "natural skin texture"),
-    (r"\bplastic\s+skin\b", "natural skin texture"),
+    (r"\b(?:glossy|shiny|oily|waxy|plastic|porcelain|flawless|airbrushed|poreless|dewy|luminous|glowing)\s+skin\b", "natural matte skin with realistic pores"),
+    (r"\b(?:oily|waxy|plastic|glossy)\s+sheen\b", "natural matte finish"),
+    (r"\bpolished\s+(?:campaign|commercial|studio)\s+(?:sharpness|finish|look|lighting)\b", "clean natural camera sharpness"),
+    (r"\bcrisp\s+digital\s+color\b", "natural real-camera color"),
+    (r"\bcrisp\s+digital\s+monochrome\b", "natural silver-tone monochrome"),
+    (r"\bcrisp\s+digital\s+sharpness\b", "natural optical sharpness"),
+    (r"\bbeauty\s+retouching\b", "unretouched natural finish"),
     (r"\bperfectly\s+symmetrical\s+face\b", "natural facial proportions"),
     (r"\bhyper[- ]?realistic\b", "authentic photographic"),
     (r"\b(?:8k|hdr|octane|cgi)\b", ""),
@@ -183,11 +194,22 @@ def normalize_reverse_prompt_config(raw: Any) -> Dict[str, Any]:
             rank = {"lock": 0, "shift": 1, "wild": 2}
             base_levels["outfit_and_scene"] = outfit if rank[outfit] >= rank[setting] else setting
 
+    try:
+        auto_limit = max(0, int(src.get("auto_discover_limit") or 0))
+    except Exception:
+        auto_limit = 0
+
     return {
         "engine": engine,
         "preset": preset_id if (preset_id in _PRESET_MAP or preset_id == "custom") else "custom",
         "mix_variation_axes": bool(src.get("mix_variation_axes", False)),
         "match_ref_orientation": bool(src.get("match_ref_orientation", True)),
+        "unique_ref_per_shot": bool(src.get("unique_ref_per_shot", True)),
+        "auto_discover_refs": bool(src.get("auto_discover_refs", False)),
+        "auto_discover_query": " ".join(str(src.get("auto_discover_query") or "").split()).strip()[:260],
+        "auto_discover_limit": auto_limit,
+        "auto_discover_curate": bool(src.get("auto_discover_curate", True)),
+        "auto_discover_reuse_local": bool(src.get("auto_discover_reuse_local", False)),
         "mutation_levels": base_levels,
         "extra_instruction": " ".join(str(src.get("extra_instruction") or "").split()).strip()[:360],
     }
@@ -252,7 +274,8 @@ def _vibe_faithful_grounding_rules(realism_mode: str, theme: str = "") -> str:
         "- AESTHETIC FIDELITY (ZERO FORCED BOILERPLATE): Match the EXACT visual medium and texture level of the reference! "
         "NEVER inject default buzzwords like '35mm snapshot', 'unretouched skin pores', 'stray hairs', 'fabric creasing at the waist', "
         "or 'curvy build' unless clearly visible in the reference. If the ref is soft-focus 90s editorial with halation, keep it soft and dreamy. "
-        "If it is a clean modern 85mm corporate headshot, keep it crisp and polished. If it is a 1950s silver-gelatin studio print, keep its smooth studio finish.\n"
+        "If it is a clean modern 85mm corporate headshot, keep the optics crisp and clean while keeping human skin strictly natural and matte — never glossy, oily, waxy, or airbrushed. If it is a 1950s silver-gelatin studio print, keep its smooth studio finish.\n"
+        "- NATURAL MATTE HUMAN SKIN (MANDATORY FOR PEOPLE): Whenever depicting humans in real_world mode, ALWAYS describe and preserve realistic matte-to-dry human skin with subtle natural pores, micro-texture, and soft non-specular tonal transitions — NEVER glossy, oily, sweaty, waxy, porcelain-smooth, or CGI-retouched skin (even if the reference image looks overly smooth or glossy). Avoid buzzwords like 'polished', 'crisp digital', 'flawless skin', or 'luminous skin'.\n"
         f"- TOPIC-INVARIANT TRAITS ({topic_label}): When shifting `subject_cast`, invent a brand-new anonymous face/individual (never clone the ref model), "
         "BUT STRICTLY PRESERVE every core trait implied by the topic or central to the ref: gender, ethnicity, adult age bracket (e.g., older women), "
         "body type (plus size, curvy, athletic, muscular, maternity), and signature styling traits (dreadlocks, curly/red/long hair, tattoos).\n"
@@ -264,7 +287,7 @@ def _vibe_faithful_grounding_rules(realism_mode: str, theme: str = "") -> str:
         "- BRAND-FREE & EDITORIAL-SAFE ADULT PHRASING: Translate any brand or show names (e.g., Zara, Calvin Klein, Abercrombie) into pure visual aesthetics "
         "with ZERO brand names/logos. For fitness, swimwear, or lingerie topics, use neutral editorial/sportswear/resortwear phrasing. "
         "ALWAYS depict clearly adult subjects (e.g., young adult college graduate for senior portraits). NEVER name celebrities or real people.\n"
-        "- SYNTHETIC AI BUZZWORDS BANNED: 8k, octane, hyper-realistic, HDR, airbrushed, plastic skin, CGI, digital render, neon glow."
+        "- SYNTHETIC AI BUZZWORDS BANNED: 8k, octane, hyper-realistic, HDR, airbrushed, plastic skin, glossy skin, waxy skin, oily sheen, polished campaign, crisp digital, CGI, digital render, neon glow."
     )
 
 
@@ -313,7 +336,7 @@ def build_fused_ref_to_prompt_instruction(
         "VIBE-FIRST PROMPT STRUCTURE (MANDATORY):\n"
         "- SENTENCE 1 MUST open directly with the exact `era_medium_aesthetic`, `color_tone_optics`, and `lighting_mood` (15-28 words anchoring film stock/era, tonal curve, optical softness/crispness, and color grade BEFORE introducing the person!).\n"
         "- FORBIDDEN generic openings like 'A woman in her early thirties, curvy build...'.\n"
-        "- SENTENCES 2-3 describe the subject cast (preserving topic-invariant traits), exact pose geometry, garments, and scene keeping the ref's luminance & color family.\n"
+        "- SENTENCES 2-3 describe the subject cast (preserving topic-invariant traits), exact pose geometry, garments, and scene keeping the ref's luminance & color family. When describing a human subject in real_world mode, keep skin finish explicitly natural and matte with subtle pores (never glossy, oily, waxy, or plastic).\n"
         "- Final words close naturally with framing/camera feel, target aspect ratio, and `no text, borders, or watermarks`.\n"
         f"{mix_note}{extra_note}\n"
         f"{_vibe_faithful_grounding_rules(realism_mode, theme)}\n\n"
@@ -334,6 +357,7 @@ def build_batch_dna_mutation_prompt(
 ) -> str:
     eff_cfg = normalize_reverse_prompt_config(config)
     compact_items: List[Dict[str, Any]] = []
+    has_prior_avoid = False
     for it in items:
         row: Dict[str, Any] = {
             "index_num": int(it.get("index_num") or 1),
@@ -342,7 +366,27 @@ def build_batch_dna_mutation_prompt(
         }
         if eff_cfg["mix_variation_axes"] and it.get("mix_axes"):
             row["mix_axes"] = it["mix_axes"]
+        avoid_list = [
+            " ".join(str(p or "").split()).strip()[:200]
+            for p in (it.get("avoid_prior_prompts") or [])
+            if str(p or "").strip()
+        ][:3]
+        if avoid_list:
+            row["avoid_prior_prompts"] = avoid_list
+            has_prior_avoid = True
         compact_items.append(row)
+
+    repeat_divergence_block = ""
+    if has_prior_avoid or len(compact_items) > 1:
+        repeat_divergence_block = (
+            "\nREPEAT-REFERENCE DIVERGENCE RULE (CRITICAL):\n"
+            "- When an item includes `avoid_prior_prompts` (or multiple items share the same DNA), KEEP the locked photographic vibe "
+            "(`era_medium_aesthetic`, `color_tone_optics`, `lighting_mood`, `framing_camera`, and `pose_expression` geometry), "
+            "AND KEEP the overall scene luminance & color family.\n"
+            "- HOWEVER, you MUST INVENT a distinctly DIFFERENT individual (`subject_cast`: clearly different ethnicity, hairstyle, hair color, and facial features within topic-invariant traits) "
+            "AND a distinctly DIFFERENT hero garment silhouette, fabric/pattern, layering, footwear, and accessory!\n"
+            "- STRICTLY FORBIDDEN to reuse signature garments, standout trims, props, or exact model hair/face descriptions from `avoid_prior_prompts` or from another item in this batch.\n"
+        )
 
     extra_note = (
         f"\nUSER EXTRA DIRECTION: {eff_cfg['extra_instruction']}\n"
@@ -356,6 +400,7 @@ def build_batch_dna_mutation_prompt(
         f"{_vibe_faithful_grounding_rules(realism_mode, theme)}\n\n"
         "MUTATION LEVELS TO APPLY TO EACH ITEM'S `dna`:\n"
         f"{_format_mutation_rules(eff_cfg['mutation_levels'])}\n"
+        f"{repeat_divergence_block}"
         f"{extra_note}\n"
         "VIBE-FIRST & CROSS-SHOT DIVERSITY RULES:\n"
         "- Every item MUST produce a distinctly different 85-135 word natural photographic prose prompt.\n"
@@ -436,6 +481,16 @@ def get_cached_reference_dna(ref_obj: Optional[Dict[str, Any]]) -> Optional[Dict
     ):
         return None
     return {k: str(dna[k]).strip() for k in REVERSE_DNA_FIELDS if str(dna.get(k) or "").strip()}
+
+
+def _has_configured_vision_api_key(settings: Optional[Dict[str, Any]]) -> bool:
+    if not isinstance(settings, dict):
+        return False
+    return bool(
+        str(settings.get("gemini_api_key") or "").strip()
+        or str(settings.get("openai_api_key") or "").strip()
+        or str(settings.get("metadata_api_key") or "").strip()
+    )
 
 
 def _run_llm_turn(
@@ -551,7 +606,7 @@ def reverse_prompt_single_turn(
             image_path=ref_path,
             settings=eff_settings or {},
             cdp_port=target_port,
-            timeout_sec=55.0,
+            timeout_sec=32.0,
             should_abort=should_abort,
             log_fn=log_fn,
         )
@@ -570,20 +625,25 @@ def reverse_prompt_single_turn(
                 image_path=ref_path,
                 settings=eff_settings or {},
                 cdp_port=target_port,
-                timeout_sec=55.0,
+                timeout_sec=28.0,
                 should_abort=should_abort,
                 log_fn=log_fn,
             )
             parsed = parse_fused_reverse_json(raw_text)
-        # If Muse returned unparseable output in `muse_cdp` mode, try Vision API fallback cleanly
-        if not parsed and eff_cfg["engine"] == "muse_cdp" and source in ("muse_cdp", "none"):
+        # If Muse returned unparseable output in `muse_cdp` mode, try Vision API fallback only when configured
+        if (
+            not parsed
+            and eff_cfg["engine"] == "muse_cdp"
+            and source in ("muse_cdp", "none")
+            and _has_configured_vision_api_key(eff_settings)
+        ):
             api_raw, api_src = _run_llm_turn(
                 engine_pref="vision_api",
                 prompt_text=instruction,
                 image_path=ref_path,
                 settings=eff_settings or {},
                 cdp_port=None,
-                timeout_sec=35.0,
+                timeout_sec=30.0,
                 should_abort=should_abort,
                 log_fn=log_fn,
             )
@@ -627,6 +687,22 @@ def reverse_prompt_single_turn(
         "aspect_ratio": shot_ratio,
         "dna": cached_dna,
     }
+    if ref_id > 0:
+        cur_gen_id = int(generation.get("id") or 0)
+        prior_same_ref: List[str] = []
+        for sib in job.get("generations") or []:
+            if int(sib.get("id") or 0) == cur_gen_id:
+                continue
+            if int(sib.get("reference_id") or 0) != ref_id:
+                continue
+            sib_axes = sib.get("variation_axes") if isinstance(sib.get("variation_axes"), dict) else {}
+            sib_p = str(sib.get("prompt_final") or "").strip()
+            if sib_axes.get("reverse_prompt_ready") and sib_p and not sib_p.startswith("[Pending"):
+                prior_same_ref.append(sib_p[:200])
+                if len(prior_same_ref) >= 3:
+                    break
+        if prior_same_ref:
+            item_payload["avoid_prior_prompts"] = prior_same_ref
     if eff_cfg["mix_variation_axes"]:
         item_payload["mix_axes"] = _collect_mix_axes(turn_axes)
     mutation_prompt = build_batch_dna_mutation_prompt(
@@ -642,7 +718,7 @@ def reverse_prompt_single_turn(
         image_path=None,
         settings=eff_settings or {},
         cdp_port=target_port,
-        timeout_sec=40.0,
+        timeout_sec=28.0,
         should_abort=should_abort,
         log_fn=log_fn,
     )
@@ -660,12 +736,17 @@ def reverse_prompt_single_turn(
             image_path=None,
             settings=eff_settings or {},
             cdp_port=target_port,
-            timeout_sec=40.0,
+            timeout_sec=24.0,
             should_abort=should_abort,
             log_fn=log_fn,
         )
         parsed_map = parse_batch_dna_mutation_json(raw_text)
-    if not parsed_map and eff_cfg["engine"] == "muse_cdp" and source in ("muse_cdp", "none"):
+    if (
+        not parsed_map
+        and eff_cfg["engine"] == "muse_cdp"
+        and source in ("muse_cdp", "none")
+        and _has_configured_vision_api_key(eff_settings)
+    ):
         api_raw, api_src = _run_llm_turn(
             engine_pref="vision_api",
             prompt_text=mutation_prompt,
@@ -855,7 +936,7 @@ def build_job_reverse_prompts(
             image_path=None,
             settings=settings or {},
             cdp_port=target_port,
-            timeout_sec=55.0,
+            timeout_sec=45.0,
             should_abort=should_abort,
             log_fn=log_fn,
         )
@@ -873,12 +954,17 @@ def build_job_reverse_prompts(
                 image_path=None,
                 settings=settings or {},
                 cdp_port=target_port,
-                timeout_sec=55.0,
+                timeout_sec=45.0,
                 should_abort=should_abort,
                 log_fn=log_fn,
             )
             parsed_map = parse_batch_dna_mutation_json(raw_text)
-        if not parsed_map and eff_cfg["engine"] == "muse_cdp" and source in ("muse_cdp", "none"):
+        if (
+            not parsed_map
+            and eff_cfg["engine"] == "muse_cdp"
+            and source in ("muse_cdp", "none")
+            and _has_configured_vision_api_key(settings)
+        ):
             api_raw, api_src = _run_llm_turn(
                 engine_pref="vision_api",
                 prompt_text=batch_prompt,
@@ -939,3 +1025,183 @@ def build_job_reverse_prompts(
         "cached_reused": cached_reused,
         "errors": errors,
     }
+
+
+def batch_mutate_pending_cached_turns(
+    *,
+    job_id: int,
+    cdp_port: Optional[int] = None,
+    chunk_size: int = 12,
+    should_abort: Optional[Callable[[], bool]] = None,
+    log_fn: Optional[Callable[[str], None]] = None,
+) -> int:
+    """
+    Fast Path-B batch pre-mutator called inside `JobRunner`:
+    When >= 2 planned (non-locked) `ref_to_prompt` shots share references whose DNA is already
+    cached, mutates all of them in 1 single text-only LLM call (with `avoid_prior_prompts` from
+    earlier ready sibling shots) instead of paying 9-10s sequentially per shot.
+    """
+    job = db.get_job(job_id)
+    if not job or str(job.get("reference_mode") or "") != "ref_to_prompt":
+        return 0
+
+    all_gens = job.get("generations") or []
+    ref_cache_mem: Dict[int, Optional[Dict[str, Any]]] = {}
+    dna_by_ref: Dict[int, Dict[str, str]] = {}
+    prior_by_ref: Dict[int, List[str]] = {}
+    pending_cached: List[Dict[str, Any]] = []
+
+    for g in all_gens:
+        rid = int(g.get("reference_id") or 0)
+        if rid <= 0:
+            continue
+        axes = g.get("variation_axes") if isinstance(g.get("variation_axes"), dict) else {}
+        p_txt = str(g.get("prompt_final") or "").strip()
+        if axes.get("reverse_prompt_ready") and p_txt and not p_txt.startswith("[Pending"):
+            prior_by_ref.setdefault(rid, []).append(p_txt[:200])
+            continue
+        if str(g.get("status") or "") != "planned" or bool(g.get("is_locked")):
+            continue
+        if rid not in ref_cache_mem:
+            robj = db.get_reference(rid)
+            ref_cache_mem[rid] = robj
+            cached = get_cached_reference_dna(robj)
+            if cached:
+                dna_by_ref[rid] = cached
+        if rid in dna_by_ref:
+            pending_cached.append(g)
+
+    if len(pending_cached) < 2:
+        return 0
+
+    settings = db.get_settings(include_secrets=True)
+    eff_cfg = normalize_reverse_prompt_config(job.get("reverse_prompt_config"))
+    theme = str(job.get("theme") or "").strip()
+    category = str(job.get("category") or "").strip()
+    eff_rm = normalize_realism_mode(
+        job.get("realism_mode"),
+        default=get_recommended_realism_mode_for_category(category, theme=theme),
+    )
+    pref_slot = int(job.get("active_cdp_slot") or job.get("preferred_cdp_slot") or 0)
+    target_port = int(cdp_port or get_preferred_online_cdp_port(preferred_slot=pref_slot) or 0) or None
+
+    updated_count = 0
+    safe_chunk = max(2, min(20, int(chunk_size or 12)))
+    for pos in range(0, len(pending_cached), safe_chunk):
+        if should_abort and should_abort():
+            break
+        chunk = pending_cached[pos : pos + safe_chunk]
+        payload_items: List[Dict[str, Any]] = []
+        for g in chunk:
+            rid = int(g.get("reference_id") or 0)
+            shot_ratio = resolve_ref_matched_aspect_ratio(
+                ref_cache_mem.get(rid),
+                str(g.get("aspect_ratio") or job.get("aspect_ratio") or "1:1"),
+                match_ref_orientation=bool(eff_cfg.get("match_ref_orientation", True)),
+            )
+            item: Dict[str, Any] = {
+                "index_num": int(g.get("index_num") or 1),
+                "aspect_ratio": shot_ratio,
+                "dna": dna_by_ref[rid],
+            }
+            avoids = prior_by_ref.get(rid) or []
+            if avoids:
+                item["avoid_prior_prompts"] = avoids[:3]
+            if eff_cfg["mix_variation_axes"]:
+                item["mix_axes"] = _collect_mix_axes(g.get("variation_axes"))
+            payload_items.append(item)
+
+        batch_prompt = build_batch_dna_mutation_prompt(
+            theme=theme,
+            category=category,
+            config=eff_cfg,
+            items=payload_items,
+            realism_mode=eff_rm,
+        )
+        raw_text, source = _run_llm_turn(
+            engine_pref=eff_cfg["engine"],
+            prompt_text=batch_prompt,
+            image_path=None,
+            settings=settings or {},
+            cdp_port=target_port,
+            timeout_sec=45.0,
+            should_abort=should_abort,
+            log_fn=log_fn,
+        )
+        parsed_map = parse_batch_dna_mutation_json(raw_text)
+        if (
+            not parsed_map
+            and eff_cfg["engine"] in ("muse_cdp", "muse_only")
+            and not (should_abort and should_abort())
+        ):
+            raw_text, source = _run_llm_turn(
+                engine_pref="muse_only",
+                prompt_text=batch_prompt,
+                image_path=None,
+                settings=settings or {},
+                cdp_port=target_port,
+                timeout_sec=45.0,
+                should_abort=should_abort,
+                log_fn=log_fn,
+            )
+            parsed_map = parse_batch_dna_mutation_json(raw_text)
+        if (
+            not parsed_map
+            and eff_cfg["engine"] == "muse_cdp"
+            and source in ("muse_cdp", "none")
+            and _has_configured_vision_api_key(settings)
+        ):
+            api_raw, api_src = _run_llm_turn(
+                engine_pref="vision_api",
+                prompt_text=batch_prompt,
+                image_path=None,
+                settings=settings or {},
+                cdp_port=None,
+                timeout_sec=40.0,
+                should_abort=should_abort,
+                log_fn=log_fn,
+            )
+            parsed_map = parse_batch_dna_mutation_json(api_raw)
+            if parsed_map:
+                source = api_src
+
+        if not parsed_map:
+            continue
+
+        chunk_updated = 0
+        for g in chunk:
+            idx_num = int(g.get("index_num") or 1)
+            raw_p = parsed_map.get(idx_num)
+            if not raw_p:
+                continue
+            rid = int(g.get("reference_id") or 0)
+            shot_ratio = resolve_ref_matched_aspect_ratio(
+                ref_cache_mem.get(rid),
+                str(g.get("aspect_ratio") or job.get("aspect_ratio") or "1:1"),
+                match_ref_orientation=bool(eff_cfg.get("match_ref_orientation", True)),
+            )
+            clean_p = _ensure_prompt_footer(
+                _sanitize_candid_prompt(raw_p, eff_rm),
+                shot_ratio,
+                idx_num,
+            )
+            cur_axes = dict(g.get("variation_axes") or {})
+            cur_axes["reverse_prompt_ready"] = True
+            cur_axes["reverse_prompt_source"] = f"{source}_batch"
+            cur_axes["aspect_ratio"] = shot_ratio
+            db.update_generation(
+                int(g["id"]),
+                prompt_final=clean_p,
+                aspect_ratio=shot_ratio,
+                variation_axes=cur_axes,
+            )
+            prior_by_ref.setdefault(rid, []).append(clean_p[:200])
+            updated_count += 1
+            chunk_updated += 1
+
+        if log_fn and chunk_updated > 0:
+            log_fn(
+                f"Batch Path-B mutated {chunk_updated} shot(s) from cached DNA in 1 call via {source}."
+            )
+
+    return updated_count

@@ -94,11 +94,44 @@ _TRANSIENT_BACKEND_ERROR_PATTERNS = (
 )
 
 
+_SAFETY_POLICY_REFUSAL_PATTERNS = (
+    "violates our content policy",
+    "violates my content policy",
+    "against our content policy",
+    "against our safety",
+    "against my safety",
+    "content guidelines",
+    "safety filters",
+    "unable to generate this",
+    "cannot fulfill this request",
+    "can't fulfill this request",
+    "inappropriate or harmful",
+    "cannot create images of",
+    "can't create images of",
+    "cannot generate images of",
+    "can't generate images of",
+    "not able to generate that image",
+    "blocked by the safety",
+    "blocked again by the safety",
+    "blocked by safety",
+    "blocked due to safety",
+    "safety check",
+    "flagged by the safety",
+)
+
+
 def _is_tool_unavailable_refusal(text: str) -> bool:
     low = " ".join((text or "").lower().split())
     if not low:
         return False
     return any(pat in low for pat in _TOOL_UNAVAILABLE_PATTERNS)
+
+
+def _is_safety_policy_refusal(text: str) -> bool:
+    low = " ".join((text or "").lower().split())
+    if not low:
+        return False
+    return any(pat in low for pat in _SAFETY_POLICY_REFUSAL_PATTERNS)
 
 
 def _is_transient_backend_error_text(text: str) -> bool:
@@ -2146,6 +2179,15 @@ _MUSE_GENERIC_LIGHT_REWRITES: tuple[tuple[str, str], ...] = (
     (r"\bhigh[- ]contrast\s+dramatic\s+key\s+light\b", "balanced natural side daylight"),
 )
 
+_MUSE_HUMAN_SKIN_REWRITES: tuple[tuple[str, str], ...] = (
+    (r"\bcrisp\s+digital\s+color\b", "natural real-camera color"),
+    (r"\bcrisp\s+digital\s+monochrome\b", "natural film-grade monochrome"),
+    (r"\bcrisp\s+digital\s+sharpness\b", "natural optical sharpness"),
+    (r"\bpolished\s+(?:campaign|commercial|studio)(?:\s+(?:sharpness|finish|look))?\b", "natural unretouched photography"),
+    (r"\b(?:glossy|shiny|oily|dewy|luminous|glowing|radiant|waxy|plastic|porcelain|flawless|airbrushed|poreless)\s+skin\b", "natural matte dry-finish human skin with subtle pores"),
+    (r"\bbeauty\s+retouching\b", "unretouched natural finish"),
+)
+
 
 def _adapt_prompt_for_muse(
     prompt_final: str,
@@ -2251,6 +2293,11 @@ def _adapt_prompt_for_muse(
             )
         )
 
+        if is_human:
+            for pat, repl in _MUSE_HUMAN_SKIN_REWRITES:
+                txt = re.sub(pat, repl, txt, flags=re.IGNORECASE)
+            txt = re.sub(r"\s{2,}", " ", txt).strip(" ,;")
+
         if has_explicit_light:
             light_clauses = (
                 "honest physical lighting faithful to the scene",
@@ -2273,15 +2320,17 @@ def _adapt_prompt_for_muse(
             )
             grounding = groundings[v_idx]
         elif is_human and has_own_optics:
-            grounding = (
-                "Authentic real-life photograph faithful to the described lens optics, color grade, and lighting, "
-                "zero CGI sheen or illustration style, no borders or text."
+            groundings = (
+                "Authentic unretouched real-life photograph faithful to the described lens optics, color grade, and lighting; natural matte non-reflective human skin with fine realistic pores, subtle dryness, and honest micro-imperfections, zero oily or glossy skin sheen, zero waxy plastic smoothing or CGI polish, no borders or text.",
+                "Genuine real-camera photograph preserving the described optical character and tonal curve; realistic matte dry-finish skin texture with delicate pores and natural uneven tone, never glossy, shiny, sweaty, or airbrushed-smooth, zero CGI sheen, no borders or text.",
+                "Honest unretouched human photograph faithful to the described era, lighting, and lens feel; authentic matte skin surface with natural micro-texture and muted specular reflection, free of glossy plastic shine, beauty filters, borders, or text.",
             )
+            grounding = groundings[v_idx]
         elif is_human:
             groundings = (
-                f"Unedited candid everyday photograph with natural f/5.6 readable background (no heavy bokeh), {light_clause}, unretouched skin pores and natural imperfections with tactile fabric weave, zero studio glow or beauty retouching, no borders or text.",
-                f"Authentic documentary portrait capture at natural f/5.6 depth under {light_clause}, honest skin micro-texture, natural hair and garment seams, zero airbrushing or CGI glow, no borders or text.",
-                f"Unretouched real-life snapshot using {light_clause}, crisp readable background depth, genuine skin pores and fabric texture, no studio gloss, borders, or text.",
+                f"Unedited candid everyday photograph with natural f/5.6 readable background (no heavy bokeh), {light_clause}, matte non-glossy skin with unretouched pores and natural imperfections plus tactile fabric weave, zero oily or waxy skin sheen, zero studio glow or beauty retouching, no borders or text.",
+                f"Authentic documentary portrait capture at natural f/5.6 depth under {light_clause}, matte non-glossy skin with honest micro-texture, natural hair and garment seams, zero oily or waxy skin sheen, zero airbrushing or CGI glow, no borders or text.",
+                f"Unretouched real-life snapshot using {light_clause}, crisp readable background depth, matte non-glossy skin with genuine pores and fabric texture, zero oily or waxy skin sheen, no studio gloss, borders, or text.",
             )
             grounding = groundings[v_idx]
         elif is_vehicle_or_arch:
@@ -2910,9 +2959,20 @@ def _evaluate_cdp_turn_signals(
             return "fail_transient", f"{engine.upper()} generated a broken/unloaded image element."
 
         if engine == "muse":
-            turn_completed = (
-                action_bar or (send_ready and assistant_count > prev_assistant_count)
-            ) and idle_after_finish_polls >= min_idle_polls
+            has_fast_refusal_text = (
+                len(latest_text) > 10
+                and action_bar
+                and idle_after_finish_polls >= 3
+                and (
+                    _is_tool_unavailable_refusal(latest_text)
+                    or _is_safety_policy_refusal(latest_text)
+                    or _is_transient_backend_error_text(latest_text)
+                )
+            )
+            turn_completed = has_fast_refusal_text or (
+                (action_bar or (send_ready and assistant_count > prev_assistant_count))
+                and idle_after_finish_polls >= min_idle_polls
+            )
         else:
             turn_completed = action_bar or (
                 send_ready
@@ -2928,6 +2988,11 @@ def _evaluate_cdp_turn_signals(
                         "fail_tool_unavailable",
                         f'{engine.upper()} image generation tool unavailable ("{snippet}...").',
                     )
+                if _is_safety_policy_refusal(latest_text):
+                    return (
+                        "fail_transient",
+                        f'{engine.upper()} policy/safety refusal ("{snippet}...").',
+                    )
                 if _is_transient_backend_error_text(latest_text):
                     return (
                         "fail_transient",
@@ -2940,7 +3005,7 @@ def _evaluate_cdp_turn_signals(
                 return "fail_transient", f"{engine.upper()} finished/stopped the turn without generating an image."
 
     # Silent hang ceiling when sockets/loaders freeze without any state changes
-    stall_ceiling = 65.0
+    stall_ceiling = 42.0 if engine == "muse" else 65.0
     if engine == "chatgpt":
         stall_ceiling = 120.0 if (streaming or active_streams > 0) else 85.0
     if seconds_since_progress >= stall_ceiling and new_imgs_count == 0:

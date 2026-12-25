@@ -232,7 +232,7 @@ def run_batch_text_via_cdp_turn(
             # Bail early only after turn truly finished as an image generation (not while still thinking/streaming)
             if (
                 attached_ref
-                and elapsed >= 22.0
+                and elapsed >= 12.0
                 and not streaming
                 and action_bar
                 and curr_img_count > prev_img_count
@@ -253,13 +253,25 @@ def run_batch_text_via_cdp_turn(
                     not streaming or action_bar or stable_ticks >= 2
                 ):
                     return latest_text
-                if (
-                    not streaming
-                    and (action_bar or stable_ticks >= 6)
-                    and elapsed >= 6.0
-                ):
-                    return latest_text
+            if (
+                not streaming
+                and elapsed >= 6.0
+                and (
+                    (action_bar and (not _looks_like_partial_json(latest_text) or stable_ticks >= 6))
+                    or (
+                        stable_ticks >= 16
+                        and elapsed >= 12.0
+                        and len(latest_text) >= 40
+                        and not _looks_like_partial_json(latest_text)
+                    )
+                )
+            ):
+                return latest_text
     return ""
+
+
+def _looks_like_partial_json(text: str) -> bool:
+    return ("{" in text or "[" in text) and not _has_complete_json(text)
 
 
 def run_batch_metadata_via_cdp_turn(

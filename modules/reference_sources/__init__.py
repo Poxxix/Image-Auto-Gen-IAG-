@@ -15,6 +15,9 @@ __all__ = [
     "save_uploaded_reference",
     "detect_pinterest_input_kind",
     "discover_pinterest_references",
+    "auto_discover_and_curate_references",
+    "check_pinterest_cdp_status",
+    "launch_pinterest_chrome",
 ]
 
 
@@ -24,8 +27,16 @@ def __getattr__(name: str):
         from modules.reference_sources.local_upload import save_uploaded_reference
 
         return save_uploaded_reference
-    if name in ("detect_pinterest_input_kind", "discover_pinterest_references"):
+    if name in (
+        "detect_pinterest_input_kind",
+        "discover_pinterest_references",
+        "auto_discover_and_curate_references",
+    ):
         from modules.reference_sources import pinterest_discovery
 
         return getattr(pinterest_discovery, name)
+    if name in ("check_pinterest_cdp_status", "launch_pinterest_chrome"):
+        from modules.reference_sources import pinterest_cdp
+
+        return getattr(pinterest_cdp, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

@@ -1,14 +1,21 @@
 import os
+from pathlib import Path
 import re
+import tempfile
 import urllib.parse
 import uuid
-from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Set
 import requests
 
-from config import REFERENCES_DIR, get_chrome_executable_path
+from config import PINTEREST_CDP_PORT, REFERENCES_DIR, get_chrome_executable_path
 from database.db_manager import db, slugify_theme
-from modules.reference_sources.image_utils import inspect_image_bytes
+from modules.reference_sources.auto_curator import (
+    commit_curated_candidates_to_db,
+    curate_candidates_via_vision,
+    download_and_filter_candidates,
+)
+from modules.reference_sources.image_utils import dhash_distance, inspect_image_bytes
+from modules.reference_sources.pinterest_cdp import harvest_pinterest_via_cdp_isolated
 
 HEADERS = {
     "User-Agent": (
@@ -261,15 +268,77 @@ def _discover_via_browser_and_http(
     return results
 
 
+def expand_discovery_queries(query_or_url: str, *, target_count: int = 6) -> List[str]:
+    raw = str(query_or_url or "").strip()
+    if not raw:
+        return []
+    info = detect_pinterest_input_kind(raw)
+    cnt = int(target_count or 6)
+    if info["kind"] != "keyword" or cnt <= 10:
+        return [raw]
+    out = [raw]
+    low = raw.lower()
+    if cnt <= 20:
+        suffix_candidates = (("editorial photography", "editorial"),)
+    elif cnt <= 45:
+        suffix_candidates = (
+            ("editorial photography", "editorial"),
+            ("portrait photoshoot", "photoshoot"),
+            ("lookbook style", "lookbook"),
+        )
+    else:
+        suffix_candidates = (
+            ("editorial photography", "editorial"),
+            ("portrait photoshoot", "photoshoot"),
+            ("lookbook style", "lookbook"),
+            ("fashion campaign", "campaign"),
+            ("studio aesthetic", "aesthetic"),
+        )
+    for suffix, guard_tok in suffix_candidates:
+        if guard_tok not in low:
+            out.append(f"{raw} {suffix}")
+    return out
+
+
+def _find_matching_local_curated_refs(
+    query_norm: str,
+    limit: int,
+) -> List[Dict[str, Any]]:
+    if not query_norm or limit <= 0:
+        return []
+    q_low = " ".join(query_norm.lower().split())
+    matched: List[Dict[str, Any]] = []
+    try:
+        for ref in db.list_references(source_type="pinterest", limit=1000):
+            if not ref.get("exists_on_disk"):
+                continue
+            meta = ref.get("metadata") if isinstance(ref.get("metadata"), dict) else {}
+            if not meta.get("curated"):
+                continue
+            r_qn = " ".join(str(meta.get("query_norm") or "").lower().split())
+            if r_qn and r_qn == q_low:
+                matched.append(ref)
+                if len(matched) >= limit:
+                    break
+    except Exception:
+        return []
+    return matched
+
+
 def discover_pinterest_references(
     query_or_url: str,
     limit: int = 6,
     log_fn: Optional[Callable[[str], None]] = None,
+    *,
+    use_cdp: Optional[bool] = None,
+    include_related: bool = True,
 ) -> Dict[str, Any]:
     """
     Discovers candidate reference images from Pinterest (Keyword, Pin URL, or Board URL),
     downloads validated images into `data/references/` as reference records with
     `source_type='pinterest'` and `usage_rights='inspiration_reference_only'`.
+    Prioritizes dedicated Pinterest Chrome CDP (`:9226`) when `pinterest_cdp_enabled` is ON,
+    falling back seamlessly to legacy API v5 / Playwright headless discovery if OFF or empty.
     Never copies Pinterest files into `exports/`.
     """
     def _log(msg: str) -> None:
@@ -279,19 +348,67 @@ def discover_pinterest_references(
     info = detect_pinterest_input_kind(query_or_url)
     settings = db.get_settings(include_secrets=True)
     token = str(settings.get("pinterest_access_token") or "").strip()
+    cdp_enabled = (
+        bool(use_cdp)
+        if use_cdp is not None
+        else bool(settings.get("pinterest_cdp_enabled", True))
+    )
+    cdp_port = int(settings.get("pinterest_cdp_port") or PINTEREST_CDP_PORT)
 
     _log(f"Discovering Pinterest candidates for {info['label']} (kind={info['kind']})...")
     raw_candidates: List[Dict[str, Any]] = []
+    discovery_via = "legacy"
+    auth_required = False
+    auth_message = ""
 
-    if token:
-        raw_candidates.extend(_discover_via_official_api(info, token, limit=limit))
+    if cdp_enabled:
+        cdp_res = harvest_pinterest_via_cdp_isolated(
+            target_url=info["url"],
+            input_kind=info["kind"],
+            label=info["label"],
+            desired_candidates=max(12, limit * 3),
+            port=cdp_port,
+            include_related=include_related,
+            max_scrolls=min(30, max(3, (limit * 3) // 10)),
+            log_fn=_log,
+        )
+        if cdp_res.get("auth_required"):
+            auth_required = True
+            auth_message = str(cdp_res.get("auth_message") or "")
+            _log(auth_message or f"Pinterest login required on Chrome :{cdp_port}.")
+            return {
+                "input_info": info,
+                "api_token_configured": bool(token),
+                "discovery_via": "pinterest_cdp",
+                "auth_required": True,
+                "auth_message": auth_message,
+                "count": 0,
+                "references": [],
+            }
+        cdp_cands = list(cdp_res.get("candidates") or [])
+        if cdp_cands:
+            raw_candidates.extend(cdp_cands)
+            discovery_via = "pinterest_cdp"
+        elif cdp_res.get("error"):
+            _log(f"Pinterest CDP note: {cdp_res['error']} — falling back to legacy discovery.")
+
+    if len(raw_candidates) < limit and token:
+        api_cands = _discover_via_official_api(info, token, limit=limit)
+        if api_cands:
+            raw_candidates.extend(api_cands)
+            if discovery_via == "legacy":
+                discovery_via = "pinterest_api_v5"
 
     if len(raw_candidates) < limit:
         browser_candidates = _discover_via_browser_and_http(info, limit=limit)
-        raw_candidates.extend(browser_candidates)
+        if browser_candidates:
+            raw_candidates.extend(browser_candidates)
+            if discovery_via == "legacy":
+                discovery_via = "legacy_headless"
 
     saved_references: List[Dict[str, Any]] = []
-    seen_md5s: set[str] = set()
+    seen_md5s: Set[str] = set()
+    seen_dhashes: List[str] = []
     REFERENCES_DIR.mkdir(parents=True, exist_ok=True)
 
     for cand in raw_candidates:
@@ -308,7 +425,13 @@ def discover_pinterest_references(
                     continue
                 if img_info["md5"] in seen_md5s:
                     break
+                if img_info.get("dhash") and any(
+                    dhash_distance(img_info["dhash"], prev_dh) <= 8 for prev_dh in seen_dhashes
+                ):
+                    break
                 seen_md5s.add(img_info["md5"])
+                if img_info.get("dhash"):
+                    seen_dhashes.append(img_info["dhash"])
 
                 short_uid = uuid.uuid4().hex[:8]
                 slug_part = slugify_theme(info.get("label") or "pin", max_len=24)
@@ -340,6 +463,7 @@ def discover_pinterest_references(
                         "query_or_url": query_or_url,
                         "origin_image_url": candidate_url,
                         "api_authorized": bool(token),
+                        "discovery_via": discovery_via,
                     },
                 )
                 saved_references.append(ref_record)
@@ -350,6 +474,223 @@ def discover_pinterest_references(
     return {
         "input_info": info,
         "api_token_configured": bool(token),
+        "discovery_via": discovery_via,
+        "auth_required": auth_required,
+        "auth_message": auth_message,
         "count": len(saved_references),
         "references": saved_references,
+    }
+
+
+def auto_discover_and_curate_references(
+    query_or_url: str,
+    *,
+    theme: str = "",
+    category: str = "",
+    limit: int = 6,
+    curate: bool = True,
+    curator_engine: Optional[str] = None,
+    reuse_local_pool: bool = False,
+    include_related: bool = True,
+    ai_cdp_port: Optional[int] = None,
+    log_fn: Optional[Callable[[str], None]] = None,
+    should_abort: Optional[Callable[[], bool]] = None,
+) -> Dict[str, Any]:
+    """
+    Full automated zero-API reference pipeline:
+    1. Optional local curated pool reuse (`0 network call`).
+    2. Dedicated Pinterest Chrome CDP (`:9226`) JSON-intercept harvest (with legacy rollback fallback).
+    3. Temp-dir download + mechanical filter (size, aspect ratio, MD5 + dHash dedupe vs DB, sharpness).
+    4. 1-call Contact-Sheet AI Curator (Muse CDP default -> Vision API / mechanical fallback).
+    5. Atomic commit of ONLY winning references into `data/references/` & SQLite; temp junk deleted.
+    """
+    def _log(msg: str) -> None:
+        if log_fn:
+            log_fn(msg)
+
+    raw_query = str(query_or_url or theme or "").strip()
+    info = detect_pinterest_input_kind(raw_query)
+    query_norm = " ".join(
+        (info.get("keyword") or info.get("board_path") or info.get("pin_id") or raw_query).split()
+    )
+    eff_limit = max(1, int(limit or 6))
+    settings = db.get_settings(include_secrets=True)
+    token = str(settings.get("pinterest_access_token") or "").strip()
+    cdp_enabled = bool(settings.get("pinterest_cdp_enabled", True))
+    cdp_port = int(settings.get("pinterest_cdp_port") or PINTEREST_CDP_PORT)
+    eff_curator = str(
+        curator_engine or settings.get("pinterest_auto_curate_engine") or "muse_cdp"
+    ).strip().lower()
+    if not curate:
+        eff_curator = "mechanical_only"
+
+    reused_refs: List[Dict[str, Any]] = []
+    if reuse_local_pool and info["kind"] == "keyword":
+        reused_refs = _find_matching_local_curated_refs(query_norm, eff_limit)
+        if reused_refs:
+            _log(f"Reused {len(reused_refs)} curated local reference(s) for '{query_norm}'.")
+
+    still_needed = max(0, eff_limit - len(reused_refs))
+    if still_needed <= 0:
+        return {
+            "input_info": info,
+            "count": len(reused_refs),
+            "references": reused_refs,
+            "reused_count": len(reused_refs),
+            "harvested_count": 0,
+            "mechanical_kept": 0,
+            "curated_via": "local_pool",
+            "discovery_via": "local_pool",
+            "auth_required": False,
+            "auth_message": "",
+        }
+
+    # Collect existing DB hashes to avoid importing duplicate re-pins across runs
+    existing_md5s: Set[str] = {str(r.get("md5") or "") for r in reused_refs if r.get("md5")}
+    existing_dhashes: List[str] = [str(r.get("dhash") or "") for r in reused_refs if r.get("dhash")]
+    try:
+        for ref_row in db.list_references(source_type="pinterest", limit=2000):
+            if ref_row.get("md5"):
+                existing_md5s.add(str(ref_row["md5"]))
+            if ref_row.get("dhash"):
+                existing_dhashes.append(str(ref_row["dhash"]))
+    except Exception:
+        pass
+
+    desired_raw = max(24, int(still_needed * 4))
+    queries = expand_discovery_queries(raw_query, target_count=still_needed)
+    raw_candidates: List[Dict[str, Any]] = []
+    seen_urls: Set[str] = set()
+    seen_stems: Set[str] = set()
+    discovery_via = "legacy"
+    auth_required = False
+    auth_message = ""
+    per_query_scrolls = min(35, max(4, desired_raw // 10))
+
+    def _add_raw(c: Dict[str, Any]) -> bool:
+        u = str(c.get("image_url") or "")
+        if not u or u in seen_urls:
+            return False
+        stem = Path(u.split("?")[0]).stem.lower()
+        if stem in seen_stems:
+            return False
+        seen_urls.add(u)
+        seen_stems.add(stem)
+        raw_candidates.append(c)
+        return True
+
+    for q_item in queries:
+        if should_abort and should_abort():
+            break
+        q_info = detect_pinterest_input_kind(q_item)
+        if cdp_enabled:
+            cdp_res = harvest_pinterest_via_cdp_isolated(
+                target_url=q_info["url"],
+                input_kind=q_info["kind"],
+                label=q_info["label"],
+                desired_candidates=desired_raw,
+                port=cdp_port,
+                include_related=include_related,
+                max_scrolls=per_query_scrolls,
+                log_fn=_log,
+                should_abort=should_abort,
+            )
+            if cdp_res.get("auth_required"):
+                auth_required = True
+                auth_message = str(cdp_res.get("auth_message") or "")
+                break
+            c_list = list(cdp_res.get("candidates") or [])
+            if c_list:
+                discovery_via = "pinterest_cdp"
+                for c in c_list:
+                    _add_raw(c)
+            elif cdp_res.get("error"):
+                _log(f"Pinterest CDP note: {cdp_res['error']} — trying fallback discovery.")
+
+        if len(raw_candidates) < desired_raw and token:
+            api_cands = _discover_via_official_api(q_info, token, limit=still_needed * 2)
+            for c in api_cands:
+                if _add_raw(c) and discovery_via == "legacy":
+                    discovery_via = "pinterest_api_v5"
+
+        if len(raw_candidates) < still_needed * 2 and not auth_required:
+            fb_cands = _discover_via_browser_and_http(q_info, limit=desired_raw)
+            for c in fb_cands:
+                if _add_raw(c) and discovery_via == "legacy":
+                    discovery_via = "legacy_headless"
+
+        if len(raw_candidates) >= desired_raw:
+            break
+
+    if auth_required and not raw_candidates:
+        return {
+            "input_info": info,
+            "count": len(reused_refs),
+            "references": reused_refs,
+            "reused_count": len(reused_refs),
+            "harvested_count": 0,
+            "mechanical_kept": 0,
+            "curated_via": "none",
+            "discovery_via": "pinterest_cdp",
+            "auth_required": True,
+            "auth_message": auth_message,
+        }
+
+    saved_new: List[Dict[str, Any]] = []
+    mech_kept_count = 0
+    curated_via = "none"
+    with tempfile.TemporaryDirectory(prefix="_studio_autocurate_") as tmp_str:
+        tmp_dir = Path(tmp_str)
+        kept = download_and_filter_candidates(
+            raw_candidates,
+            tmp_dir,
+            max_keep=max(int(still_needed * 2.5), 24),
+            min_side=500,
+            min_ratio=0.45,
+            max_ratio=2.2,
+            dhash_threshold=8,
+            existing_md5s=existing_md5s,
+            existing_dhashes=existing_dhashes,
+            headers=HEADERS,
+            log_fn=_log,
+        )
+        mech_kept_count = len(kept)
+        if kept:
+            winners, curated_via = curate_candidates_via_vision(
+                kept,
+                theme=(theme or query_norm),
+                category=category,
+                pick_count=still_needed,
+                engine=eff_curator,
+                settings=settings,
+                ai_cdp_port=ai_cdp_port,
+                tmp_dir=tmp_dir,
+                should_abort=should_abort,
+                log_fn=_log,
+            )
+            saved_new = commit_curated_candidates_to_db(
+                winners,
+                query_or_url=raw_query,
+                input_kind=info["kind"],
+                query_norm=query_norm,
+                discovery_via=discovery_via,
+                curator_engine=curated_via,
+                api_authorized=bool(token),
+            )
+            _log(
+                f"Auto-Curate committed {len(saved_new)} winning ref(s) via {curated_via} (source={discovery_via})."
+            )
+
+    all_refs = reused_refs + saved_new
+    return {
+        "input_info": info,
+        "count": len(all_refs),
+        "references": all_refs,
+        "reused_count": len(reused_refs),
+        "harvested_count": len(raw_candidates),
+        "mechanical_kept": mech_kept_count,
+        "curated_via": curated_via,
+        "discovery_via": discovery_via,
+        "auth_required": auth_required,
+        "auth_message": auth_message,
     }

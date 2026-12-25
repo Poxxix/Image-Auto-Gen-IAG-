@@ -82,16 +82,17 @@ def apply_natural_realism_finish_bytes(
         luma_im = Image.fromarray(np.clip(np.round(luma_2d), 0.0, 255.0).astype(np.uint8), mode="L")
         blur_2d = np.array(luma_im.filter(ImageFilter.GaussianBlur(radius=1.1)), dtype=np.float32)
         detail = luma_2d - blur_2d
-        soft_gate = np.clip((np.abs(detail) - 2.2) / 2.2, 0.0, 1.0)
-        boost = np.clip(detail * soft_gate * 0.42, -16.0, 16.0)[:, :, None]
+        soft_gate = np.clip((np.abs(detail) - 2.8) / 2.6, 0.0, 1.0)
+        hi_damp = np.clip((215.0 - luma_2d) / 55.0, 0.25, 1.0)
+        boost = np.clip(detail * soft_gate * hi_damp * 0.30, -12.0, 12.0)[:, :, None]
         rgb = np.clip(rgb + boost, 0.0, 255.0)
 
     # 1. Compute luminance Y in [0..255]
     luma = (0.299 * rgb[:, :, 0] + 0.587 * rgb[:, :, 1] + 0.114 * rgb[:, :, 2])[:, :, None]
 
-    # 2. Gentle highlight knee compression above Y=212 to eliminate waxy digital sheen
-    hi_excess = np.maximum(0.0, rgb - 212.0)
-    rgb = rgb - hi_excess * min(0.22, 0.085 * amt)
+    # 2. Gentle highlight knee compression above Y=196 to eliminate waxy specular skin sheen
+    hi_excess = np.maximum(0.0, rgb - 196.0)
+    rgb = rgb - hi_excess * min(0.24, 0.11 * amt)
 
     # 3. Subtle anti-neon saturation roll-off on hyper-saturated synthetic pixels
     chroma = (np.max(rgb, axis=2, keepdims=True) - np.min(rgb, axis=2, keepdims=True))
@@ -108,7 +109,7 @@ def apply_natural_realism_finish_bytes(
         else int(zlib.adler32(raw_bytes[:4096]) ^ (w * 131 + h * 17))
     )
     rng = np.random.default_rng(eff_seed)
-    sigma = 3.1 * amt
+    sigma = 3.4 * amt
     mono_grain = rng.normal(0.0, sigma, size=(h, w, 1)).astype(np.float32)
     chroma_grain = rng.normal(0.0, sigma * 0.22, size=(h, w, 3)).astype(np.float32)
     grain = (mono_grain * 0.88 + chroma_grain * 0.12) * midtone_weight

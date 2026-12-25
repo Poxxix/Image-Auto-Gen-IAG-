@@ -33,6 +33,8 @@ import {
   type MetadataProviderType,
   type MetadataSampleRow,
   type MetadataVisionMode,
+  type PinterestAutoCurateEngine,
+  type PinterestCdpStatus,
   type ProviderModel,
   type StudioSettings,
   type TagTaxonomyStats,
@@ -70,12 +72,14 @@ export interface SettingsPanelProps {
   providers: ProviderModel[]
   cdp: CdpStatus | null
   cdpSlots?: CdpSlotStatus[]
+  pinterestCdp?: PinterestCdpStatus | null
   picassyCategories?: string[]
   aspectRatios: string[]
   metadataLanguages: string[]
   onSaveSettings: (updates: Partial<StudioSettings>) => Promise<void>
   onPickExportFolder: () => Promise<string | null>
   onLaunchCdp: (engine?: string, forceRestart?: boolean, slotId?: number) => Promise<void>
+  onLaunchPinterestCdp?: (forceRestart?: boolean) => Promise<void>
   onResetWorkspace: (opts: {
     clear_references: boolean
     delete_exports: boolean
@@ -87,12 +91,14 @@ export function SettingsPanel({
   providers,
   cdp,
   cdpSlots = [],
+  pinterestCdp = null,
   picassyCategories = DEFAULT_PICASSY_CATEGORIES,
   aspectRatios,
   metadataLanguages,
   onSaveSettings,
   onPickExportFolder,
   onLaunchCdp,
+  onLaunchPinterestCdp,
   onResetWorkspace,
 }: SettingsPanelProps) {
   const [form, setRawForm] = React.useState<StudioSettings>({
@@ -124,6 +130,9 @@ export function SettingsPanel({
     tag_mapping_keep_primary: settings?.tag_mapping_keep_primary ?? true,
     tag_mapping_ai_rerank: settings?.tag_mapping_ai_rerank ?? true,
     cdp_slots: settings?.cdp_slots || DEFAULT_SLOTS,
+    pinterest_cdp_enabled: settings?.pinterest_cdp_enabled ?? true,
+    pinterest_cdp_port: settings?.pinterest_cdp_port ?? 9226,
+    pinterest_auto_curate_engine: settings?.pinterest_auto_curate_engine || "muse_cdp",
     optimize_prompt_english: settings?.optimize_prompt_english ?? true,
     default_realism_mode: settings?.default_realism_mode || "real_world",
     natural_sensor_grain: settings?.natural_sensor_grain ?? true,
@@ -162,6 +171,7 @@ export function SettingsPanel({
   } | null>(null)
   const [metaTestError, setMetaTestError] = React.useState<string | null>(null)
   const [launchingSlotId, setLaunchingSlotId] = React.useState<number | null>(null)
+  const [launchingPinCdp, setLaunchingPinCdp] = React.useState(false)
   const [newCategoryInput, setNewCategoryInput] = React.useState("")
   const [taxonomyStats, setTaxonomyStats] = React.useState<TagTaxonomyStats | null>(null)
   const [uploadingCsv, setUploadingCsv] = React.useState(false)
@@ -355,6 +365,16 @@ export function SettingsPanel({
     }
   }
 
+  const handleLaunchPinBrowser = async (forceRestart = false) => {
+    if (!onLaunchPinterestCdp) return
+    setLaunchingPinCdp(true)
+    try {
+      await onLaunchPinterestCdp(forceRestart)
+    } finally {
+      setLaunchingPinCdp(false)
+    }
+  }
+
   const handleAddCategory = () => {
     const cleaned = newCategoryInput.trim()
     if (!cleaned) return
@@ -521,6 +541,93 @@ export function SettingsPanel({
                     </div>
                   )
                 })}
+              </div>
+
+              {/* Dedicated Pinterest Ref Chrome (:9226) + Rollback Kill-Switch */}
+              <div className="flex flex-col gap-3 rounded-md border border-[#2E2E2E] bg-[#171717] p-3.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <span className="text-xs font-semibold text-[#F5F5F5]">
+                      Pinterest Ref Browser (Isolated :{form.pinterest_cdp_port ?? 9226})
+                    </span>
+                    <StudioBadge
+                      tone={pinterestCdp?.connected ? "emerald" : "neutral"}
+                      label={pinterestCdp?.connected ? "Online" : "Standby"}
+                    />
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <StudioButton
+                      variant="secondary"
+                      loading={launchingPinCdp}
+                      onClick={() => handleLaunchPinBrowser(false)}
+                      icon={<TerminalWindow size={12} />}
+                      className="h-7 px-2.5 text-[11px]"
+                    >
+                      {pinterestCdp?.connected ? "Connected" : "Launch :9226"}
+                    </StudioButton>
+                    {pinterestCdp?.connected && (
+                      <StudioButton
+                        variant="secondary"
+                        loading={launchingPinCdp}
+                        onClick={() => handleLaunchPinBrowser(true)}
+                        icon={<ArrowsClockwise size={12} />}
+                        className="h-7 px-2 text-[11px]"
+                      >
+                        Restart
+                      </StudioButton>
+                    )}
+                  </div>
+                </div>
+                <p className="text-[11px] leading-relaxed text-[#8A8A8A]">
+                  Tách biệt hoàn toàn khỏi 4 slot AI (:9222–:9225) bằng profile riêng <code className="font-mono-tech text-[#D4D4D4]">chrome_pinterest_ref</code>. Tắt công tắc bên dưới để rollback tức thì về cơ chế tìm ref cũ.
+                </p>
+                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+                  <label className="flex items-center justify-between gap-2 rounded border border-[#262626] bg-[#1C1C1C] px-2.5 py-2 text-xs text-[#F5F5F5]">
+                    <span>Bật CDP Pinterest</span>
+                    <Switch
+                      checked={form.pinterest_cdp_enabled ?? true}
+                      onCheckedChange={(v) =>
+                        updateForm((f) => ({ ...f, pinterest_cdp_enabled: v }))
+                      }
+                    />
+                  </label>
+                  <div className="flex items-center justify-between gap-2 rounded border border-[#262626] bg-[#1C1C1C] px-2.5 py-1.5 text-xs text-[#F5F5F5]">
+                    <span>Port</span>
+                    <input
+                      type="number"
+                      min={9000}
+                      max={65000}
+                      value={form.pinterest_cdp_port ?? 9226}
+                      onChange={(e) =>
+                        updateForm((f) => ({
+                          ...f,
+                          pinterest_cdp_port: clampNum(
+                            Number(e.target.value),
+                            9000,
+                            65000,
+                            9226
+                          ),
+                        }))
+                      }
+                      className="h-7 w-20 rounded border border-[#2E2E2E] bg-[#262626] text-center font-mono-tech text-xs text-[#F5F5F5]"
+                    />
+                  </div>
+                  <select
+                    value={form.pinterest_auto_curate_engine || "muse_cdp"}
+                    onChange={(e) =>
+                      updateForm((f) => ({
+                        ...f,
+                        pinterest_auto_curate_engine: e.target
+                          .value as PinterestAutoCurateEngine,
+                      }))
+                    }
+                    className="h-9 rounded border border-[#262626] bg-[#1C1C1C] px-2.5 text-xs text-[#F5F5F5] outline-none focus:border-[#A3A3A3]"
+                  >
+                    <option value="muse_cdp">Curator: Muse CDP (0 API)</option>
+                    <option value="vision_api">Curator: Vision API</option>
+                    <option value="mechanical_only">Curator: Chỉ lọc cơ học</option>
+                  </select>
+                </div>
               </div>
 
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">

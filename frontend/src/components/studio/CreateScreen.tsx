@@ -67,6 +67,7 @@ import {
   searchTaxonomyTags,
   suggestVariationAxes,
   type TaxonomyTagHit,
+  type AutoCurateReferencesPayload,
   type CaptionStylePreset,
   type AspectRatioWeights,
   type CarrierOverrideMode,
@@ -77,6 +78,7 @@ import {
   type FilenameStyle,
   type FixedElements,
   type ImageSetJob,
+  type PinterestCdpStatus,
   type RealismMode,
   type ReferenceModeProfile,
   type ReferenceStrengthMode,
@@ -118,11 +120,16 @@ export interface CreateScreenProps {
   metadataLanguages: string[]
   picassyCategories?: string[]
   cdpSlots?: CdpSlotStatus[]
+  pinterestCdp?: PinterestCdpStatus | null
   settings: StudioSettings | null
   references: ReferenceItem[]
   recentJobs: ImageSetJob[]
   onUploadReferences: (files: File[]) => Promise<ReferenceItem[]>
   onDiscoverPinterest: (queryOrUrl: string, limit: number) => Promise<ReferenceItem[]>
+  onAutoCuratePinterest?: (
+    payload: AutoCurateReferencesPayload
+  ) => Promise<ReferenceItem[]>
+  onLaunchPinterestCdp?: (forceRestart?: boolean) => Promise<void>
   onDeleteReference: (refId: number) => Promise<void>
   onBulkDeleteReferences?: (options: {
     reference_ids?: number[]
@@ -262,11 +269,14 @@ export function CreateScreen({
   metadataLanguages,
   picassyCategories = DEFAULT_CREATE_CATEGORIES,
   cdpSlots = [],
+  pinterestCdp = null,
   settings,
   references,
   recentJobs,
   onUploadReferences,
   onDiscoverPinterest,
+  onAutoCuratePinterest,
+  onLaunchPinterestCdp,
   onDeleteReference,
   onBulkDeleteReferences,
   onCreateJob,
@@ -490,10 +500,13 @@ export function CreateScreen({
 
   const [selectedRefIds, setSelectedRefIds] = React.useState<number[]>([])
   const [pinterestQuery, setPinterestQuery] = React.useState("")
-  const [pinterestLimit, setPinterestLimit] = React.useState(6)
+  const [pinterestLimit, setPinterestLimit] = React.useState(10)
+  const [pinterestLimitDraft, setPinterestLimitDraft] = React.useState("10")
   const [uploading, setUploading] = React.useState(false)
   const [dragActive, setDragActive] = React.useState(false)
   const [discovering, setDiscovering] = React.useState(false)
+  const [autoCurating, setAutoCurating] = React.useState(false)
+  const [launchingPinCdp, setLaunchingPinCdp] = React.useState(false)
   const [submitting, setSubmitting] = React.useState(false)
   const [showAxesConfig, setShowAxesConfig] = React.useState(false)
   const [showShotPreview, setShowShotPreview] = React.useState(false)
@@ -752,6 +765,11 @@ export function CreateScreen({
       }
       if (d.carrierOverride) setCarrierOverride(d.carrierOverride)
       if (Array.isArray(d.selectedRefIds)) setSelectedRefIds(d.selectedRefIds)
+      if (d.pinterestLimit && Number(d.pinterestLimit) >= 1) {
+        const pl = Math.max(1, Math.round(Number(d.pinterestLimit)))
+        setPinterestLimit(pl)
+        setPinterestLimitDraft(String(pl))
+      }
       if (d.aspectRatio) setAspectRatio(d.aspectRatio)
       if (typeof d.multiRatioEnabled === "boolean") setMultiRatioEnabled(d.multiRatioEnabled)
       if (d.aspectRatioWeights && typeof d.aspectRatioWeights === "object") {
@@ -791,7 +809,7 @@ export function CreateScreen({
         JSON.stringify({
           theme, primaryTag, subjectTags, tagDomain, autoMapTags, category, realismMode, subjectFocus, subjectFocusWeights,
           includePromptCsv, basePrompt, referenceMode, referenceStrength, carrierOverride,
-          selectedRefIds, aspectRatio, multiRatioEnabled, aspectRatioWeights, targetCount, runMode, batchSize, sessionCap,
+          selectedRefIds, pinterestLimit, aspectRatio, multiRatioEnabled, aspectRatioWeights, targetCount, runMode, batchSize, sessionCap,
           cycleReferences, preferredCdpSlot, selectedModel, metadataLanguage,
           metadataExportMode, exportImageFormat, filenameStyle, captionPrompt,
           useAiCaptionPrompt, optimizePromptEnglish, selectedPresetId, usePresetInRef,
@@ -804,7 +822,7 @@ export function CreateScreen({
   }, [
     editingJob, theme, primaryTag, subjectTags, tagDomain, autoMapTags, category, realismMode, subjectFocus, subjectFocusWeights,
     includePromptCsv, basePrompt, referenceMode, referenceStrength, carrierOverride,
-    selectedRefIds, aspectRatio, multiRatioEnabled, aspectRatioWeights, targetCount, runMode, batchSize, sessionCap,
+    selectedRefIds, pinterestLimit, aspectRatio, multiRatioEnabled, aspectRatioWeights, targetCount, runMode, batchSize, sessionCap,
     cycleReferences, preferredCdpSlot, selectedModel, metadataLanguage, metadataExportMode,
     exportImageFormat, filenameStyle, captionPrompt, useAiCaptionPrompt, optimizePromptEnglish,
     selectedPresetId, usePresetInRef, fixedElements, enabledFixed, axesText, customAxisLabel,
@@ -1030,6 +1048,41 @@ export function CreateScreen({
       ])
     } finally {
       setDiscovering(false)
+    }
+  }
+
+  const handlePinterestAutoCurate = async () => {
+    if (!onAutoCuratePinterest) return
+    const q = pinterestQuery.trim() || theme.trim()
+    if (!q) return
+    setAutoCurating(true)
+    try {
+      const curated = await onAutoCuratePinterest({
+        query_or_url: q,
+        theme: theme.trim(),
+        category: category.trim(),
+        limit: pinterestLimit,
+        curate: true,
+        reuse_local_pool: Boolean(reverseConfig.auto_discover_reuse_local),
+      })
+      if (curated.length > 0) {
+        setSelectedRefIds((prev) => [
+          ...prev,
+          ...curated.map((r) => r.id).filter((id) => !prev.includes(id)),
+        ])
+      }
+    } finally {
+      setAutoCurating(false)
+    }
+  }
+
+  const handleLaunchPinChrome = async () => {
+    if (!onLaunchPinterestCdp) return
+    setLaunchingPinCdp(true)
+    try {
+      await onLaunchPinterestCdp(false)
+    } finally {
+      setLaunchingPinCdp(false)
     }
   }
 
@@ -2082,13 +2135,37 @@ export function CreateScreen({
                     ) : (
                       <div className="flex flex-col gap-2 rounded-md border border-[#2E2E2E] bg-[#171717] p-3">
                         <div className="flex flex-wrap items-center justify-between gap-2">
-                          <span className="text-xs font-medium text-[#F5F5F5]">
-                            Discover Pinterest candidates
-                          </span>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="text-xs font-medium text-[#F5F5F5]">
+                              Discover Pinterest references
+                            </span>
+                            <StudioBadge
+                              tone={pinterestCdp?.connected ? "emerald" : "neutral"}
+                              label={
+                                (settings?.pinterest_cdp_enabled ?? true) === false
+                                  ? "CDP OFF (Rollback)"
+                                  : pinterestCdp?.connected
+                                    ? `Chrome :${pinterestCdp.port} Online`
+                                    : `Chrome :${settings?.pinterest_cdp_port ?? 9226} Standby`
+                              }
+                            />
+                            {(settings?.pinterest_cdp_enabled ?? true) &&
+                              !pinterestCdp?.connected &&
+                              onLaunchPinterestCdp && (
+                                <button
+                                  type="button"
+                                  disabled={launchingPinCdp}
+                                  onClick={handleLaunchPinChrome}
+                                  className="rounded border border-[#383838] bg-[#262626] px-2 py-0.5 text-[10px] font-medium text-[#F5F5F5] hover:border-[#525252] cursor-pointer"
+                                >
+                                  {launchingPinCdp ? "Launching…" : "Launch :9226"}
+                                </button>
+                              )}
+                          </div>
                           <span className="font-mono-tech text-[10px] text-[#737373]">
                             {settings?.pinterest_access_token_configured
-                              ? "API v5 token active"
-                              : "Candidate preview mode"}
+                              ? "CDP + API v5 ready"
+                              : "Isolated CDP · 0 API limit"}
                           </span>
                         </div>
                         <div className="flex flex-col sm:flex-row gap-2">
@@ -2103,27 +2180,93 @@ export function CreateScreen({
                             }
                             className="h-9 flex-1 rounded-md border border-[#2E2E2E] bg-[#262626] px-3 text-xs text-[#F5F5F5] placeholder:text-[#737373] outline-none focus:border-[#A3A3A3]"
                           />
-                          <input
-                            type="number"
-                            min={1}
-                            max={12}
-                            value={pinterestLimit}
-                            onChange={(e) =>
-                              setPinterestLimit(
-                                Math.max(1, Math.min(12, Number(e.target.value) || 6))
-                              )
-                            }
-                            aria-label="Candidate count"
-                            className="h-9 w-18 rounded-md border border-[#2E2E2E] bg-[#262626] px-2.5 text-center font-mono-tech text-xs text-[#F5F5F5]"
-                          />
+                          <div className="flex items-center gap-1.5 rounded-md border border-[#2E2E2E] bg-[#262626] px-2 h-9 shrink-0">
+                            <span className="text-[11px] text-[#A3A3A3] shrink-0">
+                              Số ref
+                            </span>
+                            <input
+                              type="number"
+                              min={1}
+                              value={pinterestLimitDraft}
+                              onChange={(e) => {
+                                const raw = e.target.value
+                                setPinterestLimitDraft(raw)
+                                const parsed = Math.round(Number(raw))
+                                if (raw.trim() && Number.isFinite(parsed) && parsed >= 1) {
+                                  setPinterestLimit(parsed)
+                                }
+                              }}
+                              onBlur={() => {
+                                const parsed = Math.round(Number(pinterestLimitDraft))
+                                const safe = Number.isFinite(parsed) && parsed >= 1 ? parsed : Math.max(1, pinterestLimit)
+                                setPinterestLimit(safe)
+                                setPinterestLimitDraft(String(safe))
+                              }}
+                              aria-label="Số lượng ảnh ref"
+                              className="h-7 w-16 bg-transparent text-center font-mono-tech text-xs text-[#F5F5F5] outline-none"
+                            />
+                          </div>
+                          {onAutoCuratePinterest && (
+                            <StudioButton
+                              variant="primary"
+                              loading={autoCurating}
+                              disabled={discovering}
+                              onClick={handlePinterestAutoCurate}
+                              icon={<Sparkle size={14} />}
+                              title="Tự động kiếm qua Chrome Pinterest :9226 -> Lọc size/ratio/dHash -> Muse CDP Contact-Sheet chọn ảnh sạch nhất"
+                            >
+                              {autoCurating ? "Curating…" : "Auto-Find & Curate"}
+                            </StudioButton>
+                          )}
                           <StudioButton
                             variant="secondary"
                             loading={discovering}
+                            disabled={autoCurating}
                             onClick={handlePinterestDiscover}
                             icon={<Compass size={14} />}
                           >
                             {discovering ? "Fetching…" : "Fetch pins"}
                           </StudioButton>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="text-[10px] text-[#737373] mr-0.5">
+                            Chọn nhanh số ref:
+                          </span>
+                          {[10, 20, 30, 50].map((presetNum) => (
+                            <button
+                              key={presetNum}
+                              type="button"
+                              onClick={() => {
+                                setPinterestLimit(presetNum)
+                                setPinterestLimitDraft(String(presetNum))
+                              }}
+                              className={cn(
+                                "rounded border px-2 py-0.5 font-mono-tech text-[10px] transition-colors cursor-pointer",
+                                pinterestLimit === presetNum
+                                  ? "border-[#FAFAFA] bg-[#FAFAFA] text-[#121212] font-semibold"
+                                  : "border-[#2E2E2E] bg-[#1C1C1C] text-[#A3A3A3] hover:border-[#404040] hover:text-[#F5F5F5]"
+                              )}
+                            >
+                              {presetNum}
+                            </button>
+                          ))}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const synced = Math.max(1, Math.round(Number(targetCount) || 6))
+                              setPinterestLimit(synced)
+                              setPinterestLimitDraft(String(synced))
+                            }}
+                            className={cn(
+                              "rounded border px-2 py-0.5 font-mono-tech text-[10px] transition-colors cursor-pointer",
+                              pinterestLimit === Math.max(1, Math.round(Number(targetCount) || 6))
+                                ? "border-[#FAFAFA] bg-[#262626] text-[#FAFAFA] font-semibold"
+                                : "border-[#2E2E2E] bg-[#1C1C1C] text-[#A3A3A3] hover:border-[#404040] hover:text-[#F5F5F5]"
+                            )}
+                            title="Đồng bộ số ảnh ref bằng đúng Target Count (1:1)"
+                          >
+                            = Số ảnh ({Math.max(1, Math.round(Number(targetCount) || 6))})
+                          </button>
                         </div>
                       </div>
                     )}
@@ -3876,7 +4019,7 @@ export function CreateScreen({
                 {referenceMode === "prompt_only"
                   ? "Pure prompt (no reference images)"
                   : referenceMode === "ref_to_prompt"
-                    ? `${selectedRefIds.length} ref(s) → Ref → Prompt (${reverseConfig.engine} · ${reverseConfig.preset}${reverseConfig.mix_variation_axes ? " + axes" : ""})`
+                    ? `${selectedRefIds.length === 0 && reverseConfig.auto_discover_refs ? (reverseConfig.unique_ref_per_shot !== false ? "Full-Auto 1:1 Ref (:9226 + Muse Sheet)" : "Full-Auto Ref (:9226 + Muse Sheet)") : `${selectedRefIds.length} ref(s)`} → Ref → Prompt (${reverseConfig.engine} · ${reverseConfig.preset}${reverseConfig.mix_variation_axes ? " + axes" : ""})`
                     : `${selectedRefIds.length} ref(s) · ${
                       referenceProfiles?.[referenceStrength]?.label ||
                       REFERENCE_STRENGTH_OPTIONS.find((o) => o.id === referenceStrength)

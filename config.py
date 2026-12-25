@@ -81,6 +81,15 @@ DEFAULT_CDP_SLOTS: List[Dict[str, Any]] = [
     },
 ]
 
+# Dedicated Isolated Chrome CDP Instance for Pinterest Reference Discovery
+PINTEREST_CDP_PORT = 9226
+PINTEREST_CDP_PROFILE_NAME = "chrome_pinterest_ref"
+PINTEREST_AUTO_CURATE_ENGINES = ("muse_cdp", "vision_api", "mechanical_only")
+
+
+def get_pinterest_cdp_profile_dir() -> Path:
+    return BROWSER_PROFILES_DIR / PINTEREST_CDP_PROFILE_NAME
+
 # Fixed Picassy Categories (extensible via Studio Settings)
 DEFAULT_PICASSY_CATEGORIES: List[str] = [
     "AI Prompts",
@@ -1766,6 +1775,9 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "tag_mapping_keep_primary": True,
     "tag_mapping_ai_rerank": True,
     "cdp_slots": [dict(slot) for slot in DEFAULT_CDP_SLOTS],
+    "pinterest_cdp_enabled": True,
+    "pinterest_cdp_port": PINTEREST_CDP_PORT,
+    "pinterest_auto_curate_engine": "muse_cdp",
     "optimize_prompt_english": True,
     "default_realism_mode": "real_world",
     "natural_sensor_grain": True,

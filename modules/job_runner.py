@@ -31,13 +31,19 @@ from modules.image_providers import (
     list_cdp_slots_status,
 )
 from modules.metadata_writer import write_batch_job_metadata, write_generation_metadata
-from modules.reverse_prompt import reverse_prompt_single_turn
+from modules.reverse_prompt import (
+    batch_mutate_pending_cached_turns,
+    normalize_reverse_prompt_config,
+    reverse_prompt_single_turn,
+)
 from modules.tag_mapper import build_vision_tag_vocabulary, should_job_auto_map_tags
 from modules.prompt_planner import (
     compose_prompt_from_axes,
     mutate_generation_variation,
     plan_job_variations,
+    resolve_ref_matched_aspect_ratio,
 )
+from modules.reference_sources import auto_discover_and_curate_references
 from modules.reference_sources.image_utils import dhash_distance
 
 
@@ -64,6 +70,7 @@ class JobRunner:
         self._slot_tool_fail_streak: Dict[int, int] = {}
         self._slot_page_fail_streak: Dict[int, int] = {}
         self._gen_tool_fail_counts: Dict[int, int] = {}
+        self._gen_fail_counts: Dict[int, int] = {}
         self._slot_turns_since_recycle: Dict[int, int] = {}
         self._slot_recycle_next: Dict[int, bool] = {}
         self._stop_worker = False
@@ -224,6 +231,7 @@ class JobRunner:
                     self._deferred_generations.discard(gen["id"])
                     self._drop_ref_generations.discard(gen["id"])
                     self._sim_failures.pop(gen["id"], None)
+                    self._gen_fail_counts.pop(gen["id"], None)
                 db.update_generation(gen["id"], status="planned", error="")
                 retried += 1
         if retried > 0:
@@ -344,6 +352,7 @@ class JobRunner:
             else:
                 self._drop_ref_generations.discard(generation_id)
             self._sim_failures.pop(generation_id, None)
+            self._gen_fail_counts.pop(generation_id, None)
         db.update_generation(generation_id, **updates)
         db.log_activity(
             f"Queued priority hot-fix for shot #{int(gen['index_num']):02d}"
@@ -624,7 +633,25 @@ class JobRunner:
         if isinstance(exc, (ProviderAuthError, ValueError)):
             return False
         low = str(exc).lower()
-        if any(tok in low for tok in ("aborted", "skipped", "not configured")):
+        if any(
+            tok in low
+            for tok in (
+                "aborted",
+                "skipped",
+                "not configured",
+                "policy",
+                "safety",
+                "refusal",
+                "blocked",
+                "violates",
+                "inappropriate",
+                "harmful",
+                "nsfw",
+                "moderation",
+                "prohibited",
+                "content guidelines",
+            )
+        ):
             return False
         return True
 
@@ -684,9 +711,33 @@ class JobRunner:
             elif status == "failed":
                 with self._lock:
                     tool_fails_on_gen = self._gen_tool_fail_counts.get(gid, 0)
-                permanent = tool_fails_on_gen >= 2 or any(
-                    tok in err_lower
-                    for tok in ("auth", "sign in", "log in", "not configured", "aborted", "skipped")
+                    gen_fails_total = self._gen_fail_counts.get(gid, 0)
+                permanent = (
+                    tool_fails_on_gen >= 2
+                    or gen_fails_total >= 2
+                    or any(
+                        tok in err_lower
+                        for tok in (
+                            "auth",
+                            "sign in",
+                            "log in",
+                            "not configured",
+                            "aborted",
+                            "skipped",
+                            "policy",
+                            "safety",
+                            "refusal",
+                            "blocked",
+                            "violates",
+                            "inappropriate",
+                            "harmful",
+                            "nsfw",
+                            "moderation",
+                            "prohibited",
+                            "explicit",
+                            "content guidelines",
+                        )
+                    )
                 )
                 if not permanent:
                     db.update_generation(
@@ -835,6 +886,8 @@ class JobRunner:
                         f"Turn-0 Ref #{ref_obj.get('id')} -> Vibe-First prompt ready via {cur_axes_rt['reverse_prompt_source']}{cache_note} ({active_ratio})."
                     )
                 else:
+                    with self._lock:
+                        self._gen_fail_counts[gen_id] = self._gen_fail_counts.get(gen_id, 0) + 1
                     err_msg = (
                         f"Turn-0 reverse-prompt analysis failed on Ref #{ref_obj.get('id')} — "
                         "queued for automatic retry (skipped drawing unanalyzed placeholder)."
@@ -1075,6 +1128,7 @@ class JobRunner:
             page_streak = 0
             with self._lock:
                 self._slot_recycle_next[slot_id] = True
+                self._gen_fail_counts[gen_id] = self._gen_fail_counts.get(gen_id, 0) + 1
                 if is_page_load_err:
                     page_streak = self._slot_page_fail_streak.get(slot_id, 0) + 1
                     self._slot_page_fail_streak[slot_id] = page_streak
@@ -1309,11 +1363,176 @@ class JobRunner:
 
         return True
 
+    def _maybe_auto_discover_job_references(
+        self,
+        job: Dict[str, Any],
+        *,
+        slot_id: int,
+        cdp_port: int,
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Phase-0 Full-Auto Reference Discovery for `ref_to_prompt` jobs:
+        Runs ONLY when `reference_ids` is empty and `reverse_prompt_config.auto_discover_refs` is True.
+        Pauses cleanly with an actionable message if Pinterest requires login/CAPTCHA or finds 0 refs.
+        """
+        job_id = int(job["id"])
+        if str(job.get("reference_mode") or "") != "ref_to_prompt":
+            return job
+        existing_ref_ids = list(job.get("reference_ids") or [])
+        if existing_ref_ids:
+            return job
+        rev_cfg = normalize_reverse_prompt_config(job.get("reverse_prompt_config"))
+        if not bool(rev_cfg.get("auto_discover_refs")):
+            return job
+
+        planned_gens = [
+            g for g in (job.get("generations") or []) if str(g.get("status") or "") == "planned"
+        ]
+        if not planned_gens:
+            return job
+
+        cfg_limit = int(rev_cfg.get("auto_discover_limit") or 0)
+        total_planned = len(planned_gens)
+        eff_limit = cfg_limit if cfg_limit > 0 else total_planned
+        query_str = str(rev_cfg.get("auto_discover_query") or "").strip() or str(
+            job.get("theme") or ""
+        ).strip()
+        if not query_str:
+            return job
+
+        def _log(msg: str) -> None:
+            db.log_activity(
+                f"[Slot #{slot_id}] [Auto-Ref] {msg}",
+                stage="PINTEREST",
+                job_id=job_id,
+            )
+            db.update_job(job_id, current_step=f"[Auto-Ref] {msg}")
+
+        _log(f"Starting Full-Auto ref discovery for '{query_str}' (target={eff_limit})...")
+        try:
+            res = auto_discover_and_curate_references(
+                query_or_url=query_str,
+                theme=str(job.get("theme") or "").strip(),
+                category=str(job.get("category") or "").strip(),
+                limit=eff_limit,
+                curate=bool(rev_cfg.get("auto_discover_curate", True)),
+                reuse_local_pool=bool(rev_cfg.get("auto_discover_reuse_local", False)),
+                ai_cdp_port=cdp_port,
+                log_fn=_log,
+                should_abort=lambda: self._should_abort_job(job_id),
+            )
+        except Exception as exc:
+            msg = f"Auto-Ref discovery failed: {exc}"
+            with self._lock:
+                self._paused_jobs.add(job_id)
+            db.update_job(job_id, status="paused", active_cdp_slot=0, error=msg, current_step=msg)
+            db.log_activity(msg, level="WARN", stage="PINTEREST", job_id=job_id)
+            return None
+
+        if self._should_abort_job(job_id):
+            return None
+
+        refs = list(res.get("references") or [])
+        if res.get("auth_required") or not refs:
+            err_msg = str(
+                res.get("auth_message")
+                or f"Auto-Ref could not find suitable references for '{query_str}'. Check Pinterest Chrome login and click Resume."
+            )
+            with self._lock:
+                self._paused_jobs.add(job_id)
+            db.update_job(
+                job_id,
+                status="paused",
+                active_cdp_slot=0,
+                error=err_msg,
+                current_step=f"Paused before drawing: {err_msg}",
+            )
+            db.log_activity(err_msg, level="WARN", stage="PINTEREST", job_id=job_id)
+            return None
+
+        new_ref_ids = [int(r["id"]) for r in refs if r.get("id")]
+        ref_by_id = {int(r["id"]): r for r in refs if r.get("id")}
+        match_orient = bool(rev_cfg.get("match_ref_orientation", True))
+        unique_only = bool(rev_cfg.get("unique_ref_per_shot", True))
+        cycle_refs = bool(job.get("cycle_references", True))
+
+        if len(new_ref_ids) < total_planned:
+            db.log_activity(
+                f"[Slot #{slot_id}] [Auto-Ref] Found {len(new_ref_ids)} unique ref(s) for {total_planned} planned shot(s).",
+                level="WARN",
+                stage="PINTEREST",
+                job_id=job_id,
+            )
+
+        db.update_job(job_id, reference_ids=new_ref_ids)
+        assigned_count = 0
+        cancelled_overflow = 0
+        for idx_pos, g in enumerate(planned_gens):
+            if idx_pos < len(new_ref_ids):
+                assigned_rid = new_ref_ids[idx_pos]
+            elif unique_only and not cycle_refs:
+                db.update_generation(
+                    int(g["id"]),
+                    status="cancelled",
+                    error="No additional unique reference available (1:1 unique ref mode).",
+                )
+                cancelled_overflow += 1
+                continue
+            elif cycle_refs:
+                assigned_rid = new_ref_ids[idx_pos % len(new_ref_ids)]
+            else:
+                assigned_rid = new_ref_ids[-1]
+            ref_obj = ref_by_id.get(assigned_rid)
+            shot_ratio = resolve_ref_matched_aspect_ratio(
+                ref_obj,
+                str(g.get("aspect_ratio") or job.get("aspect_ratio") or "1:1"),
+                match_ref_orientation=match_orient,
+            )
+            cur_axes = dict(g.get("variation_axes") or {})
+            cur_axes["aspect_ratio"] = shot_ratio
+            cur_axes["reverse_prompt_ready"] = False
+            pending_prompt = (
+                f"[Pending Ref → Prompt analysis] {str(job.get('theme') or '').strip()} — "
+                f"awaiting Turn-0 Vibe-First DNA extraction from Ref #{assigned_rid}."
+            )
+            db.update_generation(
+                int(g["id"]),
+                reference_id=assigned_rid,
+                aspect_ratio=shot_ratio,
+                prompt_final=pending_prompt,
+                variation_axes=cur_axes,
+            )
+            assigned_count += 1
+
+        overflow_note = (
+            f" ({cancelled_overflow} overflow shot(s) cancelled in strict 1:1 mode)"
+            if cancelled_overflow > 0
+            else ""
+        )
+        summary_msg = (
+            f"Auto-Ref ready: {len(new_ref_ids)} curated ref(s) "
+            f"(source={res.get('discovery_via')}, curator={res.get('curated_via')}) "
+            f"assigned to {assigned_count} planned shot(s){overflow_note}."
+        )
+        db.log_activity(summary_msg, stage="PINTEREST", job_id=job_id)
+        db.update_job(job_id, current_step=summary_msg, error="")
+        return db.get_job(job_id)
+
     def _run_job(self, job_id: int, slot_id: int = 1, cdp_port: int = CDP_PORT) -> None:
         settings = db.get_settings(include_secrets=False)
         raw_rounds = settings.get("max_turn_retries")
         max_recovery_rounds = max(0, min(4, int(raw_rounds if raw_rounds is not None else 2)))
         recovery_rounds = 0
+
+        init_job = db.get_job(job_id)
+        if init_job and init_job.get("status") not in ("paused", "cancelled"):
+            maybe_refreshed = self._maybe_auto_discover_job_references(
+                init_job, slot_id=slot_id, cdp_port=cdp_port
+            )
+            if maybe_refreshed is None:
+                db.release_job_slot(job_id, expected_slot=slot_id)
+                sync_job_manifest(job_id)
+                return
 
         while True:
             if self._should_abort_job(job_id):
@@ -1322,6 +1541,30 @@ class JobRunner:
             job = db.get_job(job_id)
             if not job or job["status"] in ("paused", "cancelled"):
                 break
+
+            if str(job.get("reference_mode") or "") == "ref_to_prompt":
+                pending_unready = [
+                    g
+                    for g in (job.get("generations") or [])
+                    if str(g.get("status") or "") == "planned"
+                    and not bool(g.get("is_locked"))
+                    and g.get("reference_id")
+                    and not bool((g.get("variation_axes") or {}).get("reverse_prompt_ready"))
+                ]
+                if len(pending_unready) >= 2:
+                    batched_n = batch_mutate_pending_cached_turns(
+                        job_id=job_id,
+                        cdp_port=cdp_port,
+                        chunk_size=12,
+                        should_abort=lambda: self._should_abort_job(job_id),
+                        log_fn=lambda m: db.log_activity(
+                            f"[Slot #{slot_id}] {m}",
+                            stage="GENERATE",
+                            job_id=job_id,
+                        ),
+                    )
+                    if batched_n > 0:
+                        job = db.get_job(job_id) or job
 
             next_gen = db.claim_next_planned_generation(job_id)
             if not next_gen:

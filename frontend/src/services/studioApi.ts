@@ -17,6 +17,12 @@ export interface ReversePromptConfig {
   preset: string
   mix_variation_axes: boolean
   match_ref_orientation: boolean
+  unique_ref_per_shot?: boolean
+  auto_discover_refs?: boolean
+  auto_discover_query?: string
+  auto_discover_limit?: number
+  auto_discover_curate?: boolean
+  auto_discover_reuse_local?: boolean
   mutation_levels: Record<ReverseDnaField, ReverseMutationLevel>
   extra_instruction?: string
 }
@@ -116,6 +122,12 @@ export const DEFAULT_REVERSE_PROMPT_CONFIG: ReversePromptConfig = {
   preset: "editorial_vibe_lock",
   mix_variation_axes: false,
   match_ref_orientation: true,
+  unique_ref_per_shot: true,
+  auto_discover_refs: false,
+  auto_discover_query: "",
+  auto_discover_limit: 0,
+  auto_discover_curate: true,
+  auto_discover_reuse_local: false,
   mutation_levels: { ...REVERSE_PROMPT_PRESETS_FALLBACK[0].mutation_levels },
   extra_instruction: "",
 }
@@ -179,6 +191,14 @@ export function normalizeReversePromptConfig(
     mix_variation_axes: Boolean(src.mix_variation_axes ?? false),
     match_ref_orientation:
       typeof src.match_ref_orientation === "boolean" ? src.match_ref_orientation : true,
+    unique_ref_per_shot:
+      typeof src.unique_ref_per_shot === "boolean" ? src.unique_ref_per_shot : true,
+    auto_discover_refs: Boolean(src.auto_discover_refs ?? false),
+    auto_discover_query: String(src.auto_discover_query ?? "").replace(/\s+/g, " ").trim().slice(0, 260),
+    auto_discover_limit: Math.max(0, Math.round(Number(src.auto_discover_limit ?? 0) || 0)),
+    auto_discover_curate:
+      typeof src.auto_discover_curate === "boolean" ? src.auto_discover_curate : true,
+    auto_discover_reuse_local: Boolean(src.auto_discover_reuse_local ?? false),
     mutation_levels: mutationLevels,
     extra_instruction: String(src.extra_instruction ?? "").replace(/\s+/g, " ").trim().slice(0, 360),
   }
@@ -1017,6 +1037,9 @@ export interface StudioSettings {
   tag_mapping_keep_primary?: boolean
   tag_mapping_ai_rerank?: boolean
   cdp_slots?: Array<Pick<CdpSlotStatus, "slot_id" | "port" | "label" | "enabled"> & Partial<CdpSlotStatus>>
+  pinterest_cdp_enabled?: boolean
+  pinterest_cdp_port?: number
+  pinterest_auto_curate_engine?: PinterestAutoCurateEngine
   optimize_prompt_english: boolean
   default_realism_mode?: RealismMode
   natural_sensor_grain?: boolean
@@ -1049,10 +1072,49 @@ export interface CdpStatus {
   open_engines: string[]
 }
 
+export type PinterestAutoCurateEngine =
+  | "muse_cdp"
+  | "vision_api"
+  | "mechanical_only"
+
+export interface PinterestCdpStatus {
+  connected: boolean
+  port: number
+  profile_name: string
+  page_count: number
+  pinterest_tab_open: boolean
+  browser: string
+}
+
+export interface AutoCurateReferencesPayload {
+  query_or_url: string
+  theme?: string
+  category?: string
+  limit?: number
+  curate?: boolean
+  curator_engine?: PinterestAutoCurateEngine
+  reuse_local_pool?: boolean
+  include_related?: boolean
+}
+
+export interface AutoCurateReferencesResponse {
+  input_info: { kind: string; label: string; url: string }
+  count: number
+  references: ReferenceItem[]
+  reused_count: number
+  harvested_count: number
+  mechanical_kept: number
+  curated_via: string
+  discovery_via: string
+  auth_required?: boolean
+  auth_message?: string
+}
+
 export interface SystemStatusResponse {
   ok: boolean
   cdp: CdpStatus
   cdp_slots?: CdpSlotStatus[]
+  pinterest_cdp?: PinterestCdpStatus
   providers: ProviderModel[]
   presets: StudioPreset[]
   caption_style_presets?: CaptionStylePreset[]
@@ -1526,13 +1588,59 @@ export async function discoverPinterestReferences(
 ): Promise<{
   input_info: { kind: string; label: string; url: string }
   api_token_configured: boolean
+  discovery_via?: string
+  auth_required?: boolean
+  auth_message?: string
   count: number
   references: ReferenceItem[]
 }> {
-  return apiJson("/api/references/pinterest/discover", {
+  return apiJson(
+    "/api/references/pinterest/discover",
+    {
+      method: "POST",
+      body: JSON.stringify({ query_or_url: queryOrUrl, limit }),
+    },
+    Math.max(120000, limit * 8000)
+  )
+}
+
+export async function fetchPinterestCdpStatus(force = false): Promise<{
+  pinterest_cdp: PinterestCdpStatus
+  enabled: boolean
+  curator_engine: PinterestAutoCurateEngine
+}> {
+  return apiJson(`/api/references/pinterest/cdp/status?force=${force ? "true" : "false"}`)
+}
+
+export async function launchPinterestCdp(
+  forceRestart = false,
+  port?: number
+): Promise<{
+  launched: boolean
+  success: boolean
+  already_running: boolean
+  port: number
+  profile_name: string
+  message: string
+  status: PinterestCdpStatus
+}> {
+  return apiJson("/api/references/pinterest/cdp/launch", {
     method: "POST",
-    body: JSON.stringify({ query_or_url: queryOrUrl, limit }),
+    body: JSON.stringify({ force_restart: forceRestart, ...(port ? { port } : {}) }),
   })
+}
+
+export async function autoCuratePinterestReferences(
+  payload: AutoCurateReferencesPayload
+): Promise<AutoCurateReferencesResponse> {
+  return apiJson<AutoCurateReferencesResponse>(
+    "/api/references/auto-curate",
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    },
+    Math.max(180000, (payload.limit || 10) * 12000)
+  )
 }
 
 export async function deleteReference(refId: number): Promise<void> {
