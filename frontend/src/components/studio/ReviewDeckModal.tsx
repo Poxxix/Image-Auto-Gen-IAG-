@@ -22,6 +22,7 @@ import {
   getReferenceImageUrl,
   type GenerationItem,
   type ImageSetJob,
+  type RealismFinishPreset,
   type ReferenceItem,
   type RetryShotOptions,
 } from "@/services/studioApi"
@@ -71,6 +72,8 @@ export function ReviewDeckModal({
   const [showRefPicker, setShowRefPicker] = React.useState(false)
   const [showPromptEdit, setShowPromptEdit] = React.useState(false)
   const [promptDraft, setPromptDraft] = React.useState("")
+  const [filterPreset, setFilterPreset] = React.useState<RealismFinishPreset>("natural_matte")
+  const [filterStrength, setFilterStrength] = React.useState(1.0)
   const anchorGenIdRef = React.useRef<number | null>(null)
 
   const imgRef = React.useRef<HTMLImageElement | null>(null)
@@ -303,6 +306,8 @@ export function ReviewDeckModal({
     boxes?: Array<{ x: number; y: number; w: number; h: number }>
     trim_percent?: number
     trim_anchor?: "bottom_right" | "center"
+    realism_preset?: RealismFinishPreset
+    realism_strength?: number
   }) => {
     if (!currentGen || processing) return
     setProcessing(true)
@@ -463,7 +468,11 @@ export function ReviewDeckModal({
       }
       if (e.key.toLowerCase() === "g") {
         e.preventDefault()
-        void runPreviewOperation({ operation: "natural_grain" })
+        void runPreviewOperation({
+          operation: "natural_grain",
+          realism_preset: filterPreset,
+          realism_strength: filterStrength,
+        })
         return
       }
       if (e.key.toLowerCase() === "b") {
@@ -906,15 +915,45 @@ export function ReviewDeckModal({
             Force Star (W)
           </button>
 
-          <button
-            type="button"
-            disabled={processing || savingDisk}
-            onClick={() => runPreviewOperation({ operation: "natural_grain" })}
-            title="Apply subtle natural sensor micro-grain & anti-plastic tone roll-off (Shortcut: G)"
-            className="inline-flex h-8.5 items-center gap-1.5 rounded-md border border-[#2E2E2E] bg-[#262626] px-2.5 text-xs font-medium text-[#D4D4D4] hover:border-[#525252] hover:text-[#FAFAFA] disabled:opacity-40 cursor-pointer"
-          >
-            Film grain (G)
-          </button>
+          <div className="inline-flex h-8.5 items-center overflow-hidden rounded-md border border-[#2E2E2E] bg-[#1C1C1C]">
+            <select
+              value={filterPreset}
+              onChange={(e) => setFilterPreset(e.target.value as RealismFinishPreset)}
+              disabled={processing || savingDisk}
+              title="Choose anti-AI optical realism filter preset"
+              className="h-full border-r border-[#2E2E2E] bg-[#1C1C1C] px-2 text-[11px] text-[#D4D4D4] outline-none hover:text-[#FAFAFA] disabled:opacity-40"
+            >
+              <option value="natural_matte">Natural Matte</option>
+              <option value="editorial_matte_strong">Matte Strong</option>
+              <option value="film_35mm_candid">Film 35mm</option>
+              <option value="clean_studio">Clean Studio</option>
+            </select>
+            <input
+              type="range"
+              min={0.5}
+              max={1.6}
+              step={0.1}
+              value={filterStrength}
+              onChange={(e) => setFilterStrength(Number(e.target.value))}
+              title={`Filter strength: ${filterStrength.toFixed(1)}x`}
+              className="mx-1.5 h-1.5 w-14 cursor-pointer accent-[#D4D4D4]"
+            />
+            <button
+              type="button"
+              disabled={processing || savingDisk}
+              onClick={() =>
+                runPreviewOperation({
+                  operation: "natural_grain",
+                  realism_preset: filterPreset,
+                  realism_strength: filterStrength,
+                })
+              }
+              title="Apply selected anti-AI realism filter (Shortcut: G)"
+              className="inline-flex h-full items-center gap-1 bg-[#262626] px-2.5 text-xs font-medium text-[#D4D4D4] hover:bg-[#303030] hover:text-[#FAFAFA] disabled:opacity-40 cursor-pointer"
+            >
+              Filter {filterStrength.toFixed(1)}x (G)
+            </button>
+          </div>
 
           <button
             type="button"

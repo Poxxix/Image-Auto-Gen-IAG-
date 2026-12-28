@@ -208,6 +208,17 @@ def save_generated_image_atomically(
     prefix = build_generation_file_prefix(job, idx)
 
     should_finish = apply_realism_finish
+    eff_preset = "natural_matte"
+    eff_strength = 1.0
+    try:
+        cur_settings = db.get_settings(include_secrets=False)
+        eff_preset = str(cur_settings.get("realism_finish_preset") or "natural_matte").strip().lower()
+        raw_st = cur_settings.get("realism_finish_strength")
+        if raw_st is not None:
+            eff_strength = max(0.25, min(1.8, float(raw_st)))
+    except Exception:
+        cur_settings = {}
+
     if should_finish is None:
         eff_rm = normalize_realism_mode(
             job.get("realism_mode"),
@@ -215,27 +226,23 @@ def save_generated_image_atomically(
                 job.get("category"), theme=job.get("theme")
             ),
         )
-        try:
-            grain_enabled = bool(
-                db.get_settings(include_secrets=False).get("natural_sensor_grain", True)
-            )
-        except Exception:
-            grain_enabled = True
-        should_finish = grain_enabled and (eff_rm == "real_world")
+        grain_enabled = bool(cur_settings.get("natural_sensor_grain", True))
+        should_finish = grain_enabled and (eff_rm == "real_world") and (eff_preset != "off")
 
     target_fmt = normalize_export_image_format(preferred_format)
     is_muse_source = "muse" in str(job.get("model") or "").lower()
     working_bytes = raw_bytes
     working_info = precomputed_info
     already_encoded_target = False
-    if should_finish:
+    if should_finish and eff_preset != "off":
         try:
             working_bytes = apply_natural_realism_finish_bytes(
                 raw_bytes,
-                strength=1.0,
+                strength=eff_strength,
                 seed=int(job.get("id") or 1) * 997 + idx,
                 target_format=(None if target_fmt in ("original", "") else target_fmt),
                 de_mush=is_muse_source,
+                preset=eff_preset,
             )
             working_info = None
             already_encoded_target = True

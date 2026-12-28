@@ -1044,6 +1044,8 @@ export interface StudioSettings {
   optimize_prompt_english: boolean
   default_realism_mode?: RealismMode
   natural_sensor_grain?: boolean
+  realism_finish_preset?: RealismFinishPreset
+  realism_finish_strength?: number
   remove_watermark?: boolean
   fresh_chat_per_turn?: boolean
   max_turn_retries?: number
@@ -1750,6 +1752,13 @@ export function getGenerationImageUrl(
   return `/api/generations/${genId}/image${qs ? `?${qs}` : ""}`
 }
 
+export type RealismFinishPreset =
+  | "natural_matte"
+  | "editorial_matte_strong"
+  | "film_35mm_candid"
+  | "clean_studio"
+  | "off"
+
 export interface EditGenerationImagePayload {
   operation: "inpaint" | "force_star" | "natural_grain" | "trim" | "commit_base64"
   source_base64?: string
@@ -1757,6 +1766,8 @@ export interface EditGenerationImagePayload {
   boxes?: Array<{ x: number; y: number; w: number; h: number }>
   trim_percent?: number
   trim_anchor?: "bottom_right" | "center"
+  realism_preset?: RealismFinishPreset
+  realism_strength?: number
   save_to_disk?: boolean
 }
 

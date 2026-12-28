@@ -1588,7 +1588,7 @@ class JobRunner:
             for idx_pos, g in enumerate(planned_gens):
                 if idx_pos < len(new_ref_ids):
                     assigned_rid = new_ref_ids[idx_pos]
-                elif unique_only and not cycle_refs:
+                elif unique_only:
                     db.update_generation(
                         int(g["id"]),
                         status="cancelled",

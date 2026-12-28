@@ -36,6 +36,7 @@ import {
   type PinterestAutoCurateEngine,
   type PinterestCdpStatus,
   type ProviderModel,
+  type RealismFinishPreset,
   type StudioSettings,
   type TagTaxonomyStats,
 } from "@/services/studioApi"
@@ -137,6 +138,8 @@ export function SettingsPanel({
     optimize_prompt_english: settings?.optimize_prompt_english ?? true,
     default_realism_mode: settings?.default_realism_mode || "real_world",
     natural_sensor_grain: settings?.natural_sensor_grain ?? true,
+    realism_finish_preset: settings?.realism_finish_preset || "natural_matte",
+    realism_finish_strength: settings?.realism_finish_strength ?? 1.0,
     remove_watermark: settings?.remove_watermark ?? true,
     fresh_chat_per_turn: settings?.fresh_chat_per_turn ?? true,
     max_turn_retries: settings?.max_turn_retries ?? 2,
@@ -253,6 +256,10 @@ export function SettingsPanel({
       max_turn_retries: clampNum(form.max_turn_retries, 0, 4, 2),
       cdp_recycle_tab_interval: clampNum(form.cdp_recycle_tab_interval, 5, 100, 20),
       dhash_warning_threshold: clampNum(form.dhash_warning_threshold, 1, 16, 6),
+      realism_finish_strength: Math.max(
+        0.3,
+        Math.min(1.8, Math.round((Number(form.realism_finish_strength) || 1.0) * 10) / 10)
+      ),
     }
     try {
       await onSaveSettings(normalizedForm)
@@ -1793,21 +1800,68 @@ export function SettingsPanel({
                   />
                 </div>
 
-                <div className="flex items-center justify-between gap-4 py-3">
-                  <div>
-                    <p className="text-xs font-medium text-[#F5F5F5]">
-                      Natural sensor micro-grain &amp; anti-plastic tone finish
-                    </p>
-                    <p className="text-[11px] text-[#737373]">
-                      Adds subtle ~1.2% midtone sensor/paper grain and gentle highlight roll-off on Real-World sets to eliminate waxy AI sheen
-                    </p>
+                <div className="py-3">
+                  <div className="flex items-center justify-between gap-4">
+                    <div>
+                      <p className="text-xs font-medium text-[#F5F5F5]">
+                        Natural sensor micro-grain &amp; anti-plastic tone finish
+                      </p>
+                      <p className="text-[11px] text-[#737373]">
+                        Skin-aware YCbCr matte specular suppression, 2-scale organic film grain, filmic tone roll-off &amp; subtle lens optics on Real-World sets
+                      </p>
+                    </div>
+                    <Switch
+                      checked={form.natural_sensor_grain ?? true}
+                      onCheckedChange={(checked) =>
+                        setForm((f) => ({ ...f, natural_sensor_grain: checked }))
+                      }
+                    />
                   </div>
-                  <Switch
-                    checked={form.natural_sensor_grain ?? true}
-                    onCheckedChange={(checked) =>
-                      setForm((f) => ({ ...f, natural_sensor_grain: checked }))
-                    }
-                  />
+                  {(form.natural_sensor_grain ?? true) && (
+                    <div className="mt-2.5 grid grid-cols-1 gap-2.5 rounded-md border border-[#2E2E2E] bg-[#171717] p-2.5 sm:grid-cols-2">
+                      <label className="flex flex-col gap-1 text-[11px] text-[#A3A3A3]">
+                        <span>Filter Preset</span>
+                        <select
+                          value={form.realism_finish_preset || "natural_matte"}
+                          onChange={(e) =>
+                            updateForm((f) => ({
+                              ...f,
+                              realism_finish_preset: e.target.value as RealismFinishPreset,
+                            }))
+                          }
+                          className="h-8 rounded border border-[#2E2E2E] bg-[#222222] px-2 text-xs text-[#F5F5F5] outline-none focus:border-[#737373]"
+                        >
+                          <option value="natural_matte">Natural Matte (Khử bóng da cân bằng)</option>
+                          <option value="editorial_matte_strong">Editorial Matte Strong (Trị bóng dầu mạnh)</option>
+                          <option value="film_35mm_candid">Film 35mm Candid (Hạt phim rõ + Lifted Blacks)</option>
+                          <option value="clean_studio">Clean Studio (Khử bóng nhẹ, nền trắng sạch)</option>
+                          <option value="off">Off (Không áp filter)</option>
+                        </select>
+                      </label>
+                      <label className="flex flex-col justify-between gap-1 text-[11px] text-[#A3A3A3]">
+                        <span className="flex items-center justify-between">
+                          <span>Strength</span>
+                          <span className="font-mono-tech text-[#F5F5F5]">
+                            {(form.realism_finish_strength ?? 1.0).toFixed(1)}x
+                          </span>
+                        </span>
+                        <input
+                          type="range"
+                          min={0.4}
+                          max={1.6}
+                          step={0.1}
+                          value={form.realism_finish_strength ?? 1.0}
+                          onChange={(e) =>
+                            updateForm((f) => ({
+                              ...f,
+                              realism_finish_strength: Number(e.target.value),
+                            }))
+                          }
+                          className="h-2 w-full cursor-pointer accent-[#D4D4D4]"
+                        />
+                      </label>
+                    </div>
+                  )}
                 </div>
 
                 <div className="flex items-center justify-between gap-4 py-3">

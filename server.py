@@ -104,7 +104,11 @@ from modules.prompt_planner import (
     rewrite_job_prompts_narrative,
     suggest_axes_for_theme,
 )
-from modules.realism_finisher import apply_natural_realism_finish_bytes
+from modules.realism_finisher import (
+    REALISM_FINISH_PRESETS,
+    apply_natural_realism_finish_bytes,
+    normalize_realism_finish_preset,
+)
 from modules.reverse_prompt import (
     DEFAULT_REVERSE_PROMPT_CONFIG,
     REVERSE_PROMPT_PRESETS,
@@ -365,6 +369,8 @@ class EditGenerationImageRequest(BaseModel):
     boxes: Optional[List[Dict[str, float]]] = None  # Normalized [0..1] {x, y, w, h}
     trim_percent: float = Field(default=3.0, ge=0.5, le=15.0)
     trim_anchor: str = "bottom_right"            # bottom_right | center
+    realism_preset: Optional[str] = None         # natural_matte | editorial_matte_strong | film_35mm_candid | clean_studio | off
+    realism_strength: Optional[float] = None     # 0.25 .. 1.8
     save_to_disk: bool = False                   # False = return preview base64; True = overwrite export file atomically
 
 
@@ -406,6 +412,7 @@ def get_system_status() -> Dict[str, Any]:
         "reference_strength_modes": REFERENCE_STRENGTH_MODES,
         "carrier_override_modes": CARRIER_OVERRIDE_MODES,
         "realism_modes": REALISM_MODES,
+        "realism_finish_presets": REALISM_FINISH_PRESETS,
         "subject_focus_modes": SUBJECT_FOCUS_MODES,
         "default_subject_focus_weights": DEFAULT_SUBJECT_FOCUS_WEIGHTS,
         "reference_profiles": get_effective_reference_profiles(
@@ -2053,8 +2060,25 @@ def api_edit_generation_image(
             out_bytes = res["raw_bytes"]
             label = "Force-cleaned Gemini star watermark"
         elif op == "natural_grain":
-            out_bytes = apply_natural_realism_finish_bytes(working_bytes, strength=1.0)
-            label = "Applied natural sensor micro-grain & anti-plastic tone finish"
+            s_now = db.get_settings(include_secrets=False)
+            eff_preset = normalize_realism_finish_preset(
+                req.realism_preset or s_now.get("realism_finish_preset") or "natural_matte"
+            )
+            raw_st = (
+                req.realism_strength
+                if req.realism_strength is not None
+                else s_now.get("realism_finish_strength")
+            )
+            try:
+                eff_strength = max(0.25, min(1.8, float(raw_st if raw_st is not None else 1.0)))
+            except Exception:
+                eff_strength = 1.0
+            out_bytes = apply_natural_realism_finish_bytes(
+                working_bytes,
+                strength=eff_strength,
+                preset=eff_preset,
+            )
+            label = f"Applied anti-AI realism filter ({eff_preset} · {eff_strength:.1f}x)"
         elif op == "trim":
             out_bytes = trim_image_edges_bytes(
                 working_bytes,
@@ -2320,6 +2344,18 @@ def api_update_settings(updates: Dict[str, Any]) -> Dict[str, Any]:
 
     if "allow_shared_job_multi_slot" in updates:
         updates["allow_shared_job_multi_slot"] = bool(updates["allow_shared_job_multi_slot"])
+
+    if "realism_finish_preset" in updates:
+        updates["realism_finish_preset"] = normalize_realism_finish_preset(
+            updates["realism_finish_preset"]
+        )
+    if "realism_finish_strength" in updates:
+        try:
+            updates["realism_finish_strength"] = round(
+                max(0.25, min(1.8, float(updates["realism_finish_strength"]))), 2
+            )
+        except Exception:
+            updates["realism_finish_strength"] = 1.0
 
     if "pinterest_cdp_enabled" in updates:
         updates["pinterest_cdp_enabled"] = bool(updates["pinterest_cdp_enabled"])

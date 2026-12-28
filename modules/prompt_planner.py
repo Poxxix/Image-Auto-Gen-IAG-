@@ -2192,12 +2192,15 @@ def plan_job_variations(
         turn_ratio = ratio_schedule[offset] if offset < len(ratio_schedule) else aspect_ratio
         ortho_item = ortho_schedule[offset] if offset < len(ortho_schedule) else {}
 
-        # Determine reference_id for this turn
+        # Determine reference_id for this turn (unique_ref_per_shot wins over cycle_references in ref_to_prompt mode)
+        is_unique_ref_mode = is_ref_to_prompt and bool(
+            (reverse_prompt_config or {}).get("unique_ref_per_shot", True)
+        )
         ref_id: Optional[int] = None
         if refs:
             if offset < len(refs):
                 ref_id = refs[offset]
-            elif cycle_references:
+            elif cycle_references and not is_unique_ref_mode:
                 ref_id = refs[zero_idx % len(refs)]
             else:
                 ref_id = None

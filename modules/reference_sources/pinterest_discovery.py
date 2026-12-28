@@ -275,16 +275,45 @@ def _discover_via_browser_and_http(
     return results
 
 
-def expand_discovery_queries(query_or_url: str, *, target_count: int = 6) -> List[str]:
+def expand_discovery_queries(query_or_url: str, *, target_count: int = 6, wave: int = 0) -> List[str]:
     raw = str(query_or_url or "").strip()
     if not raw:
         return []
     info = detect_pinterest_input_kind(raw)
     cnt = int(target_count or 6)
-    if info["kind"] != "keyword" or cnt <= 10:
+    low = raw.lower()
+    if info["kind"] != "keyword":
+        return [raw] if wave == 0 else []
+
+    if wave == 1:
+        suffix_candidates = (
+            ("street style", "street style"),
+            ("candid portrait", "candid"),
+            ("natural light photography", "natural light"),
+            ("fashion photography", "fashion"),
+        )
+        out_w: List[str] = []
+        for suffix, guard_tok in suffix_candidates:
+            if guard_tok not in low:
+                out_w.append(f"{raw} {suffix}")
+        return out_w
+
+    if wave >= 2:
+        suffix_candidates = (
+            ("minimalist aesthetic", "minimalist"),
+            ("film photography", "film"),
+            ("magazine shoot", "magazine"),
+            ("casual outfit", "casual"),
+        )
+        out_w = []
+        for suffix, guard_tok in suffix_candidates:
+            if guard_tok not in low:
+                out_w.append(f"{raw} {suffix}")
+        return out_w
+
+    if cnt <= 10:
         return [raw]
     out = [raw]
-    low = raw.lower()
     if cnt <= 20:
         suffix_candidates = (("editorial photography", "editorial"),)
     elif cnt <= 45:
@@ -565,37 +594,137 @@ def auto_discover_and_curate_references(
     except Exception:
         pass
 
-    desired_raw = max(24, int(still_needed * 4))
-    queries = expand_discovery_queries(raw_query, target_count=still_needed)
-    raw_candidates: List[Dict[str, Any]] = []
     seen_urls: Set[str] = set()
     seen_stems: Set[str] = set()
+    ran_queries: Set[str] = set()
     discovery_via = "legacy"
     auth_required = False
     auth_message = ""
-    per_query_scrolls = min(35, max(4, desired_raw // 10))
-
-    def _add_raw(c: Dict[str, Any]) -> bool:
-        u = str(c.get("image_url") or "")
-        if not u or u in seen_urls:
-            return False
-        stem = Path(u.split("?")[0]).stem.lower()
-        if stem in seen_stems:
-            return False
-        seen_urls.add(u)
-        seen_stems.add(stem)
-        raw_candidates.append(c)
-        return True
-
+    saved_new: List[Dict[str, Any]] = []
+    total_harvested = 0
+    total_mech_kept = 0
+    curated_via_list: List[str] = []
     reserved_stems: Set[str] = set()
+
     try:
-        with acquire_pinterest_session(
-            owner_label=f"'{query_norm}'",
-            cooldown_sec=4.0,
-            should_abort=should_abort,
-            log_fn=_log,
-        ) as acquired:
-            if not acquired:
+        for wave_idx in range(3):
+            remaining = eff_limit - len(reused_refs) - len(saved_new)
+            if remaining <= 0 or auth_required or (should_abort and should_abort()):
+                break
+            if wave_idx >= 1 and info["kind"] != "keyword":
+                break
+
+            wave_queries_all = expand_discovery_queries(
+                raw_query,
+                target_count=(remaining if wave_idx == 0 else max(remaining, 12)),
+                wave=wave_idx,
+            )
+            wave_queries = [q for q in wave_queries_all if q.lower() not in ran_queries]
+            if not wave_queries:
+                break
+            for q_seen in wave_queries:
+                ran_queries.add(q_seen.lower())
+
+            if wave_idx >= 1:
+                _log(
+                    f"Auto-Ref top-up wave #{wave_idx}: still need {remaining} more unique clean ref(s) — expanding search..."
+                )
+
+            desired_raw = max(24, int(remaining * 4))
+            per_query_scrolls = min(35, max(4, desired_raw // 10))
+            wave_raw_candidates: List[Dict[str, Any]] = []
+
+            def _add_raw(c: Dict[str, Any]) -> bool:
+                u = str(c.get("image_url") or "")
+                if not u or u in seen_urls:
+                    return False
+                stem = Path(u.split("?")[0]).stem.lower()
+                if stem in seen_stems:
+                    return False
+                seen_urls.add(u)
+                seen_stems.add(stem)
+                wave_raw_candidates.append(c)
+                return True
+
+            with acquire_pinterest_session(
+                owner_label=f"'{query_norm}' (w{wave_idx})",
+                cooldown_sec=(4.0 if wave_idx == 0 else 2.5),
+                should_abort=should_abort,
+                log_fn=_log,
+            ) as acquired:
+                if not acquired:
+                    if wave_idx == 0 and not saved_new:
+                        return {
+                            "input_info": info,
+                            "count": len(reused_refs),
+                            "references": reused_refs,
+                            "reused_count": len(reused_refs),
+                            "harvested_count": 0,
+                            "mechanical_kept": 0,
+                            "curated_via": "aborted",
+                            "discovery_via": "pinterest_cdp",
+                            "auth_required": False,
+                            "auth_message": "",
+                        }
+                    break
+
+                with _IN_FLIGHT_LOCK:
+                    seen_stems.update(_IN_FLIGHT_PIN_STEMS)
+
+                for q_item in wave_queries:
+                    if should_abort and should_abort():
+                        break
+                    q_info = detect_pinterest_input_kind(q_item)
+                    if cdp_enabled:
+                        cdp_res = harvest_pinterest_via_cdp_isolated(
+                            target_url=q_info["url"],
+                            input_kind=q_info["kind"],
+                            label=q_info["label"],
+                            desired_candidates=desired_raw,
+                            port=cdp_port,
+                            include_related=include_related,
+                            max_scrolls=per_query_scrolls,
+                            log_fn=_log,
+                            should_abort=should_abort,
+                        )
+                        if cdp_res.get("auth_required"):
+                            auth_required = True
+                            auth_message = str(cdp_res.get("auth_message") or "")
+                            break
+                        c_list = list(cdp_res.get("candidates") or [])
+                        if c_list:
+                            discovery_via = "pinterest_cdp"
+                            for c in c_list:
+                                _add_raw(c)
+                        elif cdp_res.get("error"):
+                            _log(f"Pinterest CDP note: {cdp_res['error']} — trying fallback discovery.")
+
+                    if len(wave_raw_candidates) < desired_raw and token:
+                        api_cands = _discover_via_official_api(q_info, token, limit=remaining * 2)
+                        for c in api_cands:
+                            if _add_raw(c) and discovery_via == "legacy":
+                                discovery_via = "pinterest_api_v5"
+
+                    if len(wave_raw_candidates) < remaining * 2 and not auth_required:
+                        fb_cands = _discover_via_browser_and_http(q_info, limit=desired_raw)
+                        for c in fb_cands:
+                            if _add_raw(c) and discovery_via == "legacy":
+                                discovery_via = "legacy_headless"
+
+                    if len(wave_raw_candidates) >= desired_raw:
+                        break
+
+                with _IN_FLIGHT_LOCK:
+                    for c in wave_raw_candidates:
+                        u = str(c.get("image_url") or "")
+                        if u:
+                            st = Path(u.split("?")[0]).stem.lower()
+                            if st and st not in _IN_FLIGHT_PIN_STEMS:
+                                _IN_FLIGHT_PIN_STEMS.add(st)
+                                reserved_stems.add(st)
+
+            total_harvested += len(wave_raw_candidates)
+            if auth_required and not wave_raw_candidates and not saved_new:
                 return {
                     "input_info": info,
                     "count": len(reused_refs),
@@ -603,139 +732,88 @@ def auto_discover_and_curate_references(
                     "reused_count": len(reused_refs),
                     "harvested_count": 0,
                     "mechanical_kept": 0,
-                    "curated_via": "aborted",
+                    "curated_via": "none",
                     "discovery_via": "pinterest_cdp",
-                    "auth_required": False,
-                    "auth_message": "",
+                    "auth_required": True,
+                    "auth_message": auth_message,
                 }
-
-            with _IN_FLIGHT_LOCK:
-                seen_stems.update(_IN_FLIGHT_PIN_STEMS)
-
-            for q_item in queries:
-                if should_abort and should_abort():
+            if not wave_raw_candidates:
+                if wave_idx >= 1:
                     break
-                q_info = detect_pinterest_input_kind(q_item)
-                if cdp_enabled:
-                    cdp_res = harvest_pinterest_via_cdp_isolated(
-                        target_url=q_info["url"],
-                        input_kind=q_info["kind"],
-                        label=q_info["label"],
-                        desired_candidates=desired_raw,
-                        port=cdp_port,
-                        include_related=include_related,
-                        max_scrolls=per_query_scrolls,
-                        log_fn=_log,
-                        should_abort=should_abort,
-                    )
-                    if cdp_res.get("auth_required"):
-                        auth_required = True
-                        auth_message = str(cdp_res.get("auth_message") or "")
-                        break
-                    c_list = list(cdp_res.get("candidates") or [])
-                    if c_list:
-                        discovery_via = "pinterest_cdp"
-                        for c in c_list:
-                            _add_raw(c)
-                    elif cdp_res.get("error"):
-                        _log(f"Pinterest CDP note: {cdp_res['error']} — trying fallback discovery.")
+                continue
 
-                if len(raw_candidates) < desired_raw and token:
-                    api_cands = _discover_via_official_api(q_info, token, limit=still_needed * 2)
-                    for c in api_cands:
-                        if _add_raw(c) and discovery_via == "legacy":
-                            discovery_via = "pinterest_api_v5"
-
-                if len(raw_candidates) < still_needed * 2 and not auth_required:
-                    fb_cands = _discover_via_browser_and_http(q_info, limit=desired_raw)
-                    for c in fb_cands:
-                        if _add_raw(c) and discovery_via == "legacy":
-                            discovery_via = "legacy_headless"
-
-                if len(raw_candidates) >= desired_raw:
-                    break
-
-            with _IN_FLIGHT_LOCK:
-                for c in raw_candidates:
-                    u = str(c.get("image_url") or "")
-                    if u:
-                        st = Path(u.split("?")[0]).stem.lower()
-                        if st and st not in _IN_FLIGHT_PIN_STEMS:
-                            _IN_FLIGHT_PIN_STEMS.add(st)
-                            reserved_stems.add(st)
-
-        if auth_required and not raw_candidates:
-            return {
-                "input_info": info,
-                "count": len(reused_refs),
-                "references": reused_refs,
-                "reused_count": len(reused_refs),
-                "harvested_count": 0,
-                "mechanical_kept": 0,
-                "curated_via": "none",
-                "discovery_via": "pinterest_cdp",
-                "auth_required": True,
-                "auth_message": auth_message,
-            }
-
-        saved_new: List[Dict[str, Any]] = []
-        mech_kept_count = 0
-        curated_via = "none"
-        with tempfile.TemporaryDirectory(prefix="_studio_autocurate_") as tmp_str:
-            tmp_dir = Path(tmp_str)
-            kept = download_and_filter_candidates(
-                raw_candidates,
-                tmp_dir,
-                max_keep=max(int(still_needed * 2.5), 24),
-                min_side=500,
-                min_ratio=0.45,
-                max_ratio=2.2,
-                dhash_threshold=8,
-                existing_md5s=existing_md5s,
-                existing_dhashes=existing_dhashes,
-                headers=HEADERS,
-                log_fn=_log,
-            )
-            mech_kept_count = len(kept)
-            if kept:
-                winners, curated_via = curate_candidates_via_vision(
-                    kept,
-                    theme=(theme or query_norm),
-                    category=category,
-                    pick_count=still_needed,
-                    engine=eff_curator,
-                    settings=settings,
-                    ai_cdp_port=ai_cdp_port,
-                    ai_cdp_ports=ai_cdp_ports,
-                    tmp_dir=tmp_dir,
-                    should_abort=should_abort,
+            wave_saved: List[Dict[str, Any]] = []
+            with tempfile.TemporaryDirectory(prefix="_studio_autocurate_") as tmp_str:
+                tmp_dir = Path(tmp_str)
+                kept = download_and_filter_candidates(
+                    wave_raw_candidates,
+                    tmp_dir,
+                    max_keep=max(int(remaining * 2.5), 18 if wave_idx >= 1 else 24),
+                    min_side=500,
+                    min_ratio=0.45,
+                    max_ratio=2.2,
+                    dhash_threshold=8,
+                    existing_md5s=existing_md5s,
+                    existing_dhashes=existing_dhashes,
+                    headers=HEADERS,
                     log_fn=_log,
                 )
-                saved_new = commit_curated_candidates_to_db(
-                    winners,
-                    query_or_url=raw_query,
-                    input_kind=info["kind"],
-                    query_norm=query_norm,
-                    discovery_via=discovery_via,
-                    curator_engine=curated_via,
-                    api_authorized=bool(token),
-                )
-                _log(
-                    f"Auto-Curate committed {len(saved_new)} winning ref(s) via {curated_via} (source={discovery_via})."
-                )
+                total_mech_kept += len(kept)
+                if kept:
+                    winners, wave_curated_via = curate_candidates_via_vision(
+                        kept,
+                        theme=(theme or query_norm),
+                        category=category,
+                        pick_count=remaining,
+                        engine=eff_curator,
+                        settings=settings,
+                        ai_cdp_port=ai_cdp_port,
+                        ai_cdp_ports=ai_cdp_ports,
+                        tmp_dir=tmp_dir,
+                        should_abort=should_abort,
+                        log_fn=_log,
+                    )
+                    if wave_curated_via and wave_curated_via != "none":
+                        curated_via_list.append(wave_curated_via)
+                    wave_saved = commit_curated_candidates_to_db(
+                        winners,
+                        query_or_url=raw_query,
+                        input_kind=info["kind"],
+                        query_norm=query_norm,
+                        discovery_via=discovery_via,
+                        curator_engine=wave_curated_via,
+                        api_authorized=bool(token),
+                    )
+                    for sr in wave_saved:
+                        if sr.get("md5"):
+                            existing_md5s.add(str(sr["md5"]))
+                        if sr.get("dhash"):
+                            existing_dhashes.append(str(sr["dhash"]))
+                    saved_new.extend(wave_saved)
+                    _log(
+                        f"Auto-Curate wave #{wave_idx} committed {len(wave_saved)} winning ref(s) "
+                        f"(total {len(reused_refs) + len(saved_new)}/{eff_limit}) via {wave_curated_via}."
+                    )
+            if wave_idx >= 1 and len(wave_saved) == 0:
+                break
     finally:
         if reserved_stems:
             with _IN_FLIGHT_LOCK:
                 _IN_FLIGHT_PIN_STEMS.difference_update(reserved_stems)
 
+    curated_via = (
+        curated_via_list[0]
+        if len(set(curated_via_list)) == 1
+        else ("+".join(dict.fromkeys(curated_via_list)) if curated_via_list else "none")
+    )
     all_refs = reused_refs + saved_new
     return {
         "input_info": info,
         "count": len(all_refs),
         "references": all_refs,
         "reused_count": len(reused_refs),
-        "harvested_count": len(raw_candidates),
-        "mechanical_kept": mech_kept_count,
+        "harvested_count": total_harvested,
+        "mechanical_kept": total_mech_kept,
         "curated_via": curated_via,
         "discovery_via": discovery_via,
         "auth_required": auth_required,

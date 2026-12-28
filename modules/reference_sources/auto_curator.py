@@ -556,11 +556,10 @@ def curate_candidates_via_vision(
             log_fn(
                 f"Contact-Sheet Curator: fanning out {num_sheets} sheet(s) across {len(ports)} Muse CDP ports ({ports_lbl})..."
             )
-        per_sheet_need = max(1, (safe_pick + num_sheets - 1) // num_sheets + 1)
         tasks = []
         for s_idx in range(num_sheets):
             batch = candidates[s_idx * sheet_size : (s_idx + 1) * sheet_size]
-            need_here = min(len(batch), safe_pick, per_sheet_need)
+            need_here = min(len(batch), safe_pick)
             tasks.append((s_idx, batch, need_here, ports[s_idx % len(ports)]))
         sheet_results: Dict[int, Tuple[int, List[Dict[str, Any]], str, bool, List[str]]] = {}
         with ThreadPoolExecutor(max_workers=len(ports)) as pool:
@@ -588,9 +587,7 @@ def curate_candidates_via_vision(
                 break
             batch = candidates[s_idx * sheet_size : (s_idx + 1) * sheet_size]
             rem_pick = safe_pick - len(winners)
-            rem_sheets = max(1, num_sheets - s_idx)
-            base_need = (rem_pick + rem_sheets - 1) // rem_sheets
-            need_here = min(len(batch), rem_pick, max(1, base_need + (1 if rem_sheets > 1 else 0)))
+            need_here = min(len(batch), rem_pick)
             if rem_pick <= 0 or need_here <= 0:
                 break
             _, picked, src_used, parsed_ok, batch_paths = _curate_one_sheet(

@@ -1782,6 +1782,8 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "optimize_prompt_english": True,
     "default_realism_mode": "real_world",
     "natural_sensor_grain": True,
+    "realism_finish_preset": "natural_matte",
+    "realism_finish_strength": 1.0,
     "remove_watermark": True,
     "fresh_chat_per_turn": True,
     "max_turn_retries": 2,
