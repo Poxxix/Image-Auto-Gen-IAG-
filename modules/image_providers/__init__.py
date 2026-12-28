@@ -7,6 +7,7 @@ from modules.image_providers.browser_cdp_provider import (
     ReferenceTooSimilarError,
     check_cdp_status,
     generate_image_via_cdp,
+    get_idle_online_cdp_ports,
     get_preferred_online_cdp_port,
     launch_chrome_slot,
     list_cdp_slots_status,
@@ -187,6 +188,8 @@ __all__ = [
     "ProviderToolUnavailableError",
     "ReferenceTooSimilarError",
     "check_cdp_status",
+    "get_idle_online_cdp_ports",
+    "get_preferred_online_cdp_port",
     "list_available_providers",
     "generate_image_for_turn",
 ]

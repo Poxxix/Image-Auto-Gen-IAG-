@@ -75,10 +75,21 @@ from modules.export_manager import (
 )
 from modules.image_providers import (
     check_cdp_status,
+    get_idle_online_cdp_ports,
+    get_preferred_online_cdp_port,
     launch_chrome_slot,
     list_available_providers,
     list_cdp_slots_status,
 )
+
+
+def _get_busy_cdp_slots() -> set[int]:
+    rt = runner.get_slot_runtime_map()
+    return {
+        int(sid)
+        for sid, info in rt.items()
+        if isinstance(info, dict) and info.get("active_job_id")
+    }
 from modules.job_runner import runner
 from modules.metadata_writer import test_metadata_writer_sample, write_generation_metadata
 from modules.prompt_planner import (
@@ -615,6 +626,10 @@ def api_auto_curate_references(req: AutoCurateReferencesRequest) -> Dict[str, An
             status_code=400,
             detail="Enter a theme, keyword, Pin URL, or Board URL.",
         )
+    busy = _get_busy_cdp_slots()
+    idle_ports = get_idle_online_cdp_ports(busy_slots=busy, include_busy_fallback=False)
+    if not idle_ports:
+        idle_ports = get_idle_online_cdp_ports(busy_slots=busy, include_busy_fallback=True)
     result = auto_discover_and_curate_references(
         query_or_url=req.query_or_url.strip() or req.theme.strip(),
         theme=req.theme.strip(),
@@ -624,6 +639,7 @@ def api_auto_curate_references(req: AutoCurateReferencesRequest) -> Dict[str, An
         curator_engine=req.curator_engine,
         reuse_local_pool=req.reuse_local_pool,
         include_related=req.include_related,
+        ai_cdp_ports=idle_ports,
         log_fn=lambda m: db.log_activity(m, stage="PINTEREST"),
     )
     return result
@@ -1611,11 +1627,19 @@ def api_reverse_job_prompts(
 
     def _bg_worker() -> None:
         try:
+            busy = _get_busy_cdp_slots()
+            cur_job = db.get_job(job_id) or {}
+            pref_slot = int(cur_job.get("active_cdp_slot") or cur_job.get("preferred_cdp_slot") or 0)
+            target_port = get_preferred_online_cdp_port(
+                preferred_slot=pref_slot,
+                busy_slots=busy if pref_slot == 0 else None,
+            )
             res = build_job_reverse_prompts(
                 job_id=job_id,
                 force_extract=eff_req.force_extract,
                 re_mutate_only=eff_req.re_mutate_only,
                 chunk_size=eff_req.chunk_size,
+                cdp_port=target_port,
             )
             with _REVERSE_TASKS_LOCK:
                 _REVERSE_TASKS[job_id] = {"running": False, "result": res, "error": None}
@@ -2293,6 +2317,9 @@ def api_update_settings(updates: Dict[str, Any]) -> Dict[str, Any]:
 
     if "cdp_slots" in updates:
         updates["cdp_slots"] = normalize_cdp_slots(updates["cdp_slots"])
+
+    if "allow_shared_job_multi_slot" in updates:
+        updates["allow_shared_job_multi_slot"] = bool(updates["allow_shared_job_multi_slot"])
 
     if "pinterest_cdp_enabled" in updates:
         updates["pinterest_cdp_enabled"] = bool(updates["pinterest_cdp_enabled"])

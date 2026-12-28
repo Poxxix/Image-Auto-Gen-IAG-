@@ -130,6 +130,7 @@ export function SettingsPanel({
     tag_mapping_keep_primary: settings?.tag_mapping_keep_primary ?? true,
     tag_mapping_ai_rerank: settings?.tag_mapping_ai_rerank ?? true,
     cdp_slots: settings?.cdp_slots || DEFAULT_SLOTS,
+    allow_shared_job_multi_slot: settings?.allow_shared_job_multi_slot ?? true,
     pinterest_cdp_enabled: settings?.pinterest_cdp_enabled ?? true,
     pinterest_cdp_port: settings?.pinterest_cdp_port ?? 9226,
     pinterest_auto_curate_engine: settings?.pinterest_auto_curate_engine || "muse_cdp",
@@ -219,6 +220,10 @@ export function SettingsPanel({
         prompt_csv_categories:
           settings.prompt_csv_categories ?? prev.prompt_csv_categories ?? ["AI Prompts"],
         cdp_slots: settings.cdp_slots || prev.cdp_slots || DEFAULT_SLOTS,
+        allow_shared_job_multi_slot:
+          settings.allow_shared_job_multi_slot ??
+          prev.allow_shared_job_multi_slot ??
+          true,
         picassy_categories:
           settings.picassy_categories ||
           prev.picassy_categories ||
@@ -541,6 +546,24 @@ export function SettingsPanel({
                     </div>
                   )
                 })}
+              </div>
+
+              {/* Adaptive Shared-Job Multi-Slot Toggle (Instant Rollback to 1 Job = 1 Slot) */}
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-[#2E2E2E] bg-[#171717] px-3.5 py-3">
+                <div className="min-w-0 flex-1 space-y-0.5">
+                  <div className="text-xs font-semibold text-[#F5F5F5]">
+                    Chia 1 Job cho nhiều Slot Muse song song
+                  </div>
+                  <p className="text-[11px] leading-relaxed text-[#8A8A8A]">
+                    Khi chỉ có 1 Job (Auto Slot) chạy và có ≥2 Slot Muse online, cả 2 Slot cùng duyệt ref &amp; vẽ ảnh song song (~2× tốc độ). Tắt để quay về chế độ 1 Job = 1 Slot.
+                  </p>
+                </div>
+                <Switch
+                  checked={form.allow_shared_job_multi_slot ?? true}
+                  onCheckedChange={(v) =>
+                    updateForm((f) => ({ ...f, allow_shared_job_multi_slot: v }))
+                  }
+                />
               </div>
 
               {/* Dedicated Pinterest Ref Chrome (:9226) + Rollback Kill-Switch */}

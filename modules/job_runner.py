@@ -61,6 +61,10 @@ class JobRunner:
         self._wake_seq = 0
         self._slot_active_job: Dict[int, Optional[int]] = {}
         self._slot_active_gen: Dict[int, Optional[int]] = {}
+        self._job_active_slots: Dict[int, set[int]] = {}
+        self._job_phase0_locks: Dict[int, threading.Lock] = {}
+        self._job_batch_mutate_locks: Dict[int, threading.Lock] = {}
+        self._job_slot_backoff: Dict[tuple[int, int], float] = {}
         self._paused_jobs: set[int] = set()
         self._cancelled_jobs: set[int] = set()
         self._skipped_generations: set[int] = set()
@@ -142,6 +146,69 @@ class JobRunner:
             if changed:
                 sync_job_manifest(job_id)
 
+    def _get_job_phase0_lock(self, job_id: int) -> threading.Lock:
+        with self._lock:
+            lk = self._job_phase0_locks.get(job_id)
+            if lk is None:
+                lk = threading.Lock()
+                self._job_phase0_locks[job_id] = lk
+            return lk
+
+    def _get_job_batch_mutate_lock(self, job_id: int) -> threading.Lock:
+        with self._lock:
+            lk = self._job_batch_mutate_locks.get(job_id)
+            if lk is None:
+                lk = threading.Lock()
+                self._job_batch_mutate_locks[job_id] = lk
+            return lk
+
+    def _other_active_slots_on_job(self, job_id: int, slot_id: int) -> set[int]:
+        with self._lock:
+            return {
+                s for s in self._job_active_slots.get(job_id, set()) if s != slot_id
+            }
+
+    def _get_available_curate_ports_for_job(
+        self, job_id: int, own_slot_id: int, own_port: int
+    ) -> List[int]:
+        ports = [int(own_port)] if own_port else []
+        try:
+            settings = db.get_settings(include_secrets=False)
+            if not bool(settings.get("allow_shared_job_multi_slot", True)):
+                return ports
+            job = db.get_job(job_id) or {}
+            if int(job.get("preferred_cdp_slot") or 0) > 0:
+                return ports
+            all_jobs = db.list_jobs(limit=25, include_generations=False)
+            if any(
+                str(j.get("status") or "") == "running" and int(j["id"]) != int(job_id)
+                for j in all_jobs
+            ):
+                return ports
+            slots = normalize_cdp_slots(settings.get("cdp_slots"))
+            statuses = list_cdp_slots_status(slots=slots, force=False)
+            with self._lock:
+                slot_jobs = dict(self._slot_active_job)
+            for st in statuses:
+                if not (st.get("enabled", False) and st.get("connected")):
+                    continue
+                sid = int(st["slot_id"])
+                p = int(st["port"])
+                if sid == int(own_slot_id) or p <= 0 or p in ports:
+                    continue
+                assigned = slot_jobs.get(sid)
+                if assigned is None or int(assigned) == int(job_id):
+                    ports.append(p)
+        except Exception:
+            pass
+        return ports
+
+    def _clear_job_backoff(self, job_id: int) -> None:
+        with self._lock:
+            stale = [k for k in self._job_slot_backoff if k[0] == job_id]
+            for k in stale:
+                self._job_slot_backoff.pop(k, None)
+
     def enqueue_job(self, job_id: int) -> Optional[Dict[str, Any]]:
         job = db.get_job(job_id)
         if not job:
@@ -149,6 +216,9 @@ class JobRunner:
         with self._lock:
             self._paused_jobs.discard(job_id)
             self._cancelled_jobs.discard(job_id)
+            stale = [k for k in self._job_slot_backoff if k[0] == job_id]
+            for k in stale:
+                self._job_slot_backoff.pop(k, None)
             for g in job.get("generations") or []:
                 self._gen_tool_fail_counts.pop(int(g["id"]), None)
 
@@ -235,6 +305,7 @@ class JobRunner:
                 db.update_generation(gen["id"], status="planned", error="")
                 retried += 1
         if retried > 0:
+            self._clear_job_backoff(job_id)
             db.log_activity(
                 f"Queued {retried} failed/cancelled turn(s) for retry.",
                 stage="RUNNER",
@@ -1018,6 +1089,19 @@ class JobRunner:
                 self._slot_tool_fail_streak[slot_id] = 0
                 self._slot_page_fail_streak[slot_id] = 0
         except ProviderAuthError as auth_err:
+            has_peer = bool(self._other_active_slots_on_job(job_id, slot_id))
+            if has_peer:
+                with self._lock:
+                    self._slot_recycle_next[slot_id] = True
+                    self._job_slot_backoff[(job_id, slot_id)] = time.time() + 180.0
+                detach_msg = (
+                    f"[Slot #{slot_id}] Auth issue on shared Job #{job_id} ({auth_err}) — "
+                    f"detaching Slot #{slot_id} while peer slot continues!"
+                )
+                db.update_generation(gen_id, status="planned", error=str(auth_err))
+                db.log_activity(detach_msg, level="WARN", stage="AUTH", job_id=job_id, generation_id=gen_id)
+                sync_job_manifest(job_id, rewrite_all_sidecars=False)
+                return False
             with self._lock:
                 self._slot_recycle_next[slot_id] = True
                 self._paused_jobs.add(job_id)
@@ -1037,6 +1121,7 @@ class JobRunner:
             if interrupted is not None:
                 return interrupted
 
+            has_peer = bool(self._other_active_slots_on_job(job_id, slot_id))
             with self._lock:
                 self._slot_recycle_next[slot_id] = True
                 streak = self._slot_tool_fail_streak.get(slot_id, 0) + 1
@@ -1044,10 +1129,22 @@ class JobRunner:
                 gen_fails = self._gen_tool_fail_counts.get(gen_id, 0) + 1
                 self._gen_tool_fail_counts[gen_id] = gen_fails
                 if streak >= 3:
-                    self._paused_jobs.add(job_id)
                     self._slot_tool_fail_streak[slot_id] = 0
+                    if has_peer:
+                        self._job_slot_backoff[(job_id, slot_id)] = time.time() + 180.0
+                    else:
+                        self._paused_jobs.add(job_id)
 
             if streak >= 3:
+                if has_peer:
+                    detach_msg = (
+                        f"[Slot #{slot_id}] Hit 3 consecutive 'image tool unavailable' errors on shared Job #{job_id} — "
+                        f"detaching Slot #{slot_id} while peer slot continues!"
+                    )
+                    db.update_generation(gen_id, status="planned", error=str(tool_err))
+                    db.log_activity(detach_msg, level="WARN", stage="QUOTA_GUARD", job_id=job_id, generation_id=gen_id)
+                    sync_job_manifest(job_id, rewrite_all_sidecars=False)
+                    return False
                 pause_msg = (
                     f"Auto-paused on Slot #{slot_id} (:{cdp_port}) after 3 consecutive 'image tool unavailable' "
                     "responses to prevent token waste. Switch Gemini to Fast/Flash mode (and use a separate Google "
@@ -1126,6 +1223,7 @@ class JobRunner:
                 or "tab unresponsive" in low_err
             )
             page_streak = 0
+            has_peer = bool(self._other_active_slots_on_job(job_id, slot_id))
             with self._lock:
                 self._slot_recycle_next[slot_id] = True
                 self._gen_fail_counts[gen_id] = self._gen_fail_counts.get(gen_id, 0) + 1
@@ -1133,8 +1231,11 @@ class JobRunner:
                     page_streak = self._slot_page_fail_streak.get(slot_id, 0) + 1
                     self._slot_page_fail_streak[slot_id] = page_streak
                     if page_streak >= 5:
-                        self._paused_jobs.add(job_id)
                         self._slot_page_fail_streak[slot_id] = 0
+                        if has_peer:
+                            self._job_slot_backoff[(job_id, slot_id)] = time.time() + 180.0
+                        else:
+                            self._paused_jobs.add(job_id)
                 else:
                     self._slot_page_fail_streak[slot_id] = 0
             interrupted = self._resolve_interrupted_turn(job_id, gen)
@@ -1142,6 +1243,15 @@ class JobRunner:
                 return interrupted
 
             if is_page_load_err and page_streak >= 5:
+                if has_peer:
+                    detach_msg = (
+                        f"[Slot #{slot_id}] Hit 5 consecutive page load failures on shared Job #{job_id} ({err_msg}) — "
+                        f"detaching Slot #{slot_id} while peer slot continues!"
+                    )
+                    db.update_generation(gen_id, status="planned", error=err_msg)
+                    db.log_activity(detach_msg, level="WARN", stage="GENERATE", job_id=job_id, generation_id=gen_id)
+                    sync_job_manifest(job_id, rewrite_all_sidecars=False)
+                    return False
                 pause_msg = (
                     f"Auto-paused on Slot #{slot_id} (:{cdp_port}) after 5 consecutive page load failures "
                     f"({err_msg}). Check your network / browser tab and click Resume."
@@ -1378,145 +1488,153 @@ class JobRunner:
         job_id = int(job["id"])
         if str(job.get("reference_mode") or "") != "ref_to_prompt":
             return job
-        existing_ref_ids = list(job.get("reference_ids") or [])
-        if existing_ref_ids:
-            return job
-        rev_cfg = normalize_reverse_prompt_config(job.get("reverse_prompt_config"))
-        if not bool(rev_cfg.get("auto_discover_refs")):
-            return job
+        phase0_lock = self._get_job_phase0_lock(job_id)
+        with phase0_lock:
+            fresh_job = db.get_job(job_id)
+            if not fresh_job or fresh_job.get("status") in ("paused", "cancelled"):
+                return None
+            job = fresh_job
+            existing_ref_ids = list(job.get("reference_ids") or [])
+            if existing_ref_ids:
+                return job
+            rev_cfg = normalize_reverse_prompt_config(job.get("reverse_prompt_config"))
+            if not bool(rev_cfg.get("auto_discover_refs")):
+                return job
 
-        planned_gens = [
-            g for g in (job.get("generations") or []) if str(g.get("status") or "") == "planned"
-        ]
-        if not planned_gens:
-            return job
+            planned_gens = [
+                g for g in (job.get("generations") or []) if str(g.get("status") or "") == "planned"
+            ]
+            if not planned_gens:
+                return job
 
-        cfg_limit = int(rev_cfg.get("auto_discover_limit") or 0)
-        total_planned = len(planned_gens)
-        eff_limit = cfg_limit if cfg_limit > 0 else total_planned
-        query_str = str(rev_cfg.get("auto_discover_query") or "").strip() or str(
-            job.get("theme") or ""
-        ).strip()
-        if not query_str:
-            return job
+            cfg_limit = int(rev_cfg.get("auto_discover_limit") or 0)
+            total_planned = len(planned_gens)
+            eff_limit = cfg_limit if cfg_limit > 0 else total_planned
+            query_str = str(rev_cfg.get("auto_discover_query") or "").strip() or str(
+                job.get("theme") or ""
+            ).strip()
+            if not query_str:
+                return job
 
-        def _log(msg: str) -> None:
-            db.log_activity(
-                f"[Slot #{slot_id}] [Auto-Ref] {msg}",
-                stage="PINTEREST",
-                job_id=job_id,
-            )
-            db.update_job(job_id, current_step=f"[Auto-Ref] {msg}")
+            def _log(msg: str) -> None:
+                db.log_activity(
+                    f"[Slot #{slot_id}] [Auto-Ref] {msg}",
+                    stage="PINTEREST",
+                    job_id=job_id,
+                )
+                db.update_job(job_id, current_step=f"[Auto-Ref] {msg}")
 
-        _log(f"Starting Full-Auto ref discovery for '{query_str}' (target={eff_limit})...")
-        try:
-            res = auto_discover_and_curate_references(
-                query_or_url=query_str,
-                theme=str(job.get("theme") or "").strip(),
-                category=str(job.get("category") or "").strip(),
-                limit=eff_limit,
-                curate=bool(rev_cfg.get("auto_discover_curate", True)),
-                reuse_local_pool=bool(rev_cfg.get("auto_discover_reuse_local", False)),
-                ai_cdp_port=cdp_port,
-                log_fn=_log,
-                should_abort=lambda: self._should_abort_job(job_id),
-            )
-        except Exception as exc:
-            msg = f"Auto-Ref discovery failed: {exc}"
-            with self._lock:
-                self._paused_jobs.add(job_id)
-            db.update_job(job_id, status="paused", active_cdp_slot=0, error=msg, current_step=msg)
-            db.log_activity(msg, level="WARN", stage="PINTEREST", job_id=job_id)
-            return None
+            curate_ports = self._get_available_curate_ports_for_job(job_id, slot_id, cdp_port)
+            _log(f"Starting Full-Auto ref discovery for '{query_str}' (target={eff_limit})...")
+            try:
+                res = auto_discover_and_curate_references(
+                    query_or_url=query_str,
+                    theme=str(job.get("theme") or "").strip(),
+                    category=str(job.get("category") or "").strip(),
+                    limit=eff_limit,
+                    curate=bool(rev_cfg.get("auto_discover_curate", True)),
+                    reuse_local_pool=bool(rev_cfg.get("auto_discover_reuse_local", False)),
+                    ai_cdp_port=cdp_port,
+                    ai_cdp_ports=curate_ports,
+                    log_fn=_log,
+                    should_abort=lambda: self._should_abort_job(job_id),
+                )
+            except Exception as exc:
+                msg = f"Auto-Ref discovery failed: {exc}"
+                with self._lock:
+                    self._paused_jobs.add(job_id)
+                db.update_job(job_id, status="paused", active_cdp_slot=0, error=msg, current_step=msg)
+                db.log_activity(msg, level="WARN", stage="PINTEREST", job_id=job_id)
+                return None
 
-        if self._should_abort_job(job_id):
-            return None
+            if self._should_abort_job(job_id):
+                return None
 
-        refs = list(res.get("references") or [])
-        if res.get("auth_required") or not refs:
-            err_msg = str(
-                res.get("auth_message")
-                or f"Auto-Ref could not find suitable references for '{query_str}'. Check Pinterest Chrome login and click Resume."
-            )
-            with self._lock:
-                self._paused_jobs.add(job_id)
-            db.update_job(
-                job_id,
-                status="paused",
-                active_cdp_slot=0,
-                error=err_msg,
-                current_step=f"Paused before drawing: {err_msg}",
-            )
-            db.log_activity(err_msg, level="WARN", stage="PINTEREST", job_id=job_id)
-            return None
+            refs = list(res.get("references") or [])
+            if res.get("auth_required") or not refs:
+                err_msg = str(
+                    res.get("auth_message")
+                    or f"Auto-Ref could not find suitable references for '{query_str}'. Check Pinterest Chrome login and click Resume."
+                )
+                with self._lock:
+                    self._paused_jobs.add(job_id)
+                db.update_job(
+                    job_id,
+                    status="paused",
+                    active_cdp_slot=0,
+                    error=err_msg,
+                    current_step=f"Paused before drawing: {err_msg}",
+                )
+                db.log_activity(err_msg, level="WARN", stage="PINTEREST", job_id=job_id)
+                return None
 
-        new_ref_ids = [int(r["id"]) for r in refs if r.get("id")]
-        ref_by_id = {int(r["id"]): r for r in refs if r.get("id")}
-        match_orient = bool(rev_cfg.get("match_ref_orientation", True))
-        unique_only = bool(rev_cfg.get("unique_ref_per_shot", True))
-        cycle_refs = bool(job.get("cycle_references", True))
+            new_ref_ids = [int(r["id"]) for r in refs if r.get("id")]
+            ref_by_id = {int(r["id"]): r for r in refs if r.get("id")}
+            match_orient = bool(rev_cfg.get("match_ref_orientation", True))
+            unique_only = bool(rev_cfg.get("unique_ref_per_shot", True))
+            cycle_refs = bool(job.get("cycle_references", True))
 
-        if len(new_ref_ids) < total_planned:
-            db.log_activity(
-                f"[Slot #{slot_id}] [Auto-Ref] Found {len(new_ref_ids)} unique ref(s) for {total_planned} planned shot(s).",
-                level="WARN",
-                stage="PINTEREST",
-                job_id=job_id,
-            )
+            if len(new_ref_ids) < total_planned:
+                db.log_activity(
+                    f"[Slot #{slot_id}] [Auto-Ref] Found {len(new_ref_ids)} unique ref(s) for {total_planned} planned shot(s).",
+                    level="WARN",
+                    stage="PINTEREST",
+                    job_id=job_id,
+                )
 
-        db.update_job(job_id, reference_ids=new_ref_ids)
-        assigned_count = 0
-        cancelled_overflow = 0
-        for idx_pos, g in enumerate(planned_gens):
-            if idx_pos < len(new_ref_ids):
-                assigned_rid = new_ref_ids[idx_pos]
-            elif unique_only and not cycle_refs:
+            db.update_job(job_id, reference_ids=new_ref_ids)
+            assigned_count = 0
+            cancelled_overflow = 0
+            for idx_pos, g in enumerate(planned_gens):
+                if idx_pos < len(new_ref_ids):
+                    assigned_rid = new_ref_ids[idx_pos]
+                elif unique_only and not cycle_refs:
+                    db.update_generation(
+                        int(g["id"]),
+                        status="cancelled",
+                        error="No additional unique reference available (1:1 unique ref mode).",
+                    )
+                    cancelled_overflow += 1
+                    continue
+                elif cycle_refs:
+                    assigned_rid = new_ref_ids[idx_pos % len(new_ref_ids)]
+                else:
+                    assigned_rid = new_ref_ids[-1]
+                ref_obj = ref_by_id.get(assigned_rid)
+                shot_ratio = resolve_ref_matched_aspect_ratio(
+                    ref_obj,
+                    str(g.get("aspect_ratio") or job.get("aspect_ratio") or "1:1"),
+                    match_ref_orientation=match_orient,
+                )
+                cur_axes = dict(g.get("variation_axes") or {})
+                cur_axes["aspect_ratio"] = shot_ratio
+                cur_axes["reverse_prompt_ready"] = False
+                pending_prompt = (
+                    f"[Pending Ref → Prompt analysis] {str(job.get('theme') or '').strip()} — "
+                    f"awaiting Turn-0 Vibe-First DNA extraction from Ref #{assigned_rid}."
+                )
                 db.update_generation(
                     int(g["id"]),
-                    status="cancelled",
-                    error="No additional unique reference available (1:1 unique ref mode).",
+                    reference_id=assigned_rid,
+                    aspect_ratio=shot_ratio,
+                    prompt_final=pending_prompt,
+                    variation_axes=cur_axes,
                 )
-                cancelled_overflow += 1
-                continue
-            elif cycle_refs:
-                assigned_rid = new_ref_ids[idx_pos % len(new_ref_ids)]
-            else:
-                assigned_rid = new_ref_ids[-1]
-            ref_obj = ref_by_id.get(assigned_rid)
-            shot_ratio = resolve_ref_matched_aspect_ratio(
-                ref_obj,
-                str(g.get("aspect_ratio") or job.get("aspect_ratio") or "1:1"),
-                match_ref_orientation=match_orient,
-            )
-            cur_axes = dict(g.get("variation_axes") or {})
-            cur_axes["aspect_ratio"] = shot_ratio
-            cur_axes["reverse_prompt_ready"] = False
-            pending_prompt = (
-                f"[Pending Ref → Prompt analysis] {str(job.get('theme') or '').strip()} — "
-                f"awaiting Turn-0 Vibe-First DNA extraction from Ref #{assigned_rid}."
-            )
-            db.update_generation(
-                int(g["id"]),
-                reference_id=assigned_rid,
-                aspect_ratio=shot_ratio,
-                prompt_final=pending_prompt,
-                variation_axes=cur_axes,
-            )
-            assigned_count += 1
+                assigned_count += 1
 
-        overflow_note = (
-            f" ({cancelled_overflow} overflow shot(s) cancelled in strict 1:1 mode)"
-            if cancelled_overflow > 0
-            else ""
-        )
-        summary_msg = (
-            f"Auto-Ref ready: {len(new_ref_ids)} curated ref(s) "
-            f"(source={res.get('discovery_via')}, curator={res.get('curated_via')}) "
-            f"assigned to {assigned_count} planned shot(s){overflow_note}."
-        )
-        db.log_activity(summary_msg, stage="PINTEREST", job_id=job_id)
-        db.update_job(job_id, current_step=summary_msg, error="")
-        return db.get_job(job_id)
+            overflow_note = (
+                f" ({cancelled_overflow} overflow shot(s) cancelled in strict 1:1 mode)"
+                if cancelled_overflow > 0
+                else ""
+            )
+            summary_msg = (
+                f"Auto-Ref ready: {len(new_ref_ids)} curated ref(s) "
+                f"(source={res.get('discovery_via')}, curator={res.get('curated_via')}) "
+                f"assigned to {assigned_count} planned shot(s){overflow_note}."
+            )
+            db.log_activity(summary_msg, stage="PINTEREST", job_id=job_id)
+            db.update_job(job_id, current_step=summary_msg, error="")
+            return db.get_job(job_id)
 
     def _run_job(self, job_id: int, slot_id: int = 1, cdp_port: int = CDP_PORT) -> None:
         settings = db.get_settings(include_secrets=False)
@@ -1524,86 +1642,120 @@ class JobRunner:
         max_recovery_rounds = max(0, min(4, int(raw_rounds if raw_rounds is not None else 2)))
         recovery_rounds = 0
 
-        init_job = db.get_job(job_id)
-        if init_job and init_job.get("status") not in ("paused", "cancelled"):
-            maybe_refreshed = self._maybe_auto_discover_job_references(
-                init_job, slot_id=slot_id, cdp_port=cdp_port
-            )
-            if maybe_refreshed is None:
-                db.release_job_slot(job_id, expected_slot=slot_id)
-                sync_job_manifest(job_id)
-                return
+        with self._lock:
+            self._job_active_slots.setdefault(job_id, set()).add(slot_id)
+            self._slot_active_job[slot_id] = job_id
+        self.wake_workers()
 
-        while True:
-            if self._should_abort_job(job_id):
-                break
+        is_last_slot = True
+        remaining_peers: set[int] = set()
+        try:
+            init_job = db.get_job(job_id)
+            if init_job and init_job.get("status") not in ("paused", "cancelled"):
+                maybe_refreshed = self._maybe_auto_discover_job_references(
+                    init_job, slot_id=slot_id, cdp_port=cdp_port
+                )
+                if maybe_refreshed is None:
+                    return
 
-            job = db.get_job(job_id)
-            if not job or job["status"] in ("paused", "cancelled"):
-                break
+            while True:
+                if self._should_abort_job(job_id):
+                    break
 
-            if str(job.get("reference_mode") or "") == "ref_to_prompt":
-                pending_unready = [
-                    g
-                    for g in (job.get("generations") or [])
-                    if str(g.get("status") or "") == "planned"
-                    and not bool(g.get("is_locked"))
-                    and g.get("reference_id")
-                    and not bool((g.get("variation_axes") or {}).get("reverse_prompt_ready"))
-                ]
-                if len(pending_unready) >= 2:
-                    batched_n = batch_mutate_pending_cached_turns(
-                        job_id=job_id,
-                        cdp_port=cdp_port,
-                        chunk_size=12,
-                        should_abort=lambda: self._should_abort_job(job_id),
-                        log_fn=lambda m: db.log_activity(
-                            f"[Slot #{slot_id}] {m}",
-                            stage="GENERATE",
-                            job_id=job_id,
-                        ),
-                    )
-                    if batched_n > 0:
-                        job = db.get_job(job_id) or job
+                job = db.get_job(job_id)
+                if not job or job["status"] in ("paused", "cancelled"):
+                    break
 
-            next_gen = db.claim_next_planned_generation(job_id)
-            if not next_gen:
-                gens = job.get("generations") or []
-                any_generating = any(g["status"] == "generating" for g in gens)
-                if any_generating:
-                    time.sleep(1.5)
-                    continue
-                if job.get("run_mode") == "continuous" and not self._should_abort_job(job_id):
-                    added = self._append_continuous_wave(job)
-                    if added > 0:
+                if str(job.get("reference_mode") or "") == "ref_to_prompt":
+                    bm_lock = self._get_job_batch_mutate_lock(job_id)
+                    if bm_lock.acquire(blocking=False):
+                        try:
+                            pending_unready = [
+                                g
+                                for g in (job.get("generations") or [])
+                                if str(g.get("status") or "") == "planned"
+                                and not bool(g.get("is_locked"))
+                                and g.get("reference_id")
+                                and not bool((g.get("variation_axes") or {}).get("reverse_prompt_ready"))
+                            ]
+                            if len(pending_unready) >= 2:
+                                batched_n = batch_mutate_pending_cached_turns(
+                                    job_id=job_id,
+                                    cdp_port=cdp_port,
+                                    chunk_size=12,
+                                    should_abort=lambda: self._should_abort_job(job_id),
+                                    log_fn=lambda m: db.log_activity(
+                                        f"[Slot #{slot_id}] {m}",
+                                        stage="GENERATE",
+                                        job_id=job_id,
+                                    ),
+                                )
+                                if batched_n > 0:
+                                    job = db.get_job(job_id) or job
+                        finally:
+                            bm_lock.release()
+
+                with self._lock:
+                    max_conc = max(1, len(self._job_active_slots.get(job_id) or {slot_id}))
+                next_gen = db.claim_next_planned_generation(job_id, max_concurrent=max_conc)
+                if not next_gen:
+                    peers = self._other_active_slots_on_job(job_id, slot_id)
+                    if peers:
+                        break
+                    gens = job.get("generations") or []
+                    any_generating = any(g["status"] == "generating" for g in gens)
+                    if any_generating:
+                        time.sleep(1.5)
                         continue
-                if recovery_rounds < max_recovery_rounds and not self._should_abort_job(job_id):
-                    recovery_rounds += 1
-                    requeued = self._audit_and_queue_recovery(job_id)
-                    if requeued > 0:
-                        msg = (
-                            f"End-of-set recovery pass #{recovery_rounds}/{max_recovery_rounds}: "
-                            f"retrying {requeued} deferred/failed shot(s)..."
-                        )
-                        db.update_job(job_id, current_step=msg)
-                        db.log_activity(msg, stage="AUDIT", job_id=job_id)
-                        continue
-                break
+                    if job.get("run_mode") == "continuous" and not self._should_abort_job(job_id):
+                        added = self._append_continuous_wave(job)
+                        if added > 0:
+                            continue
+                    if recovery_rounds < max_recovery_rounds and not self._should_abort_job(job_id):
+                        recovery_rounds += 1
+                        requeued = self._audit_and_queue_recovery(job_id)
+                        if requeued > 0:
+                            msg = (
+                                f"End-of-set recovery pass #{recovery_rounds}/{max_recovery_rounds}: "
+                                f"retrying {requeued} deferred/failed shot(s)..."
+                            )
+                            db.update_job(job_id, current_step=msg)
+                            db.log_activity(msg, stage="AUDIT", job_id=job_id)
+                            continue
+                    break
 
-            with self._lock:
-                self._slot_active_job[slot_id] = job_id
-                self._slot_active_gen[slot_id] = next_gen["id"]
+                with self._lock:
+                    self._slot_active_job[slot_id] = job_id
+                    self._slot_active_gen[slot_id] = next_gen["id"]
 
-            should_continue = self._execute_single_generation(
-                job, next_gen, slot_id=slot_id, cdp_port=cdp_port
-            )
+                should_continue = self._execute_single_generation(
+                    job, next_gen, slot_id=slot_id, cdp_port=cdp_port
+                )
+                with self._lock:
+                    self._slot_active_gen[slot_id] = None
+
+                if not should_continue:
+                    break
+        finally:
             with self._lock:
+                slot_set = self._job_active_slots.get(job_id)
+                if slot_set is not None:
+                    slot_set.discard(slot_id)
+                    if not slot_set:
+                        self._job_active_slots.pop(job_id, None)
+                    remaining_peers = set(self._job_active_slots.get(job_id) or set())
+                is_last_slot = len(remaining_peers) == 0
+                self._slot_active_job[slot_id] = None
                 self._slot_active_gen[slot_id] = None
 
-            if not should_continue:
-                break
+        if not is_last_slot:
+            # Hand over primary `active_cdp_slot` if we held it so DB never drops to 0 while peer runs
+            cur_job = db.get_job(job_id)
+            if cur_job and int(cur_job.get("active_cdp_slot") or 0) == int(slot_id):
+                db.update_job(job_id, active_cdp_slot=next(iter(remaining_peers)))
+            return
 
-        db.release_job_slot(job_id, expected_slot=slot_id)
+        db.release_job_slot(job_id)
 
         final_job = db.get_job(job_id)
         if not final_job:
@@ -1735,25 +1887,39 @@ class JobRunner:
                 )
                 allow_auto_cdp = slot_online or (slot_id == 1 and not any_enabled_online)
 
+                allow_shared = bool(settings.get("allow_shared_job_multi_slot", True))
+                now_ts = time.time()
+                with self._lock:
+                    active_counts = {
+                        jid: len(sset) for jid, sset in self._job_active_slots.items() if sset
+                    }
+                    exclude_ids = {
+                        jid for jid, sset in self._job_active_slots.items() if slot_id in sset
+                    }
+                    expired = [k for k, ts in self._job_slot_backoff.items() if ts <= now_ts]
+                    for k in expired:
+                        self._job_slot_backoff.pop(k, None)
+                    for (jid, sid), ts in self._job_slot_backoff.items():
+                        if sid == slot_id and ts > now_ts:
+                            exclude_ids.add(jid)
+
                 next_job_id = db.claim_next_running_job_for_slot(
                     slot_id=slot_id,
                     slot_online=slot_online,
                     allow_auto_cdp=allow_auto_cdp,
                     allow_api_jobs=True,
                     pinned_only=False,
+                    allow_shared_job=allow_shared,
+                    active_slot_counts=active_counts,
+                    exclude_job_ids=exclude_ids,
+                    max_shared_slots=max(2, int(settings.get("max_concurrency") or 2)),
                 )
                 if next_job_id and not self._should_abort_job(next_job_id):
-                    try:
-                        self._run_job(
-                            next_job_id,
-                            slot_id=slot_id,
-                            cdp_port=int(my_cfg["port"]),
-                        )
-                    finally:
-                        with self._lock:
-                            self._slot_active_job[slot_id] = None
-                            self._slot_active_gen[slot_id] = None
-                        db.release_job_slot(next_job_id, expected_slot=slot_id)
+                    self._run_job(
+                        next_job_id,
+                        slot_id=slot_id,
+                        cdp_port=int(my_cfg["port"]),
+                    )
                     continue
             except Exception as exc:
                 logger.exception("JobRunner slot #%s worker error: %s", slot_id, exc)

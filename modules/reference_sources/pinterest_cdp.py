@@ -11,6 +11,7 @@ checkpoint, or CAPTCHA challenge — operators sign in directly inside the visib
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -23,7 +24,7 @@ import sys
 import tempfile
 import threading
 import time
-from typing import Any, Callable, Dict, List, Optional, Set
+from typing import Any, Callable, Dict, Iterator, List, Optional, Set
 import requests
 
 from config import (
@@ -36,10 +37,83 @@ from config import (
 )
 from modules.app_logging import logger
 
-_PINTEREST_CDP_LOCK = threading.Lock()
+_PINTEREST_CDP_LOCK = threading.RLock()
+_PINTEREST_LOCK_META = threading.Lock()
+_PINTEREST_ACTIVE_OWNER = ""
+_PINTEREST_LAST_RELEASE_TS = 0.0
+_PINTEREST_DEPTH = threading.local()
 _STATUS_CACHE_LOCK = threading.Lock()
 _STATUS_CACHE: Dict[str, Any] = {"ts": 0.0, "port": 0, "data": None}
 _STATUS_TTL_SEC = 3.0
+
+
+@contextmanager
+def acquire_pinterest_session(
+    owner_label: str = "",
+    *,
+    cooldown_sec: float = 4.0,
+    should_abort: Optional[Callable[[], bool]] = None,
+    log_fn: Optional[Callable[[str], None]] = None,
+) -> Iterator[bool]:
+    """
+    Job-level, re-entrant, abortable lock for the single Pinterest Chrome station (:9226).
+    - Prevents 2 concurrent jobs from interleaving search queries on the same Pinterest account.
+    - Respects `should_abort()` both while waiting for the lock and during cooldown sleep.
+    - Enforces a natural cooldown between consecutive outer sessions to stay gentle on Pinterest.
+    """
+    global _PINTEREST_ACTIVE_OWNER, _PINTEREST_LAST_RELEASE_TS
+
+    prev_depth = int(getattr(_PINTEREST_DEPTH, "count", 0))
+    acquired = False
+    logged_wait = False
+
+    while not acquired:
+        if prev_depth > 0:
+            acquired = _PINTEREST_CDP_LOCK.acquire()
+            break
+        acquired = _PINTEREST_CDP_LOCK.acquire(timeout=0.5)
+        if acquired:
+            break
+        if should_abort and should_abort():
+            yield False
+            return
+        if not logged_wait and log_fn:
+            with _PINTEREST_LOCK_META:
+                active = _PINTEREST_ACTIVE_OWNER or "another job"
+            log_fn(f"Waiting for Pinterest station (:{PINTEREST_CDP_PORT}) to finish {active}...")
+            logged_wait = True
+
+    is_outermost = prev_depth == 0
+    _PINTEREST_DEPTH.count = prev_depth + 1
+    try:
+        if is_outermost:
+            if cooldown_sec > 0.0:
+                with _PINTEREST_LOCK_META:
+                    last_rel = _PINTEREST_LAST_RELEASE_TS
+                if last_rel > 0.0:
+                    wait_left = float(cooldown_sec) - (time.time() - last_rel)
+                    if wait_left > 0.1:
+                        if log_fn:
+                            log_fn(
+                                f"Pinterest cooldown ({wait_left:.1f}s) before harvesting {owner_label or 'job'}..."
+                            )
+                        end_cd = time.time() + wait_left
+                        while time.time() < end_cd:
+                            if should_abort and should_abort():
+                                yield False
+                                return
+                            time.sleep(min(0.25, max(0.05, end_cd - time.time())))
+            with _PINTEREST_LOCK_META:
+                _PINTEREST_ACTIVE_OWNER = owner_label or "job"
+        yield True
+    finally:
+        cur_depth = max(0, int(getattr(_PINTEREST_DEPTH, "count", 1)) - 1)
+        _PINTEREST_DEPTH.count = cur_depth
+        if cur_depth == 0:
+            with _PINTEREST_LOCK_META:
+                _PINTEREST_ACTIVE_OWNER = ""
+                _PINTEREST_LAST_RELEASE_TS = time.time()
+        _PINTEREST_CDP_LOCK.release()
 
 _BLOCKED_PINIMG_SUBSTRINGS = (
     "/avatars/",
@@ -819,7 +893,21 @@ def harvest_pinterest_via_cdp_isolated(
         if log_fn:
             log_fn(msg)
 
-    with _PINTEREST_CDP_LOCK:
+    with acquire_pinterest_session(
+        owner_label=label,
+        cooldown_sec=0.0,
+        should_abort=should_abort,
+        log_fn=_log,
+    ) as acquired:
+        if not acquired:
+            return {
+                "candidates": [],
+                "auth_required": False,
+                "auth_message": "",
+                "error": "Aborted while waiting for Pinterest station.",
+                "json_hits": 0,
+                "dom_hits": 0,
+            }
         st = check_pinterest_cdp_status(port=target_port, force=True)
         if not st["connected"]:
             if not auto_launch:

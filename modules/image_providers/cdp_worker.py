@@ -21,13 +21,26 @@ import threading
 import time
 from typing import Any, Callable, Dict, Optional
 
-from config import BASE_DIR
+from config import BASE_DIR, CDP_PORT
 from modules.image_providers.browser_cdp_provider import (
     ProviderAuthError,
     ProviderToolUnavailableError,
     ReferenceTooSimilarError,
     generate_image_via_cdp,
 )
+
+_PORT_LOCKS_GUARD = threading.Lock()
+_PORT_LOCKS: Dict[int, threading.Lock] = {}
+
+
+def _get_port_lock(port: int) -> threading.Lock:
+    p = int(port or CDP_PORT)
+    with _PORT_LOCKS_GUARD:
+        lk = _PORT_LOCKS.get(p)
+        if lk is None:
+            lk = threading.Lock()
+            _PORT_LOCKS[p] = lk
+        return lk
 
 
 def _emit(event_type: str, **payload: Any) -> None:
@@ -97,6 +110,19 @@ def run_cdp_worker_task(
     Uses a temporary file for `stderr` instead of a pipe so an orphaned Playwright
     `node` driver holding FD 2 can NEVER deadlock parent reads.
     """
+    lock_port = int(payload.get("cdp_port") or CDP_PORT)
+    port_lock = _get_port_lock(lock_port)
+    wait_start = time.time()
+    logged_wait = False
+    acquired = False
+    while not acquired:
+        if should_abort and should_abort():
+            raise RuntimeError("Turn aborted while waiting for Chrome CDP port.")
+        acquired = port_lock.acquire(timeout=0.4)
+        if not acquired and not logged_wait and log_fn and (time.time() - wait_start >= 1.2):
+            log_fn(f"Waiting for Chrome CDP :{lock_port} to finish current turn...")
+            logged_wait = True
+
     err_tmp = tempfile.NamedTemporaryFile(prefix="_studio_cdperr_", suffix=".log", delete=False)
     err_path = Path(err_tmp.name)
     err_tmp.close()
@@ -117,44 +143,45 @@ def run_cdp_worker_task(
     elif os.name == "nt":
         popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
 
-    err_fh = open(err_path, "wb")
+    proc: Optional[subprocess.Popen[bytes]] = None
     try:
-        proc = subprocess.Popen(
-            [
-                sys.executable,
-                "-c",
-                "from modules.image_providers.cdp_worker import _worker_entrypoint; _worker_entrypoint()",
-            ],
-            stderr=err_fh,
-            **popen_kwargs,
-        )
-    finally:
+        err_fh = open(err_path, "wb")
         try:
-            err_fh.close()
-        except Exception:
-            pass
-
-    line_q: "queue.Queue[Optional[bytes]]" = queue.Queue()
-    final_done: Optional[Dict[str, Any]] = None
-    final_err: Optional[Dict[str, Any]] = None
-
-    def _stdout_reader(pipe: Any) -> None:
-        try:
-            while True:
-                line_bytes = pipe.readline()
-                if not line_bytes:
-                    break
-                line_q.put(line_bytes)
-        except Exception:
-            pass
+            proc = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-c",
+                    "from modules.image_providers.cdp_worker import _worker_entrypoint; _worker_entrypoint()",
+                ],
+                stderr=err_fh,
+                **popen_kwargs,
+            )
         finally:
             try:
-                pipe.close()
+                err_fh.close()
             except Exception:
                 pass
-            line_q.put(None)
 
-    try:
+        line_q: "queue.Queue[Optional[bytes]]" = queue.Queue()
+        final_done: Optional[Dict[str, Any]] = None
+        final_err: Optional[Dict[str, Any]] = None
+
+        def _stdout_reader(pipe: Any) -> None:
+            try:
+                while True:
+                    line_bytes = pipe.readline()
+                    if not line_bytes:
+                        break
+                    line_q.put(line_bytes)
+            except Exception:
+                pass
+            finally:
+                try:
+                    pipe.close()
+                except Exception:
+                    pass
+                line_q.put(None)
+
         assert proc.stdin is not None and proc.stdout is not None
         proc.stdin.write((json.dumps(payload, ensure_ascii=True) + "\n").encode("utf-8"))
         proc.stdin.flush()
@@ -262,11 +289,13 @@ def run_cdp_worker_task(
             f"CDP worker exited unexpectedly (code {proc.returncode}): {stderr_tail or 'no output'}"
         )
     finally:
-        _terminate_process_group(proc)
+        if proc is not None:
+            _terminate_process_group(proc)
         try:
             err_path.unlink(missing_ok=True)
         except Exception:
             pass
+        port_lock.release()
 
 
 def run_cdp_image_turn_isolated(

@@ -262,11 +262,20 @@ def list_cdp_slots_status(
 def get_preferred_online_cdp_port(
     slots: Optional[List[Dict[str, Any]]] = None,
     preferred_slot: int = 0,
+    busy_slots: Optional[set[int]] = None,
 ) -> Optional[int]:
     statuses = list_cdp_slots_status(slots=slots, force=False)
     if preferred_slot:
         for st in statuses:
             if int(st["slot_id"]) == int(preferred_slot) and st.get("connected"):
+                return int(st["port"])
+    busy_set = {int(s) for s in (busy_slots or set())}
+    if busy_set:
+        for st in statuses:
+            if st.get("enabled", True) and st.get("connected") and int(st["slot_id"]) not in busy_set:
+                return int(st["port"])
+        for st in statuses:
+            if st.get("connected") and int(st["slot_id"]) not in busy_set:
                 return int(st["port"])
     for st in statuses:
         if st.get("enabled", True) and st.get("connected"):
@@ -275,6 +284,48 @@ def get_preferred_online_cdp_port(
         if st.get("connected"):
             return int(st["port"])
     return None
+
+
+def get_idle_online_cdp_ports(
+    slots: Optional[List[Dict[str, Any]]] = None,
+    busy_slots: Optional[set[int]] = None,
+    include_busy_fallback: bool = True,
+) -> List[int]:
+    statuses = list_cdp_slots_status(slots=slots, force=False)
+    busy_set = {int(s) for s in (busy_slots or set())}
+    idle_enabled: List[int] = []
+    idle_any: List[int] = []
+    busy_enabled: List[int] = []
+    busy_any: List[int] = []
+
+    def _push(target: List[int], port: int) -> None:
+        if port > 0 and port not in target:
+            target.append(port)
+
+    for st in statuses:
+        if not st.get("connected"):
+            continue
+        sid = int(st["slot_id"])
+        port = int(st["port"])
+        enabled = bool(st.get("enabled", True))
+        if sid not in busy_set:
+            if enabled:
+                _push(idle_enabled, port)
+            else:
+                _push(idle_any, port)
+        else:
+            if enabled:
+                _push(busy_enabled, port)
+            else:
+                _push(busy_any, port)
+
+    out: List[int] = []
+    for p in idle_enabled + idle_any:
+        _push(out, p)
+    if include_busy_fallback:
+        for p in busy_enabled + busy_any:
+            _push(out, p)
+    return out
 
 
 def _kill_port_process(cdp_port: int = CDP_PORT) -> None:

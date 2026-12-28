@@ -427,13 +427,15 @@ def curate_candidates_via_vision(
     engine: str = "muse_cdp",
     settings: Optional[Dict[str, Any]] = None,
     ai_cdp_port: Optional[int] = None,
+    ai_cdp_ports: Optional[List[int]] = None,
     tmp_dir: Optional[Path] = None,
     should_abort: Optional[Callable[[], bool]] = None,
     log_fn: Optional[Callable[[str], None]] = None,
 ) -> Tuple[List[Dict[str, Any]], str]:
     """
     Runs 1-call contact-sheet curation across crisp 3x3 sheets (up to 9 candidates per sheet,
-    480px tiles). Default `engine='muse_cdp'` ($0 API cost) with graceful fallback to Vision API /
+    480px tiles). When 2+ Muse CDP ports are provided, fans sheets out in parallel across ports.
+    Default `engine='muse_cdp'` ($0 API cost) with graceful fallback to Vision API /
     mechanical ranking. NEVER re-adds tiles that Vision inspected and rejected.
     """
     safe_pick = max(1, min(len(candidates), int(pick_count or 6)))
@@ -446,12 +448,20 @@ def curate_candidates_via_vision(
         return candidates[:safe_pick], "mechanical_only"
 
     eff_settings = settings if settings is not None else db.get_settings(include_secrets=True)
-    target_port = int(ai_cdp_port or get_preferred_online_cdp_port() or 0) or None
-    work_dir = tmp_dir or Path(str(candidates[0].get("tmp_path") or ".")).parent
+    ports: List[int] = []
+    for raw_p in list(ai_cdp_ports or []) + ([ai_cdp_port] if ai_cdp_port else []):
+        try:
+            pv = int(raw_p or 0)
+            if pv > 0 and pv not in ports:
+                ports.append(pv)
+        except Exception:
+            continue
+    if not ports:
+        fallback_p = int(get_preferred_online_cdp_port() or 0)
+        if fallback_p > 0:
+            ports.append(fallback_p)
 
-    winners: List[Dict[str, Any]] = []
-    inspected_paths: Set[str] = set()
-    used_sources: List[str] = []
+    work_dir = tmp_dir or Path(str(candidates[0].get("tmp_path") or ".")).parent
     sheet_size = 9
     num_sheets = (len(candidates) + sheet_size - 1) // sheet_size
     has_vision_api_key = bool(
@@ -460,16 +470,12 @@ def curate_candidates_via_vision(
         or str((eff_settings or {}).get("metadata_api_key") or "").strip()
     )
 
-    for s_idx in range(num_sheets):
-        if should_abort and should_abort():
-            break
-        batch = candidates[s_idx * sheet_size : (s_idx + 1) * sheet_size]
-        rem_pick = safe_pick - len(winners)
-        rem_sheets = max(1, num_sheets - s_idx)
-        base_need = (rem_pick + rem_sheets - 1) // rem_sheets
-        need_here = min(len(batch), rem_pick, max(1, base_need + (1 if rem_sheets > 1 else 0)))
-        if rem_pick <= 0 or need_here <= 0:
-            break
+    def _curate_one_sheet(
+        s_idx: int,
+        batch: List[Dict[str, Any]],
+        need_here: int,
+        sheet_port: Optional[int],
+    ) -> Tuple[int, List[Dict[str, Any]], str, bool, List[str]]:
         sheet_path = work_dir / f"contact_sheet_{s_idx + 1}.jpg"
         build_numbered_contact_sheet(
             batch,
@@ -482,16 +488,16 @@ def curate_candidates_via_vision(
 
         raw_reply = ""
         src_used = "mechanical_fallback"
-        if eff_engine == "muse_cdp" and target_port:
+        if eff_engine == "muse_cdp" and sheet_port:
             try:
                 if log_fn:
                     log_fn(
-                        f"Contact-Sheet Curator: asking Muse CDP (:{target_port}) to pick up to {need_here}/{len(batch)} clean ref(s)..."
+                        f"Contact-Sheet Curator: asking Muse CDP (:{sheet_port}) to pick up to {need_here}/{len(batch)} clean ref(s)..."
                     )
                 raw_reply = run_cdp_batch_text_turn_isolated(
                     engine="muse",
                     batch_prompt=prompt,
-                    cdp_port=target_port,
+                    cdp_port=sheet_port,
                     timeout_sec=38.0,
                     reference_path=str(sheet_path),
                     should_abort=should_abort,
@@ -500,7 +506,7 @@ def curate_candidates_via_vision(
                     src_used = "muse_cdp"
             except Exception as exc:
                 if log_fn:
-                    log_fn(f"Muse CDP Contact-Sheet Curator note: {exc}")
+                    log_fn(f"Muse CDP Contact-Sheet Curator note (:{sheet_port}): {exc}")
 
         selected_nums, parsed_ok = parse_curator_selection_result(
             raw_reply,
@@ -530,19 +536,70 @@ def curate_candidates_via_vision(
                 if log_fn:
                     log_fn(f"Vision API Contact-Sheet Curator note: {exc}")
 
+        batch_paths = [str(item.get("tmp_path")) for item in batch]
         if parsed_ok:
-            used_sources.append(src_used)
-            for item in batch:
-                inspected_paths.add(str(item.get("tmp_path")))
-            for num in selected_nums:
-                winners.append(batch[num - 1])
+            picked = [batch[num - 1] for num in selected_nums]
             if log_fn:
                 log_fn(
-                    f"Contact-Sheet {s_idx + 1}/{num_sheets} ({src_used}): approved {len(selected_nums)}/{len(batch)} clean ref(s)."
+                    f"Contact-Sheet {s_idx + 1}/{num_sheets} ({src_used}): approved {len(picked)}/{len(batch)} clean ref(s)."
                 )
-        else:
-            used_sources.append("mechanical_fallback")
-            winners.extend(batch[:need_here])
+            return s_idx, picked, src_used, True, batch_paths
+        return s_idx, batch[:need_here], "mechanical_fallback", False, []
+
+    winners: List[Dict[str, Any]] = []
+    inspected_paths: Set[str] = set()
+    used_sources: List[str] = []
+
+    if eff_engine == "muse_cdp" and len(ports) >= 2 and num_sheets >= 2:
+        if log_fn:
+            ports_lbl = ", ".join(f":{p}" for p in ports)
+            log_fn(
+                f"Contact-Sheet Curator: fanning out {num_sheets} sheet(s) across {len(ports)} Muse CDP ports ({ports_lbl})..."
+            )
+        per_sheet_need = max(1, (safe_pick + num_sheets - 1) // num_sheets + 1)
+        tasks = []
+        for s_idx in range(num_sheets):
+            batch = candidates[s_idx * sheet_size : (s_idx + 1) * sheet_size]
+            need_here = min(len(batch), safe_pick, per_sheet_need)
+            tasks.append((s_idx, batch, need_here, ports[s_idx % len(ports)]))
+        sheet_results: Dict[int, Tuple[int, List[Dict[str, Any]], str, bool, List[str]]] = {}
+        with ThreadPoolExecutor(max_workers=len(ports)) as pool:
+            futs = [
+                pool.submit(_curate_one_sheet, s_idx, batch, need_here, port)
+                for s_idx, batch, need_here, port in tasks
+                if not (should_abort and should_abort())
+            ]
+            for fut in as_completed(futs):
+                res_tuple = fut.result()
+                sheet_results[res_tuple[0]] = res_tuple
+        for s_idx in range(num_sheets):
+            res_tuple = sheet_results.get(s_idx)
+            if not res_tuple:
+                continue
+            _, picked, src_used, parsed_ok, batch_paths = res_tuple
+            used_sources.append(src_used)
+            if parsed_ok:
+                inspected_paths.update(batch_paths)
+            winners.extend(picked)
+    else:
+        target_port = ports[0] if ports else None
+        for s_idx in range(num_sheets):
+            if should_abort and should_abort():
+                break
+            batch = candidates[s_idx * sheet_size : (s_idx + 1) * sheet_size]
+            rem_pick = safe_pick - len(winners)
+            rem_sheets = max(1, num_sheets - s_idx)
+            base_need = (rem_pick + rem_sheets - 1) // rem_sheets
+            need_here = min(len(batch), rem_pick, max(1, base_need + (1 if rem_sheets > 1 else 0)))
+            if rem_pick <= 0 or need_here <= 0:
+                break
+            _, picked, src_used, parsed_ok, batch_paths = _curate_one_sheet(
+                s_idx, batch, need_here, target_port
+            )
+            used_sources.append(src_used)
+            if parsed_ok:
+                inspected_paths.update(batch_paths)
+            winners.extend(picked)
 
     # Only top up from UNINSPECTED candidates when Vision never ran at all; NEVER re-add rejected tiles.
     if len(winners) < safe_pick and not any(s in ("muse_cdp", "vision_api") for s in used_sources):

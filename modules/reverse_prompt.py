@@ -785,6 +785,7 @@ def build_job_reverse_prompts(
     force_extract: bool = False,
     re_mutate_only: bool = False,
     chunk_size: int = 12,
+    cdp_port: Optional[int] = None,
     log_fn: Optional[Callable[[str], None]] = None,
     should_abort: Optional[Callable[[], bool]] = None,
 ) -> Dict[str, Any]:
@@ -801,7 +802,7 @@ def build_job_reverse_prompts(
         default=get_recommended_realism_mode_for_category(category, theme=theme),
     )
     pref_slot = int(job.get("active_cdp_slot") or job.get("preferred_cdp_slot") or 0)
-    target_port = get_preferred_online_cdp_port(preferred_slot=pref_slot)
+    target_port = int(cdp_port or get_preferred_online_cdp_port(preferred_slot=pref_slot) or 0) or None
 
     candidates = [
         g

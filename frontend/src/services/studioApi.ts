@@ -1037,6 +1037,7 @@ export interface StudioSettings {
   tag_mapping_keep_primary?: boolean
   tag_mapping_ai_rerank?: boolean
   cdp_slots?: Array<Pick<CdpSlotStatus, "slot_id" | "port" | "label" | "enabled"> & Partial<CdpSlotStatus>>
+  allow_shared_job_multi_slot?: boolean
   pinterest_cdp_enabled?: boolean
   pinterest_cdp_port?: number
   pinterest_auto_curate_engine?: PinterestAutoCurateEngine

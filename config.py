@@ -1775,6 +1775,7 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "tag_mapping_keep_primary": True,
     "tag_mapping_ai_rerank": True,
     "cdp_slots": [dict(slot) for slot in DEFAULT_CDP_SLOTS],
+    "allow_shared_job_multi_slot": True,
     "pinterest_cdp_enabled": True,
     "pinterest_cdp_port": PINTEREST_CDP_PORT,
     "pinterest_auto_curate_engine": "muse_cdp",

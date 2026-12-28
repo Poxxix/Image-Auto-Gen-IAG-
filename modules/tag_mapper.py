@@ -75,6 +75,8 @@ _MATCH_TYPO_MAP: Dict[str, str] = {
     "millitary": "military",
     "racoon": "raccoon",
     "superlegs": "superleggera",
+    "watercolour": "watercolor",
+    "watercolours": "watercolor",
 }
 
 _PROTECTED_S_WORDS: Set[str] = {
@@ -135,7 +137,12 @@ _DOMAIN_ROOT_TOKENS: Dict[str, Set[str]] = {
         "female", "male", "woman", "women", "man", "men", "guy", "guys", "girl", "boy",
     },
     "car_vehicle": {"car", "cars", "vehicle", "automobile"},
-    "art_drawing": {"art", "painting", "paintings", "drawing", "drawings", "clip"},
+    "art_drawing": {
+        "art", "painting", "paintings", "drawing", "drawings", "clip",
+        "pixel", "vector", "chalk", "crayon", "sketch", "sketches",
+        "sketching", "sketchbook", "watercolor", "aquarelle", "pastel",
+        "ink", "engraving", "digital",
+    },
     "flower": {"flower", "flowers", "floral", "botanical"},
     "nature_landscape": {"nature", "landscape", "scenery", "grass"},
     "animal": {"animal", "animals", "wildlife"},
@@ -173,8 +180,12 @@ _RE_DOM_CAR = re.compile(
     re.IGNORECASE,
 )
 _RE_DOM_ART = re.compile(
-    r"\b(?:paintings?|drawings?|pencils?|watercolor|acrylic|charcoal|oil\s+paint(?:ing)?|"
-    r"oil\s+drawing|oil\s+clip|oil\s+abstract|color\s+chart|canvas)\b",
+    r"\b(?:paintings?|drawings?|pencils?|watercolou?rs?|water\s+paint(?:ing|ings)?|"
+    r"aquarelle|acrylic|charcoal|oil\s+paint(?:ing)?|oil\s+drawing|oil\s+clip|"
+    r"oil\s+abstract|color\s+chart|canvas|pixel\s+art|vector\s+art|"
+    r"chalk(?:\s+pastel)?\s+art|chalk\s+art|crayon\s+(?:box\s+)?(?:clip\s+|melting\s+)?art|"
+    r"sketch(?:es|ing|book)?|pastel\s+(?:oil\s+)?art|soft\s+pastel\s+art|"
+    r"alcohol\s+(?:and\s+)?ink|engraving\s+art|digital\s+art|clip\s+art)\b",
     re.IGNORECASE,
 )
 _RE_DOM_PORTRAIT_MODEL = re.compile(

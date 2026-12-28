@@ -768,14 +768,21 @@ class DatabaseManager:
         allow_auto_cdp: bool = True,
         allow_api_jobs: bool = True,
         pinned_only: bool = False,
+        allow_shared_job: bool = False,
+        active_slot_counts: Optional[Dict[int, int]] = None,
+        exclude_job_ids: Optional[set[int]] = None,
+        max_shared_slots: int = 2,
     ) -> Optional[int]:
         """
         Atomically claims the next unclaimed `status = 'running'` job eligible for `slot_id`.
-        - Enforces 1 Job = 1 Slot across up to 4 concurrent Chrome CDP slots.
-        - Respects `preferred_cdp_slot` (`0 = Auto`, `1..4 = Pinned Slot`).
-        - Prefers jobs pinned explicitly to `slot_id` before auto-queued jobs.
+        - Pass 1 (PA 1 priority): claims an unclaimed job (`active_cdp_slot = 0`), respecting
+          `preferred_cdp_slot` (`0 = Auto`, `1..4 = Pinned Slot`) and `exclude_job_ids`.
+        - Pass 2 (PA 2 shared-job): ONLY when Pass 1 finds no unclaimed job AND
+          `allow_shared_job=True` AND `slot_online=True`, lets this idle slot join an Auto
+          running CDP job that still has `planned` shots waiting.
         """
         sid = int(slot_id)
+        excluded = {int(x) for x in (exclude_job_ids or set())}
         with self._conn() as conn:
             if not conn.in_transaction:
                 conn.execute("BEGIN IMMEDIATE")
@@ -791,6 +798,9 @@ class DatabaseManager:
             ).fetchall()
 
             for row in rows:
+                jid = int(row["id"])
+                if jid in excluded:
+                    continue
                 pref = int(row["preferred_cdp_slot"] or 0)
                 model_str = str(row["model"] or "chrome-cdp/gemini")
                 is_cdp = model_str.startswith("chrome-cdp/")
@@ -807,12 +817,43 @@ class DatabaseManager:
                     if not allow_api_jobs:
                         continue
 
-                jid = int(row["id"])
                 conn.execute(
                     "UPDATE jobs SET active_cdp_slot = ?, updated_at = ? WHERE id = ?",
                     (sid, now_iso(), jid),
                 )
                 return jid
+
+            if allow_shared_job and slot_online and not pinned_only:
+                shared_rows = conn.execute(
+                    """
+                    SELECT id, model, preferred_cdp_slot, active_cdp_slot
+                    FROM jobs
+                    WHERE status = 'running'
+                      AND active_cdp_slot > 0
+                      AND (preferred_cdp_slot IS NULL OR preferred_cdp_slot = 0)
+                    ORDER BY id ASC
+                    """
+                ).fetchall()
+                slot_cap = max(2, int(max_shared_slots or 2))
+                counts_map = active_slot_counts or {}
+                for row in shared_rows:
+                    jid = int(row["id"])
+                    if jid in excluded:
+                        continue
+                    model_str = str(row["model"] or "chrome-cdp/gemini")
+                    if not model_str.startswith("chrome-cdp/"):
+                        continue
+                    cur_slots = int(counts_map.get(jid, 1))
+                    if cur_slots >= slot_cap:
+                        continue
+                    planned_cnt = int(
+                        conn.execute(
+                            "SELECT COUNT(*) FROM generations WHERE job_id = ? AND status = 'planned'",
+                            (jid,),
+                        ).fetchone()[0]
+                    )
+                    if planned_cnt >= 1:
+                        return jid
         return None
 
     def release_job_slot(self, job_id: int, expected_slot: Optional[int] = None) -> None:
@@ -1020,19 +1061,25 @@ class DatabaseManager:
                 (job_id,),
             )
 
-    def claim_next_planned_generation(self, job_id: int) -> Optional[Dict[str, Any]]:
+    def claim_next_planned_generation(
+        self, job_id: int, max_concurrent: int = 1
+    ) -> Optional[Dict[str, Any]]:
         """
         Atomically claims the next `planned` generation for `job_id` using an immediate
-        transaction on the synchronized shared connection.
+        transaction on the synchronized shared connection. Supports multi-slot shared jobs
+        when `max_concurrent > 1`.
         """
+        limit = max(1, int(max_concurrent or 1))
         with self._conn() as conn:
             if not conn.in_transaction:
                 conn.execute("BEGIN IMMEDIATE")
-            active = conn.execute(
-                "SELECT id FROM generations WHERE job_id = ? AND status = 'generating' LIMIT 1",
-                (job_id,),
-            ).fetchone()
-            if active:
+            active_cnt = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM generations WHERE job_id = ? AND status = 'generating'",
+                    (job_id,),
+                ).fetchone()[0]
+            )
+            if active_cnt >= limit:
                 return None
 
             row = conn.execute(
