@@ -1,6 +1,7 @@
 import * as React from "react"
 import { StudioLayout } from "@/components/layout/StudioLayout"
 import { CreateScreen } from "@/components/studio/CreateScreen"
+import { YoloBatchScreen } from "@/components/studio/YoloBatchScreen"
 import { PlanScreen } from "@/components/studio/PlanScreen"
 import { RunScreen } from "@/components/studio/RunScreen"
 import { GalleryScreen } from "@/components/studio/GalleryScreen"
@@ -1152,6 +1153,38 @@ export function App() {
           onSaveReferenceProfiles={handleSaveReferenceProfiles}
           onSaveEditedJob={handleSaveEditedJob}
           onCancelEditingJob={() => setEditingJobId(null)}
+        />
+      )}
+
+      {activeTab === "yolo" && (
+        <YoloBatchScreen
+          providers={status?.providers || []}
+          picassyCategories={status?.picassy_categories || []}
+          cdpSlots={status?.cdp_slots || []}
+          pinterestCdp={status?.pinterest_cdp || null}
+          jobs={jobs}
+          onQueueCompleted={async (res) => {
+            await refreshAll()
+            const tone = res.created_count > 0 ? "emerald" : "amber"
+            const skipNote =
+              res.skipped_existing.length > 0
+                ? ` (bỏ qua ${res.skipped_existing.length} tag đã có)`
+                : ""
+            setNotice({
+              tone,
+              message: `YOLO Batch: đã tạo ${res.created_count} job${skipNote}.`,
+            })
+            if (res.created_job_ids.length > 0) {
+              const firstId = res.created_job_ids[0]
+              setActiveJobId(firstId)
+              localStorage.setItem(ACTIVE_JOB_STORAGE_KEY, String(firstId))
+              setActiveTab("run")
+            }
+          }}
+          onQueueStateChanged={async (msg, tone = "neutral") => {
+            await refreshAll()
+            setNotice({ tone, message: msg })
+          }}
         />
       )}
 

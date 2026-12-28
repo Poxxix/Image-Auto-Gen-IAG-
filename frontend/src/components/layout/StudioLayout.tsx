@@ -1,6 +1,7 @@
 import * as React from "react"
 import {
   Sparkle,
+  Lightning,
   ListChecks,
   Play,
   Images,
@@ -88,6 +89,13 @@ export function StudioLayout({
       step: "1",
       label: "Create",
       icon: <Sparkle size={15} />,
+    },
+    {
+      id: "yolo",
+      step: "Y",
+      label: "YOLO Batch",
+      badge: runningCount > 1 ? runningCount : undefined,
+      icon: <Lightning size={15} />,
     },
     {
       id: "plan",

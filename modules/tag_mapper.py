@@ -475,6 +475,8 @@ def detect_job_tag_domain(job: Dict[str, Any]) -> str:
         return "nail"
     if cat_low == "tattoos":
         return "tattoo"
+    if cat_low == "models":
+        return "portrait_model"
     if cat_low == "fashions":
         pt_low_check = pt_theme.lower()
         if _RE_DOM_PORTRAIT_MODEL.search(pt_low_check) and not _RE_DOM_ART.search(pt_low_check):

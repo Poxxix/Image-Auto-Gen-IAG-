@@ -96,6 +96,7 @@ DEFAULT_PICASSY_CATEGORIES: List[str] = [
     "Anime",
     "Art",
     "Fashions",
+    "Models",
     "Nail",
     "Photography Topics",
     "Posters & Visuals",

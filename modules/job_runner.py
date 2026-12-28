@@ -116,7 +116,7 @@ class JobRunner:
         Recovers jobs & generations that were mid-flight when the server last exited,
         preserving all completed images and metadata on disk and clearing stale slot claims.
         """
-        jobs = db.list_jobs(limit=100)
+        jobs = db.list_jobs(limit=500)
         for job in jobs:
             job_id = job["id"]
             changed = False
@@ -258,6 +258,85 @@ class JobRunner:
 
     def resume_job(self, job_id: int) -> Optional[Dict[str, Any]]:
         return self.enqueue_job(job_id)
+
+    def pause_all_running_jobs(
+        self,
+        reason: str = "Paused all queued jobs by operator.",
+        *,
+        only_full_auto_pending_refs: bool = False,
+        exclude_job_id: Optional[int] = None,
+    ) -> List[int]:
+        paused_ids: List[int] = []
+        jobs = db.list_jobs(limit=500, include_generations=False)
+        for j in jobs:
+            jid = int(j["id"])
+            if exclude_job_id is not None and jid == int(exclude_job_id):
+                continue
+            if str(j.get("status") or "") != "running":
+                continue
+            if only_full_auto_pending_refs:
+                if str(j.get("reference_mode") or "") != "ref_to_prompt":
+                    continue
+                if list(j.get("reference_ids") or []):
+                    continue
+                rev_cfg = normalize_reverse_prompt_config(j.get("reverse_prompt_config"))
+                if not bool(rev_cfg.get("auto_discover_refs")):
+                    continue
+            with self._lock:
+                self._paused_jobs.add(jid)
+            db.update_job(
+                jid,
+                status="paused",
+                active_cdp_slot=0,
+                current_step=reason,
+            )
+            paused_ids.append(jid)
+        if paused_ids:
+            db.log_activity(
+                f"Paused {len(paused_ids)} queued job(s): {reason}",
+                level="WARN",
+                stage="RUNNER",
+            )
+        return paused_ids
+
+    def resume_all_paused_jobs(
+        self,
+        *,
+        job_ids: Optional[List[int]] = None,
+    ) -> List[int]:
+        resumed_ids: List[int] = []
+        target_set = {int(x) for x in job_ids} if job_ids else None
+        jobs = db.list_jobs(limit=500, include_generations=False)
+        for j in reversed(jobs):
+            jid = int(j["id"])
+            if target_set is not None and jid not in target_set:
+                continue
+            if str(j.get("status") or "") not in ("paused", "planned"):
+                continue
+            counts = j.get("counts") or {}
+            if int(counts.get("planned") or 0) <= 0 and str(j.get("run_mode") or "") != "continuous":
+                continue
+            with self._lock:
+                self._paused_jobs.discard(jid)
+                self._cancelled_jobs.discard(jid)
+                stale = [k for k in self._job_slot_backoff if k[0] == jid]
+                for k in stale:
+                    self._job_slot_backoff.pop(k, None)
+            pref_slot = int(j.get("preferred_cdp_slot") or 0)
+            step_msg = (
+                f"Queued for Chrome Slot #{pref_slot}..."
+                if pref_slot > 0
+                else "Queued for next available Chrome Slot..."
+            )
+            db.update_job(jid, status="running", error="", current_step=step_msg)
+            resumed_ids.append(jid)
+        if resumed_ids:
+            db.log_activity(
+                f"Resumed {len(resumed_ids)} job(s) into queue.",
+                stage="RUNNER",
+            )
+            self.wake_workers()
+        return resumed_ids
 
     def cancel_job(self, job_id: int) -> Optional[Dict[str, Any]]:
         with self._lock:
@@ -1566,6 +1645,12 @@ class JobRunner:
                     current_step=f"Paused before drawing: {err_msg}",
                 )
                 db.log_activity(err_msg, level="WARN", stage="PINTEREST", job_id=job_id)
+                if res.get("auth_required"):
+                    self.pause_all_running_jobs(
+                        reason="Paused: Pinterest Chrome (:9226) requires login/CAPTCHA check — sign in and click Resume All.",
+                        only_full_auto_pending_refs=True,
+                        exclude_job_id=job_id,
+                    )
                 return None
 
             new_ref_ids = [int(r["id"]) for r in refs if r.get("id")]

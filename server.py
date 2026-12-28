@@ -727,7 +727,7 @@ def api_bulk_delete_references(req: BulkDeleteReferencesRequest) -> Dict[str, An
 # =============================================================================
 @app.get("/api/jobs")
 def api_list_jobs(
-    limit: int = Query(default=50, ge=1, le=200),
+    limit: int = Query(default=200, ge=1, le=500),
     include_generations: bool = Query(default=True),
 ) -> Dict[str, Any]:
     jobs = db.list_jobs(limit=limit, include_generations=include_generations)
@@ -753,8 +753,35 @@ def api_sync_all_jobs_prompt_csv(req: SyncPromptCsvRequest) -> Dict[str, Any]:
     return {"ok": True, **stats}
 
 
-@app.post("/api/jobs")
-def api_create_job(req: CreateJobRequest) -> Dict[str, Any]:
+class BulkQueueJobsRequest(BaseModel):
+    tags: List[str] = Field(default_factory=list)
+    category: str = "Models"
+    target_count: int = Field(default=40, ge=1, le=500)
+    model: str = "chrome-cdp/muse"
+    aspect_ratio: str = "9:16"
+    aspect_ratio_weights: Optional[Dict[str, Any]] = None
+    export_image_format: str = "jpg"
+    auto_map_tags: bool = False
+    metadata_language: str = "English"
+    metadata_export_mode: str = "csv"
+    include_prompt_csv: Optional[bool] = None
+    realism_mode: Optional[str] = "real_world"
+    preferred_cdp_slot: int = Field(default=0, ge=0, le=MAX_CDP_SLOTS)
+    reverse_prompt_config: Optional[Dict[str, Any]] = None
+    skip_existing: bool = True
+    max_jobs: int = Field(default=0, ge=0)
+    auto_start: bool = True
+
+
+class ResumeAllJobsRequest(BaseModel):
+    job_ids: Optional[List[int]] = None
+
+
+def _create_single_job_from_request(
+    req: CreateJobRequest,
+    *,
+    auto_register_category: bool = False,
+) -> Dict[str, Any]:
     if not req.theme or not req.theme.strip():
         raise HTTPException(status_code=400, detail="Theme is required.")
 
@@ -813,10 +840,15 @@ def api_create_job(req: CreateJobRequest) -> Dict[str, Any]:
     if clean_category:
         matched_cat = next((c for c in allowed_cats if c.lower() == clean_category.lower()), None)
         if not matched_cat:
-            raise HTTPException(
-                status_code=400,
-                detail=f"Category '{clean_category}' is not in configured Picassy categories: {', '.join(allowed_cats)}.",
-            )
+            if auto_register_category:
+                updated_cats = normalize_picassy_categories(allowed_cats + [clean_category])
+                db.update_settings({"picassy_categories": updated_cats})
+                matched_cat = clean_category
+            else:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Category '{clean_category}' is not in configured Picassy categories: {', '.join(allowed_cats)}.",
+                )
         clean_category = matched_cat
 
     try:
@@ -1012,7 +1044,187 @@ def api_create_job(req: CreateJobRequest) -> Dict[str, Any]:
     else:
         job = db.get_job(job["id"])  # type: ignore
 
-    return {"job": job}
+    return job
+
+
+@app.post("/api/jobs")
+def api_create_job(req: CreateJobRequest) -> Dict[str, Any]:
+    return {"job": _create_single_job_from_request(req, auto_register_category=False)}
+
+
+def _parse_tag_csv_bytes(raw_bytes: bytes) -> List[Dict[str, Any]]:
+    import csv as _csv
+    from io import StringIO as _StringIO
+
+    if not raw_bytes:
+        return []
+    try:
+        raw_text = raw_bytes.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        raw_text = raw_bytes.decode("latin-1", errors="replace")
+
+    rows = [r for r in _csv.reader(_StringIO(raw_text)) if any(str(c or "").strip() for c in r)]
+    if not rows:
+        return []
+    max_cols = max(len(r) for r in rows)
+    columns: List[Dict[str, Any]] = []
+    if max_cols == 1:
+        # Single-column CSV or plain newline list
+        first_cell = str(rows[0][0] or "").strip()
+        is_header = first_cell.lower() in (
+            "tag", "tags", "tag_name", "name", "keyword", "keywords", "people", "topic", "theme",
+        ) or (len(rows) > 1 and first_cell.islower() and " " not in first_cell)
+        col_name = first_cell if is_header else "tags"
+        data_rows = rows[1:] if is_header else rows
+        seen: set[str] = set()
+        vals: List[str] = []
+        for r in data_rows:
+            v = " ".join(str(r[0] or "").split()).strip()
+            if v and v.lower() not in seen:
+                seen.add(v.lower())
+                vals.append(v)
+        if vals:
+            columns.append({"name": col_name, "tags": vals})
+    else:
+        headers = [str(rows[0][i] if i < len(rows[0]) else f"col_{i+1}").strip() or f"col_{i+1}" for i in range(max_cols)]
+        for col_i in range(max_cols):
+            seen = set()
+            vals = []
+            for r in rows[1:]:
+                if col_i >= len(r):
+                    continue
+                v = " ".join(str(r[col_i] or "").split()).strip()
+                if v and v.lower() not in seen:
+                    seen.add(v.lower())
+                    vals.append(v)
+            if vals:
+                columns.append({"name": headers[col_i], "tags": vals})
+    return columns
+
+
+def _get_existing_job_tag_keys() -> set[str]:
+    existing: set[str] = set()
+    for j in db.list_jobs(limit=1000, include_generations=False):
+        if str(j.get("status") or "") not in ("completed", "completed_with_errors", "running", "paused"):
+            continue
+        t = str(j.get("theme") or "").strip().lower()
+        pt = str(j.get("primary_tag") or "").strip().lower()
+        if t:
+            existing.add(t)
+        if pt:
+            existing.add(pt)
+    return existing
+
+
+@app.post("/api/jobs/parse-tag-csv")
+async def api_parse_tag_csv(file: UploadFile = File(...)) -> Dict[str, Any]:
+    raw_bytes = await file.read()
+    columns = _parse_tag_csv_bytes(raw_bytes)
+    existing_keys = sorted(_get_existing_job_tag_keys())
+    return {
+        "filename": str(file.filename or "tags.csv"),
+        "columns": columns,
+        "existing_tags_lower": existing_keys,
+    }
+
+
+@app.post("/api/jobs/bulk-queue")
+def api_bulk_queue_jobs(req: BulkQueueJobsRequest) -> Dict[str, Any]:
+    if not req.tags:
+        raise HTTPException(status_code=400, detail="Provide at least one tag to queue.")
+    if req.model not in PROVIDER_MODELS:
+        raise HTTPException(status_code=400, detail=f"Unknown model provider: {req.model}")
+
+    deduped_tags: List[str] = []
+    seen_low: set[str] = set()
+    for raw_t in req.tags:
+        clean_t = " ".join(str(raw_t or "").split()).strip()
+        if clean_t and clean_t.lower() not in seen_low:
+            seen_low.add(clean_t.lower())
+            deduped_tags.append(clean_t)
+
+    existing_keys = _get_existing_job_tag_keys() if req.skip_existing else set()
+    skipped_existing: List[str] = []
+    to_create: List[str] = []
+    for t in deduped_tags:
+        if req.skip_existing and t.lower() in existing_keys:
+            skipped_existing.append(t)
+            continue
+        to_create.append(t)
+    if req.max_jobs > 0:
+        to_create = to_create[: req.max_jobs]
+    if not to_create:
+        return {
+            "created_count": 0,
+            "skipped_existing": skipped_existing,
+            "created_job_ids": [],
+            "jobs": [],
+        }
+
+    base_rev = dict(DEFAULT_REVERSE_PROMPT_CONFIG)
+    base_rev["auto_discover_refs"] = True
+    base_rev["auto_discover_limit"] = 0
+    base_rev["unique_ref_per_shot"] = True
+    base_rev["auto_discover_curate"] = True
+    if isinstance(req.reverse_prompt_config, dict):
+        for k, v in req.reverse_prompt_config.items():
+            if v is not None:
+                base_rev[k] = v
+    norm_rev = normalize_reverse_prompt_config(base_rev)
+    norm_rev["auto_discover_refs"] = True
+    norm_rev["auto_discover_query"] = ""
+
+    created_ids: List[int] = []
+    created_summaries: List[Dict[str, Any]] = []
+    for tag in to_create:
+        job_req = CreateJobRequest(
+            theme=tag,
+            primary_tag=tag,
+            category=req.category.strip() or "Models",
+            reference_mode="ref_to_prompt",
+            cycle_references=False,
+            target_count=req.target_count,
+            model=req.model,
+            aspect_ratio=req.aspect_ratio or "9:16",
+            aspect_ratio_weights=req.aspect_ratio_weights,
+            export_image_format=req.export_image_format or "jpg",
+            metadata_language=req.metadata_language or "English",
+            metadata_export_mode=req.metadata_export_mode or "csv",
+            include_prompt_csv=req.include_prompt_csv,
+            auto_map_tags=bool(req.auto_map_tags),
+            realism_mode=req.realism_mode or "real_world",
+            preferred_cdp_slot=req.preferred_cdp_slot,
+            reverse_prompt_config=norm_rev,
+            auto_start=req.auto_start,
+        )
+        created_job = _create_single_job_from_request(job_req, auto_register_category=True)
+        created_ids.append(int(created_job["id"]))
+        if len(created_summaries) < 30:
+            compact = {k: v for k, v in created_job.items() if k != "generations"}
+            created_summaries.append(compact)
+
+    db.log_activity(
+        f"YOLO Batch queued {len(created_ids)} job(s) ({req.target_count} shots/tag, cat='{req.category}', fmt={req.export_image_format}, 1-tag={'ON' if not req.auto_map_tags else 'OFF'}, skipped={len(skipped_existing)}).",
+        stage="PLANNER",
+    )
+    return {
+        "created_count": len(created_ids),
+        "skipped_existing": skipped_existing,
+        "created_job_ids": created_ids,
+        "jobs": created_summaries,
+    }
+
+
+@app.post("/api/jobs/pause-all")
+def api_pause_all_jobs() -> Dict[str, Any]:
+    paused = runner.pause_all_running_jobs()
+    return {"paused_count": len(paused), "paused_job_ids": paused}
+
+
+@app.post("/api/jobs/resume-all")
+def api_resume_all_jobs(req: Optional[ResumeAllJobsRequest] = None) -> Dict[str, Any]:
+    resumed = runner.resume_all_paused_jobs(job_ids=(req.job_ids if req else None))
+    return {"resumed_count": len(resumed), "resumed_job_ids": resumed}
 
 
 @app.patch("/api/jobs/{job_id}")

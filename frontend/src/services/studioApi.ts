@@ -1,4 +1,4 @@
-export type StudioTab = "create" | "plan" | "run" | "gallery" | "settings"
+export type StudioTab = "create" | "yolo" | "plan" | "run" | "gallery" | "settings"
 
 export type ReferenceMode = "prompt_only" | "local_upload" | "pinterest" | "ref_to_prompt"
 export type ReverseMutationLevel = "lock" | "shift" | "wild"
@@ -1262,6 +1262,88 @@ export async function createJob(payload: CreateJobPayload): Promise<ImageSetJob>
     body: JSON.stringify(payload),
   })
   return data.job
+}
+
+export interface ParsedTagCsvColumn {
+  name: string
+  tags: string[]
+}
+
+export interface ParseTagCsvResponse {
+  filename: string
+  columns: ParsedTagCsvColumn[]
+  existing_tags_lower: string[]
+}
+
+export interface BulkQueueJobsPayload {
+  tags: string[]
+  category: string
+  target_count: number
+  model: string
+  aspect_ratio: string
+  aspect_ratio_weights?: Record<string, number> | null
+  export_image_format: ExportImageFormat
+  auto_map_tags: boolean
+  metadata_language?: string
+  metadata_export_mode?: MetadataExportMode
+  include_prompt_csv?: boolean | null
+  realism_mode?: RealismMode
+  preferred_cdp_slot?: number
+  reverse_prompt_config?: Partial<ReversePromptConfig>
+  skip_existing: boolean
+  max_jobs?: number
+  auto_start: boolean
+}
+
+export interface BulkQueueJobsResponse {
+  created_count: number
+  skipped_existing: string[]
+  created_job_ids: number[]
+  jobs: ImageSetJob[]
+}
+
+export async function parseYoloTagCsv(file: File): Promise<ParseTagCsvResponse> {
+  const form = new FormData()
+  form.append("file", file)
+  const res = await fetch("/api/jobs/parse-tag-csv", {
+    method: "POST",
+    body: form,
+  })
+  if (!res.ok) {
+    let detail = `CSV parse failed (${res.status})`
+    try {
+      const err = await res.json()
+      if (err?.detail) detail = String(err.detail)
+    } catch {
+      // ignore
+    }
+    throw new Error(detail)
+  }
+  return res.json()
+}
+
+export async function bulkQueueYoloJobs(
+  payload: BulkQueueJobsPayload
+): Promise<BulkQueueJobsResponse> {
+  return apiJson<BulkQueueJobsResponse>("/api/jobs/bulk-queue", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  })
+}
+
+export async function pauseAllJobs(): Promise<{ paused_count: number; paused_job_ids: number[] }> {
+  return apiJson<{ paused_count: number; paused_job_ids: number[] }>("/api/jobs/pause-all", {
+    method: "POST",
+  })
+}
+
+export async function resumeAllJobs(
+  jobIds?: number[]
+): Promise<{ resumed_count: number; resumed_job_ids: number[] }> {
+  return apiJson<{ resumed_count: number; resumed_job_ids: number[] }>("/api/jobs/resume-all", {
+    method: "POST",
+    body: JSON.stringify(jobIds ? { job_ids: jobIds } : {}),
+  })
 }
 
 export async function updateJob(
