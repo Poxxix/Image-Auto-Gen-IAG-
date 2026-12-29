@@ -1163,6 +1163,7 @@ export function App() {
           cdpSlots={status?.cdp_slots || []}
           pinterestCdp={status?.pinterest_cdp || null}
           jobs={jobs}
+          onSelectJob={(job, tab) => selectJobAndRemember(job, tab)}
           onQueueCompleted={async (res) => {
             await refreshAll()
             const tone = res.created_count > 0 ? "emerald" : "amber"

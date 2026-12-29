@@ -487,6 +487,7 @@ def curate_candidates_via_vision(
         prompt = _build_curator_prompt(theme, category, len(batch), need_here)
 
         raw_reply = ""
+        muse_exc_msg = ""
         src_used = "mechanical_fallback"
         if eff_engine == "muse_cdp" and sheet_port:
             try:
@@ -505,6 +506,7 @@ def curate_candidates_via_vision(
                 if raw_reply:
                     src_used = "muse_cdp"
             except Exception as exc:
+                muse_exc_msg = str(exc)
                 if log_fn:
                     log_fn(f"Muse CDP Contact-Sheet Curator note (:{sheet_port}): {exc}")
 
@@ -544,6 +546,13 @@ def curate_candidates_via_vision(
                     f"Contact-Sheet {s_idx + 1}/{num_sheets} ({src_used}): approved {len(picked)}/{len(batch)} clean ref(s)."
                 )
             return s_idx, picked, src_used, True, batch_paths
+        if eff_engine == "muse_cdp" and sheet_port:
+            if log_fn:
+                reason = muse_exc_msg or "empty/unparseable reply"
+                log_fn(
+                    f"Contact-Sheet {s_idx + 1}/{num_sheets}: Muse unavailable ({reason}) — skipped sheet instead of importing uncurated pins."
+                )
+            return s_idx, [], "muse_cdp_error", False, []
         return s_idx, batch[:need_here], "mechanical_fallback", False, []
 
     winners: List[Dict[str, Any]] = []
@@ -598,8 +607,8 @@ def curate_candidates_via_vision(
                 inspected_paths.update(batch_paths)
             winners.extend(picked)
 
-    # Only top up from UNINSPECTED candidates when Vision never ran at all; NEVER re-add rejected tiles.
-    if len(winners) < safe_pick and not any(s in ("muse_cdp", "vision_api") for s in used_sources):
+    # Only top up from UNINSPECTED candidates when Vision never ran at all; NEVER re-add rejected or errored sheets.
+    if len(winners) < safe_pick and not any(s in ("muse_cdp", "vision_api", "muse_cdp_error") for s in used_sources):
         chosen_paths = {str(w.get("tmp_path")) for w in winners}
         for c in candidates:
             if len(winners) >= safe_pick:

@@ -73,6 +73,7 @@ class JobRunner:
         self._sim_failures: Dict[int, int] = {}
         self._slot_tool_fail_streak: Dict[int, int] = {}
         self._slot_page_fail_streak: Dict[int, int] = {}
+        self._slot_turn0_fail_streak: Dict[int, int] = {}
         self._gen_tool_fail_counts: Dict[int, int] = {}
         self._gen_fail_counts: Dict[int, int] = {}
         self._slot_turns_since_recycle: Dict[int, int] = {}
@@ -303,6 +304,8 @@ class JobRunner:
         self,
         *,
         job_ids: Optional[List[int]] = None,
+        only_yolo_auto: bool = False,
+        only_paused: bool = True,
     ) -> List[int]:
         resumed_ids: List[int] = []
         target_set = {int(x) for x in job_ids} if job_ids else None
@@ -311,7 +314,19 @@ class JobRunner:
             jid = int(j["id"])
             if target_set is not None and jid not in target_set:
                 continue
-            if str(j.get("status") or "") not in ("paused", "planned"):
+            j_status = str(j.get("status") or "")
+            if target_set is None:
+                if only_paused and j_status != "paused":
+                    continue
+                if not only_paused and j_status not in ("paused", "planned"):
+                    continue
+                if only_yolo_auto:
+                    if str(j.get("reference_mode") or "") != "ref_to_prompt":
+                        continue
+                    rev_cfg = normalize_reverse_prompt_config(j.get("reverse_prompt_config"))
+                    if not bool(rev_cfg.get("auto_discover_refs")):
+                        continue
+            elif j_status not in ("paused", "planned"):
                 continue
             counts = j.get("counts") or {}
             if int(counts.get("planned") or 0) <= 0 and str(j.get("run_mode") or "") != "continuous":
@@ -787,7 +802,7 @@ class JobRunner:
             tok in low
             for tok in (
                 "aborted",
-                "skipped",
+                "skipped by operator",
                 "not configured",
                 "policy",
                 "safety",
@@ -873,7 +888,7 @@ class JobRunner:
                             "log in",
                             "not configured",
                             "aborted",
-                            "skipped",
+                            "skipped by operator",
                             "policy",
                             "safety",
                             "refusal",
@@ -1031,20 +1046,58 @@ class JobRunner:
                         )
                         or gen
                     )
+                    with self._lock:
+                        self._slot_turn0_fail_streak[slot_id] = 0
                     cache_note = " (cached DNA)" if rev_res.get("used_cache") else ""
                     _log(
                         f"Turn-0 Ref #{ref_obj.get('id')} -> Vibe-First prompt ready via {cur_axes_rt['reverse_prompt_source']}{cache_note} ({active_ratio})."
                     )
                 else:
+                    has_peer = bool(self._other_active_slots_on_job(job_id, slot_id))
                     with self._lock:
-                        self._gen_fail_counts[gen_id] = self._gen_fail_counts.get(gen_id, 0) + 1
+                        t0_streak = self._slot_turn0_fail_streak.get(slot_id, 0) + 1
+                        self._slot_turn0_fail_streak[slot_id] = t0_streak
+                        if t0_streak >= 4:
+                            self._slot_turn0_fail_streak[slot_id] = 0
+                            self._slot_recycle_next[slot_id] = True
+                            if has_peer:
+                                self._job_slot_backoff[(job_id, slot_id)] = time.time() + 180.0
+                            else:
+                                self._paused_jobs.add(job_id)
+                        else:
+                            self._gen_fail_counts[gen_id] = self._gen_fail_counts.get(gen_id, 0) + 1
+                    if t0_streak >= 4:
+                        if has_peer:
+                            detach_msg = (
+                                f"[Slot #{slot_id}] Hit 4 consecutive Turn-0 analysis failures on shared Job #{job_id} — "
+                                f"detaching Slot #{slot_id} while peer slot continues!"
+                            )
+                            db.update_generation(gen_id, status="planned", error="")
+                            db.log_activity(detach_msg, level="WARN", stage="GENERATE", job_id=job_id, generation_id=gen_id)
+                            sync_job_manifest(job_id, rewrite_all_sidecars=False)
+                            return False
+                        pause_msg = (
+                            "Auto-paused after 4 consecutive Turn-0 analysis failures "
+                            "(check network / Muse tab) — click Resume to continue."
+                        )
+                        db.update_generation(gen_id, status="planned", error="")
+                        db.update_job(
+                            job_id,
+                            status="paused",
+                            active_cdp_slot=0,
+                            error=pause_msg,
+                            current_step=pause_msg,
+                        )
+                        db.log_activity(pause_msg, level="WARN", stage="GENERATE", job_id=job_id, generation_id=gen_id)
+                        sync_job_manifest(job_id, rewrite_all_sidecars=False)
+                        return False
                     err_msg = (
                         f"Turn-0 reverse-prompt analysis failed on Ref #{ref_obj.get('id')} — "
-                        "queued for automatic retry (skipped drawing unanalyzed placeholder)."
+                        "queued for end-of-set auto-recovery."
                     )
                     db.update_generation(gen_id, status="failed", error=err_msg)
                     db.log_activity(
-                        f"[Slot #{slot_id}] {err_msg}",
+                        f"[Slot #{slot_id}] {err_msg} (streak {t0_streak}/4)",
                         level="WARN",
                         stage="GENERATE",
                         job_id=job_id,

@@ -14,7 +14,10 @@ import {
   bulkQueueYoloJobs,
   parseYoloTagCsv,
   pauseAllJobs,
+  pauseJob,
   resumeAllJobs,
+  resumeJob,
+  retryFailedTurns,
   type BulkQueueJobsResponse,
   type CdpSlotStatus,
   type ExportImageFormat,
@@ -22,8 +25,16 @@ import {
   type ParsedTagCsvColumn,
   type PinterestCdpStatus,
   type ProviderModel,
+  type StudioTab,
 } from "@/services/studioApi"
 import { cn } from "@/lib/utils"
+
+function isYoloAutoJob(j: ImageSetJob): boolean {
+  return (
+    j.reference_mode === "ref_to_prompt" &&
+    Boolean(j.reverse_prompt_config?.auto_discover_refs)
+  )
+}
 
 export interface YoloBatchScreenProps {
   providers: ProviderModel[]
@@ -31,6 +42,7 @@ export interface YoloBatchScreenProps {
   cdpSlots: CdpSlotStatus[]
   pinterestCdp: PinterestCdpStatus | null
   jobs: ImageSetJob[]
+  onSelectJob?: (job: ImageSetJob, tab?: StudioTab) => void
   onQueueCompleted: (res: BulkQueueJobsResponse) => Promise<void>
   onQueueStateChanged: (
     message: string,
@@ -83,6 +95,7 @@ export function YoloBatchScreen({
   cdpSlots,
   pinterestCdp,
   jobs,
+  onSelectJob,
   onQueueCompleted,
   onQueueStateChanged,
 }: YoloBatchScreenProps) {
@@ -120,21 +133,37 @@ export function YoloBatchScreen({
   const [queueBusy, setQueueBusy] = React.useState(false)
   const [localError, setLocalError] = React.useState<string | null>(null)
 
-  const existingKeys = React.useMemo(() => {
-    const out = new Set<string>(existingServerKeys)
+  const [rowBusyId, setRowBusyId] = React.useState<number | null>(null)
+
+  const tagJobMap = React.useMemo(() => {
+    const m = new Map<string, ImageSetJob>()
     for (const j of jobs) {
       if (
-        j.status === "completed" ||
-        j.status === "completed_with_errors" ||
-        j.status === "running" ||
-        j.status === "paused"
+        j.status !== "completed" &&
+        j.status !== "completed_with_errors" &&
+        j.status !== "running" &&
+        j.status !== "paused"
       ) {
-        if (j.theme) out.add(j.theme.trim().toLowerCase())
-        if (j.primary_tag) out.add(j.primary_tag.trim().toLowerCase())
+        continue
+      }
+      const keys = [
+        j.theme?.trim().toLowerCase(),
+        j.primary_tag?.trim().toLowerCase(),
+      ].filter(Boolean) as string[]
+      for (const k of keys) {
+        const prev = m.get(k)
+        // Prefer running/paused status or newer job
+        if (!prev || j.id > prev.id) m.set(k, j)
       }
     }
+    return m
+  }, [jobs])
+
+  const existingKeys = React.useMemo(() => {
+    const out = new Set<string>(existingServerKeys)
+    for (const k of tagJobMap.keys()) out.add(k)
     return out
-  }, [existingServerKeys, jobs])
+  }, [existingServerKeys, tagJobMap])
 
   const allCategoryOptions = React.useMemo(() => {
     const out: string[] = []
@@ -187,8 +216,17 @@ export function YoloBatchScreen({
     return maxJobs > 0 ? ordered.slice(0, maxJobs) : ordered
   }, [activeTags, selectedTags, maxJobs])
 
+  const yoloQueueJobs = React.useMemo(
+    () =>
+      jobs
+        .filter((j) => isYoloAutoJob(j) && (j.status === "running" || j.status === "paused"))
+        .sort((a, b) => a.id - b.id),
+    [jobs]
+  )
+  const yoloRunningCount = yoloQueueJobs.filter((j) => j.status === "running").length
+  const yoloPausedJobs = yoloQueueJobs.filter((j) => j.status === "paused")
+  const yoloPausedCount = yoloPausedJobs.length
   const runningCount = jobs.filter((j) => j.status === "running").length
-  const pausedCount = jobs.filter((j) => j.status === "paused").length
   const onlineMuseSlots = cdpSlots.filter((s) => s.enabled && s.connected)
   const effectiveSlots = Math.max(1, onlineMuseSlots.length)
   const totalShots = selectedList.length * Math.max(1, targetCount)
@@ -316,18 +354,44 @@ export function YoloBatchScreen({
     }
   }
 
-  const handleResumeAll = async () => {
+  const handleResumeYolo = async () => {
+    if (yoloPausedJobs.length === 0) return
     setQueueBusy(true)
     try {
-      const res = await resumeAllJobs()
+      const targetIds = yoloPausedJobs.map((j) => j.id)
+      const res = await resumeAllJobs({ jobIds: targetIds, onlyYoloAuto: true })
       await onQueueStateChanged(
-        `Đã đưa ${res.resumed_count} job trở lại hàng đợi.`,
+        `Đã đưa ${res.resumed_count} job YOLO trở lại hàng đợi (không động đến job cũ khác).`,
         "emerald"
       )
     } catch (err) {
-      setLocalError(err instanceof Error ? err.message : "Resume All thất bại.")
+      setLocalError(err instanceof Error ? err.message : "Resume YOLO Queue thất bại.")
     } finally {
       setQueueBusy(false)
+    }
+  }
+
+  const handleRowAction = async (
+    jobId: number,
+    action: "pause" | "resume" | "retry"
+  ) => {
+    setRowBusyId(jobId)
+    setLocalError(null)
+    try {
+      if (action === "pause") {
+        await pauseJob(jobId)
+        await onQueueStateChanged(`Đã tạm dừng Job #${jobId}.`, "amber")
+      } else if (action === "resume") {
+        await resumeJob(jobId)
+        await onQueueStateChanged(`Đã chạy tiếp Job #${jobId}.`, "emerald")
+      } else {
+        await retryFailedTurns(jobId)
+        await onQueueStateChanged(`Đã xếp lại các shot lỗi của Job #${jobId}.`, "sky")
+      }
+    } catch (err) {
+      setLocalError(err instanceof Error ? err.message : "Không thể cập nhật job.")
+    } finally {
+      setRowBusyId(null)
     }
   }
 
@@ -361,8 +425,8 @@ export function YoloBatchScreen({
             tone={pinterestCdp?.connected ? "emerald" : "neutral"}
             label={pinterestCdp?.connected ? "Pin :9226 Online" : "Pin :9226 Standby"}
           />
-          <StudioBadge tone="sky" label={`Running: ${runningCount}`} />
-          <StudioBadge tone="neutral" label={`Paused: ${pausedCount}`} />
+          <StudioBadge tone="sky" label={`YOLO Running: ${yoloRunningCount}`} />
+          <StudioBadge tone="neutral" label={`YOLO Paused: ${yoloPausedCount}`} />
           <StudioButton
             variant="secondary"
             loading={queueBusy}
@@ -376,12 +440,12 @@ export function YoloBatchScreen({
           <StudioButton
             variant="secondary"
             loading={queueBusy}
-            disabled={pausedCount === 0}
-            onClick={handleResumeAll}
+            disabled={yoloPausedCount === 0}
+            onClick={handleResumeYolo}
             icon={<Play size={13} />}
             className="h-8 px-2.5 text-xs"
           >
-            Resume All
+            Resume YOLO ({yoloPausedCount})
           </StudioButton>
         </div>
       </div>
@@ -550,8 +614,24 @@ export function YoloBatchScreen({
               </div>
             ) : (
               filteredTags.map((tag) => {
+                const matchedJob = tagJobMap.get(tag.toLowerCase())
                 const exists = existingKeys.has(tag.toLowerCase())
                 const checked = selectedTags.has(tag)
+                const isPartial =
+                  matchedJob &&
+                  (matchedJob.status === "running" || matchedJob.status === "paused")
+                const badgeTone = isPartial
+                  ? matchedJob.status === "running"
+                    ? "sky"
+                    : "amber"
+                  : exists
+                    ? "neutral"
+                    : "emerald"
+                const badgeLabel = isPartial
+                  ? `Đang dở ${matchedJob.counts?.completed ?? 0}/${matchedJob.counts?.total ?? matchedJob.target_count}`
+                  : exists
+                    ? "Đã xong"
+                    : "Mới"
                 return (
                   <button
                     key={tag}
@@ -574,10 +654,7 @@ export function YoloBatchScreen({
                         {tag}
                       </span>
                     </span>
-                    <StudioBadge
-                      tone={exists ? "amber" : "emerald"}
-                      label={exists ? "Đã có" : "Mới"}
-                    />
+                    <StudioBadge tone={badgeTone} label={badgeLabel} />
                   </button>
                 )
               })
@@ -845,6 +922,93 @@ export function YoloBatchScreen({
           </div>
         </section>
       </div>
+
+      {/* Live YOLO Queue Panel */}
+      {yoloQueueJobs.length > 0 && (
+        <section className="flex flex-col gap-3 rounded-lg border border-[#2A2A2A] bg-[#161616] p-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-sm font-semibold text-[#F5F5F5]">
+                Hàng đợi YOLO hiện tại ({yoloQueueJobs.length} job)
+              </h2>
+              <p className="text-[11px] text-[#737373]">
+                Chỉ hiển thị các job Full-Auto Ref → Prompt — không lẫn các job cũ thủ công/Gemini.
+              </p>
+            </div>
+          </div>
+          <div className="flex max-h-[320px] flex-col divide-y divide-[#222222] overflow-y-auto rounded-md border border-[#262626] bg-[#121212]">
+            {yoloQueueJobs.map((j) => {
+              const done = j.counts?.completed ?? 0
+              const failed = j.counts?.failed ?? 0
+              const total = j.counts?.total ?? j.target_count
+              const isRun = j.status === "running"
+              const busy = rowBusyId === j.id
+              return (
+                <div
+                  key={j.id}
+                  className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-xs hover:bg-[#1A1A1A]"
+                >
+                  <button
+                    type="button"
+                    onClick={() => onSelectJob?.(j, "run")}
+                    className="flex min-w-0 flex-1 items-center gap-2 text-left cursor-pointer"
+                  >
+                    <span className="font-mono-tech text-[11px] text-[#737373]">
+                      #{j.id}
+                    </span>
+                    <span className="truncate font-medium text-[#F5F5F5]">
+                      {j.theme}
+                    </span>
+                    <StudioBadge
+                      tone={isRun ? "sky" : "amber"}
+                      label={isRun ? "Running" : "Paused"}
+                    />
+                    <span className="font-mono-tech text-[11px] text-[#A3A3A3]">
+                      {done}/{total}
+                    </span>
+                    {failed > 0 && (
+                      <StudioBadge tone="rose" label={`${failed} lỗi`} />
+                    )}
+                  </button>
+                  <div className="flex items-center gap-1.5">
+                    {failed > 0 && (
+                      <StudioButton
+                        variant="secondary"
+                        loading={busy}
+                        onClick={() => handleRowAction(j.id, "retry")}
+                        className="h-7 px-2 text-[11px]"
+                      >
+                        Retry lỗi
+                      </StudioButton>
+                    )}
+                    {isRun ? (
+                      <StudioButton
+                        variant="secondary"
+                        loading={busy}
+                        onClick={() => handleRowAction(j.id, "pause")}
+                        icon={<Pause size={11} />}
+                        className="h-7 px-2 text-[11px]"
+                      >
+                        Pause
+                      </StudioButton>
+                    ) : (
+                      <StudioButton
+                        variant="secondary"
+                        loading={busy}
+                        onClick={() => handleRowAction(j.id, "resume")}
+                        icon={<Play size={11} />}
+                        className="h-7 px-2 text-[11px]"
+                      >
+                        Resume
+                      </StudioButton>
+                    )}
+                  </div>
+                </div>
+              )
+            })}
+          </div>
+        </section>
+      )}
     </div>
   )
 }

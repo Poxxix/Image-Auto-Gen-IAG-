@@ -775,6 +775,7 @@ class BulkQueueJobsRequest(BaseModel):
 
 class ResumeAllJobsRequest(BaseModel):
     job_ids: Optional[List[int]] = None
+    only_yolo_auto: bool = True
 
 
 def _create_single_job_from_request(
@@ -1223,7 +1224,10 @@ def api_pause_all_jobs() -> Dict[str, Any]:
 
 @app.post("/api/jobs/resume-all")
 def api_resume_all_jobs(req: Optional[ResumeAllJobsRequest] = None) -> Dict[str, Any]:
-    resumed = runner.resume_all_paused_jobs(job_ids=(req.job_ids if req else None))
+    resumed = runner.resume_all_paused_jobs(
+        job_ids=(req.job_ids if req else None),
+        only_yolo_auto=bool(req.only_yolo_auto if req else True),
+    )
     return {"resumed_count": len(resumed), "resumed_job_ids": resumed}
 
 

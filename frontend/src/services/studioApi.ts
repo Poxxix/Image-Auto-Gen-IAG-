@@ -1338,11 +1338,20 @@ export async function pauseAllJobs(): Promise<{ paused_count: number; paused_job
 }
 
 export async function resumeAllJobs(
-  jobIds?: number[]
+  jobIdsOrOpts?: number[] | { jobIds?: number[]; onlyYoloAuto?: boolean }
 ): Promise<{ resumed_count: number; resumed_job_ids: number[] }> {
+  let body: { job_ids?: number[]; only_yolo_auto: boolean }
+  if (Array.isArray(jobIdsOrOpts)) {
+    body = { job_ids: jobIdsOrOpts, only_yolo_auto: true }
+  } else {
+    body = {
+      ...(jobIdsOrOpts?.jobIds ? { job_ids: jobIdsOrOpts.jobIds } : {}),
+      only_yolo_auto: jobIdsOrOpts?.onlyYoloAuto ?? true,
+    }
+  }
   return apiJson<{ resumed_count: number; resumed_job_ids: number[] }>("/api/jobs/resume-all", {
     method: "POST",
-    body: JSON.stringify(jobIds ? { job_ids: jobIds } : {}),
+    body: JSON.stringify(body),
   })
 }
 
