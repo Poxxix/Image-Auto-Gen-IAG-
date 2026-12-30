@@ -2104,3 +2104,122 @@ export async function importExternalAxes(
   })
 }
 
+export type BatchPackageOutputMode = "zip" | "folder"
+
+export interface BatchPackageRequest {
+  job_ids: number[]
+  realism_preset: RealismFinishPreset
+  realism_strength: number
+  overwrite_originals: boolean
+  output_mode: BatchPackageOutputMode
+  bundle_name?: string
+  include_prompt_csv?: boolean
+}
+
+export interface BatchPackageProgress {
+  phase: "scanning" | "packaging" | "filtering" | "finalizing" | "completed" | "cancelled" | "failed" | string
+  processed: number
+  total: number
+  packaged: number
+  filtered: number
+  overwritten: number
+  failed: number
+  current_job_id: number | null
+  current_job_theme: string
+  current_file: string
+}
+
+export interface BatchPackageResult {
+  status: "completed" | "cancelled" | string
+  output_mode: BatchPackageOutputMode
+  output_path: string
+  output_name: string
+  output_dir: string
+  file_size: number
+  total_jobs: number
+  total_images: number
+  packaged_images: number
+  filtered_images: number
+  overwritten_images: number
+  failed_images: number
+  csv_rows: number
+  include_prompt_csv: boolean
+  realism_preset: RealismFinishPreset
+  realism_strength: number
+  overwrite_originals: boolean
+  elapsed_sec: number
+  errors: string[]
+}
+
+export interface BatchPackageTaskState {
+  task_id: string
+  status: "running" | "completed" | "cancelled" | "failed" | string
+  cancel_requested: boolean
+  created_at: number
+  updated_at: number
+  finished_at: number | null
+  request: {
+    job_ids: number[]
+    realism_preset: RealismFinishPreset
+    realism_strength: number
+    overwrite_originals: boolean
+    output_mode: BatchPackageOutputMode
+    bundle_name: string
+    include_prompt_csv: boolean | null
+  }
+  progress: BatchPackageProgress
+  result: BatchPackageResult | null
+  error: string | null
+}
+
+export interface BatchPackageStatusResponse {
+  task: BatchPackageTaskState | null
+  recent: BatchPackageTaskState[]
+}
+
+export async function startBatchPackage(
+  payload: BatchPackageRequest
+): Promise<{ started: boolean; task: BatchPackageTaskState }> {
+  return apiJson<{ started: boolean; task: BatchPackageTaskState }>(
+    "/api/jobs/batch-package",
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }
+  )
+}
+
+export async function fetchBatchPackageStatus(
+  taskId?: string
+): Promise<BatchPackageStatusResponse> {
+  const qs = taskId ? `?task_id=${encodeURIComponent(taskId)}` : ""
+  return apiJson<BatchPackageStatusResponse>(`/api/jobs/batch-package/status${qs}`)
+}
+
+export async function cancelBatchPackage(
+  taskId: string
+): Promise<{ cancelled: boolean; task: BatchPackageTaskState }> {
+  return apiJson<{ cancelled: boolean; task: BatchPackageTaskState }>(
+    `/api/jobs/batch-package/${encodeURIComponent(taskId)}/cancel`,
+    {
+      method: "POST",
+    }
+  )
+}
+
+export async function openBatchPackageFolder(
+  taskId: string
+): Promise<{ opened: boolean; path: string }> {
+  return apiJson<{ opened: boolean; path: string }>(
+    `/api/jobs/batch-package/${encodeURIComponent(taskId)}/open-folder`,
+    {
+      method: "POST",
+    }
+  )
+}
+
+export function getBatchPackageDownloadUrl(taskId: string): string {
+  return `/api/jobs/batch-package/${encodeURIComponent(taskId)}/download`
+}
+
+

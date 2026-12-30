@@ -3,7 +3,9 @@ from pathlib import Path
 import re
 import shutil
 import threading
+import time
 from typing import Any, Dict, List, Optional
+import uuid
 
 from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
@@ -66,9 +68,11 @@ from modules.export_manager import (
     ensure_job_csv_synced_on_disk,
     get_or_build_job_csv_bytes,
     open_export_folder_in_os,
+    open_path_in_os,
     pick_folder_via_os_dialog,
     reconcile_job_export_folder,
     relocate_job_export_dir,
+    run_batch_filter_and_package,
     sync_all_jobs_prompt_csv_policy,
     sync_generation_and_manifest,
     sync_job_manifest,
@@ -734,6 +738,241 @@ def api_list_jobs(
     for j in jobs[:12]:
         ensure_job_csv_synced_on_disk(j)
     return {"jobs": jobs}
+
+
+class BatchPackageRequest(BaseModel):
+    job_ids: List[int]
+    realism_preset: str = "off"
+    realism_strength: float = Field(default=1.0, ge=0.25, le=1.8)
+    overwrite_originals: bool = False
+    output_mode: str = "zip"
+    bundle_name: Optional[str] = None
+    include_prompt_csv: Optional[bool] = None
+
+
+_BATCH_PACKAGE_LOCK = threading.Lock()
+_BATCH_PACKAGE_TASKS: Dict[str, Dict[str, Any]] = {}
+_BATCH_PACKAGE_ORDER: List[str] = []
+
+
+def _serialize_batch_task(entry: Dict[str, Any]) -> Dict[str, Any]:
+    return {k: v for k, v in entry.items() if k != "cancel_event"}
+
+
+def _prune_batch_package_tasks_locked() -> None:
+    if len(_BATCH_PACKAGE_ORDER) <= 20:
+        return
+    keep: List[str] = []
+    drop_candidates: List[str] = []
+    for tid in _BATCH_PACKAGE_ORDER:
+        t = _BATCH_PACKAGE_TASKS.get(tid)
+        if not t:
+            continue
+        if t.get("status") == "running":
+            keep.append(tid)
+        else:
+            drop_candidates.append(tid)
+    excess = max(0, len(keep) + len(drop_candidates) - 20)
+    to_drop = set(drop_candidates[:excess])
+    for tid in to_drop:
+        _BATCH_PACKAGE_TASKS.pop(tid, None)
+    _BATCH_PACKAGE_ORDER[:] = [tid for tid in _BATCH_PACKAGE_ORDER if tid in _BATCH_PACKAGE_TASKS]
+
+
+@app.post("/api/jobs/batch-package")
+def api_start_batch_package(req: BatchPackageRequest) -> Dict[str, Any]:
+    clean_ids: List[int] = []
+    seen: set[int] = set()
+    for raw in req.job_ids or []:
+        jid = int(raw)
+        if jid not in seen:
+            seen.add(jid)
+            clean_ids.append(jid)
+    if not clean_ids:
+        raise HTTPException(status_code=400, detail="Chọn ít nhất 1 job để đóng gói.")
+
+    eff_mode = str(req.output_mode or "zip").strip().lower()
+    if eff_mode not in ("zip", "folder"):
+        raise HTTPException(status_code=400, detail="output_mode phải là 'zip' hoặc 'folder'.")
+
+    eff_preset = normalize_realism_finish_preset(req.realism_preset, default="off")
+    eff_strength = round(max(0.25, min(1.8, float(req.realism_strength))), 2)
+    eff_overwrite = bool(req.overwrite_originals) and (eff_preset != "off")
+
+    with _BATCH_PACKAGE_LOCK:
+        for tid in _BATCH_PACKAGE_ORDER:
+            existing = _BATCH_PACKAGE_TASKS.get(tid)
+            if existing and existing.get("status") == "running":
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"Đang có tiến trình đóng gói #{tid} đang chạy. Vui lòng đợi hoàn tất hoặc hủy trước.",
+                )
+
+        task_id = uuid.uuid4().hex[:12]
+        cancel_ev = threading.Event()
+        now_ts = time.time()
+        entry: Dict[str, Any] = {
+            "task_id": task_id,
+            "status": "running",
+            "cancel_requested": False,
+            "cancel_event": cancel_ev,
+            "created_at": now_ts,
+            "updated_at": now_ts,
+            "finished_at": None,
+            "request": {
+                "job_ids": clean_ids,
+                "realism_preset": eff_preset,
+                "realism_strength": eff_strength,
+                "overwrite_originals": eff_overwrite,
+                "output_mode": eff_mode,
+                "bundle_name": req.bundle_name or "",
+                "include_prompt_csv": req.include_prompt_csv,
+            },
+            "progress": {
+                "phase": "scanning",
+                "processed": 0,
+                "total": 0,
+                "packaged": 0,
+                "filtered": 0,
+                "overwritten": 0,
+                "failed": 0,
+                "current_job_id": None,
+                "current_job_theme": "",
+                "current_file": "",
+            },
+            "result": None,
+            "error": None,
+        }
+        _BATCH_PACKAGE_TASKS[task_id] = entry
+        _BATCH_PACKAGE_ORDER.append(task_id)
+        _prune_batch_package_tasks_locked()
+        snapshot = _serialize_batch_task(entry)
+
+    def _on_progress(prog: Dict[str, Any]) -> None:
+        with _BATCH_PACKAGE_LOCK:
+            cur = _BATCH_PACKAGE_TASKS.get(task_id)
+            if cur is not None:
+                cur["progress"] = dict(prog)
+                cur["updated_at"] = time.time()
+
+    def _bg_package_worker() -> None:
+        try:
+            res = run_batch_filter_and_package(
+                job_ids=clean_ids,
+                realism_preset=eff_preset,
+                realism_strength=eff_strength,
+                overwrite_originals=eff_overwrite,
+                output_mode=eff_mode,
+                bundle_name=req.bundle_name,
+                include_prompt_csv=req.include_prompt_csv,
+                max_workers=4,
+                cancel_event=cancel_ev,
+                progress_cb=_on_progress,
+            )
+            final_status = "cancelled" if res.get("status") == "cancelled" else "completed"
+            with _BATCH_PACKAGE_LOCK:
+                cur = _BATCH_PACKAGE_TASKS.get(task_id)
+                if cur is not None:
+                    cur["status"] = final_status
+                    cur["result"] = res
+                    cur["error"] = None
+                    cur["updated_at"] = time.time()
+                    cur["finished_at"] = time.time()
+                    if cur.get("progress"):
+                        cur["progress"]["phase"] = final_status
+        except Exception as exc:
+            logger.exception("Batch filter & package task %s failed", task_id)
+            with _BATCH_PACKAGE_LOCK:
+                cur = _BATCH_PACKAGE_TASKS.get(task_id)
+                if cur is not None:
+                    cur["status"] = "failed"
+                    cur["error"] = str(exc)
+                    cur["updated_at"] = time.time()
+                    cur["finished_at"] = time.time()
+                    if cur.get("progress"):
+                        cur["progress"]["phase"] = "failed"
+
+    threading.Thread(
+        target=_bg_package_worker,
+        name=f"BatchPackage-{task_id}",
+        daemon=True,
+    ).start()
+    return {"started": True, "task": snapshot}
+
+
+@app.get("/api/jobs/batch-package/status")
+def api_get_batch_package_status(
+    task_id: Optional[str] = Query(default=None),
+) -> Dict[str, Any]:
+    with _BATCH_PACKAGE_LOCK:
+        target: Optional[Dict[str, Any]] = None
+        if task_id:
+            found = _BATCH_PACKAGE_TASKS.get(task_id)
+            target = _serialize_batch_task(found) if found else None
+        elif _BATCH_PACKAGE_ORDER:
+            latest_id = _BATCH_PACKAGE_ORDER[-1]
+            found = _BATCH_PACKAGE_TASKS.get(latest_id)
+            target = _serialize_batch_task(found) if found else None
+
+        recent: List[Dict[str, Any]] = []
+        for tid in reversed(_BATCH_PACKAGE_ORDER):
+            item = _BATCH_PACKAGE_TASKS.get(tid)
+            if item and item.get("status") in ("completed", "cancelled", "failed"):
+                recent.append(_serialize_batch_task(item))
+                if len(recent) >= 5:
+                    break
+
+    return {"task": target, "recent": recent}
+
+
+@app.post("/api/jobs/batch-package/{task_id}/cancel")
+def api_cancel_batch_package(task_id: str) -> Dict[str, Any]:
+    with _BATCH_PACKAGE_LOCK:
+        entry = _BATCH_PACKAGE_TASKS.get(task_id)
+        if not entry:
+            raise HTTPException(status_code=404, detail=f"Batch package task '{task_id}' not found.")
+        cancel_ev = entry.get("cancel_event")
+        if cancel_ev is not None:
+            cancel_ev.set()
+        entry["cancel_requested"] = True
+        entry["updated_at"] = time.time()
+        snapshot = _serialize_batch_task(entry)
+    return {"cancelled": True, "task": snapshot}
+
+
+@app.get("/api/jobs/batch-package/{task_id}/download")
+def api_download_batch_package(task_id: str):
+    with _BATCH_PACKAGE_LOCK:
+        entry = _BATCH_PACKAGE_TASKS.get(task_id)
+        if not entry:
+            raise HTTPException(status_code=404, detail=f"Batch package task '{task_id}' not found.")
+        res = entry.get("result") or {}
+    if res.get("output_mode") != "zip":
+        raise HTTPException(status_code=400, detail="Gói này được xuất ở chế độ thư mục, không phải file ZIP.")
+    out_path = Path(str(res.get("output_path") or ""))
+    if not out_path.is_file():
+        raise HTTPException(status_code=404, detail="Không tìm thấy file ZIP trên ổ cứng.")
+    return FileResponse(
+        path=str(out_path),
+        media_type="application/zip",
+        filename=out_path.name,
+    )
+
+
+@app.post("/api/jobs/batch-package/{task_id}/open-folder")
+def api_open_batch_package_folder(task_id: str) -> Dict[str, Any]:
+    with _BATCH_PACKAGE_LOCK:
+        entry = _BATCH_PACKAGE_TASKS.get(task_id)
+        if not entry:
+            raise HTTPException(status_code=404, detail=f"Batch package task '{task_id}' not found.")
+        res = entry.get("result") or {}
+    out_path_str = str(res.get("output_path") or "").strip()
+    if not out_path_str:
+        raise HTTPException(status_code=404, detail="Chưa có đường dẫn đầu ra cho tiến trình này.")
+    try:
+        return open_path_in_os(Path(out_path_str))
+    except ValueError as verr:
+        raise HTTPException(status_code=404, detail=str(verr))
 
 
 @app.get("/api/jobs/{job_id}")

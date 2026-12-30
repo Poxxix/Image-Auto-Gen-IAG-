@@ -1,23 +1,34 @@
 import * as React from "react"
 import {
+  DownloadSimple,
+  FolderOpen,
   Lightning,
   Pause,
   Play,
   UploadSimple,
+  WarningCircle,
   CheckSquare,
   Square,
   MagnifyingGlass,
+  X,
 } from "@phosphor-icons/react"
 import { StudioBadge, StudioButton } from "@/components/shared/StudioPrimitives"
 import { Switch } from "@/components/ui/switch"
 import {
   bulkQueueYoloJobs,
+  cancelBatchPackage,
+  fetchBatchPackageStatus,
+  getBatchPackageDownloadUrl,
+  openBatchPackageFolder,
   parseYoloTagCsv,
   pauseAllJobs,
   pauseJob,
   resumeAllJobs,
   resumeJob,
   retryFailedTurns,
+  startBatchPackage,
+  type BatchPackageOutputMode,
+  type BatchPackageTaskState,
   type BulkQueueJobsResponse,
   type CdpSlotStatus,
   type ExportImageFormat,
@@ -25,6 +36,7 @@ import {
   type ParsedTagCsvColumn,
   type PinterestCdpStatus,
   type ProviderModel,
+  type RealismFinishPreset,
   type StudioTab,
 } from "@/services/studioApi"
 import { cn } from "@/lib/utils"
@@ -42,12 +54,55 @@ export interface YoloBatchScreenProps {
   cdpSlots: CdpSlotStatus[]
   pinterestCdp: PinterestCdpStatus | null
   jobs: ImageSetJob[]
+  exportRootDir?: string
   onSelectJob?: (job: ImageSetJob, tab?: StudioTab) => void
   onQueueCompleted: (res: BulkQueueJobsResponse) => Promise<void>
   onQueueStateChanged: (
     message: string,
     tone?: "emerald" | "amber" | "rose" | "sky" | "neutral"
   ) => Promise<void>
+}
+
+function formatBytes(bytes: number): string {
+  const b = Number(bytes) || 0
+  if (b <= 0) return "0 B"
+  if (b < 1024) return `${b} B`
+  if (b < 1024 * 1024) return `${(b / 1024).toFixed(1)} KB`
+  if (b < 1024 * 1024 * 1024) return `${(b / (1024 * 1024)).toFixed(1)} MB`
+  return `${(b / (1024 * 1024 * 1024)).toFixed(2)} GB`
+}
+
+const BATCH_FILTER_OPTIONS: ReadonlyArray<{
+  id: RealismFinishPreset
+  label: string
+  hint: string
+}> = [
+  { id: "off", label: "Off — chỉ gộp đóng gói (nhanh nhất)", hint: "Copy/đóng gói nguyên bản không giải mã lại ảnh." },
+  { id: "natural_matte", label: "Natural Matte (Khử bóng da cân bằng)", hint: "Khử bóng da YCbCr cân bằng + hạt phim 2 tầng." },
+  { id: "editorial_matte_strong", label: "Editorial Matte Strong (Trị bóng dầu mạnh)", hint: "Giảm bóng sáp/nhựa mạnh + lifted blacks nhẹ." },
+  { id: "film_35mm_candid", label: "Film 35mm Candid (Chất phim hữu cơ)", hint: "Hạt cụm rõ, lifted blacks, halation nhẹ." },
+  { id: "clean_studio", label: "Clean Studio (Nhẹ, giữ nền trắng sạch)", hint: "Khử bóng nhẹ + hạt cực mảnh cho lookbook." },
+]
+
+function getPhaseLabel(phase: string): string {
+  switch (phase) {
+    case "scanning":
+      return "Đang quét danh sách ảnh..."
+    case "packaging":
+      return "Đang đóng gói nguyên bản..."
+    case "filtering":
+      return "Đang áp filter & đóng gói..."
+    case "finalizing":
+      return "Đang tạo pin-import.csv & hoàn tất..."
+    case "completed":
+      return "Hoàn tất"
+    case "cancelled":
+      return "Đã hủy"
+    case "failed":
+      return "Thất bại"
+    default:
+      return phase || "Đang xử lý..."
+  }
 }
 
 const RATIO_KEYS = ["9:16", "2:3", "4:5", "1:1", "3:2", "16:9"] as const
@@ -95,6 +150,7 @@ export function YoloBatchScreen({
   cdpSlots,
   pinterestCdp,
   jobs,
+  exportRootDir,
   onSelectJob,
   onQueueCompleted,
   onQueueStateChanged,
@@ -134,6 +190,23 @@ export function YoloBatchScreen({
   const [localError, setLocalError] = React.useState<string | null>(null)
 
   const [rowBusyId, setRowBusyId] = React.useState<number | null>(null)
+
+  // Batch Filter & Flat Package state
+  const [pkgOnlyYolo, setPkgOnlyYolo] = React.useState(true)
+  const [pkgCategoryFilter, setPkgCategoryFilter] = React.useState("all")
+  const [pkgSearch, setPkgSearch] = React.useState("")
+  const [pkgSelectedIds, setPkgSelectedIds] = React.useState<Set<number>>(() => new Set())
+  const pkgAutoInitRef = React.useRef(false)
+  const [pkgPreset, setPkgPreset] = React.useState<RealismFinishPreset>("off")
+  const [pkgStrength, setPkgStrength] = React.useState<number>(1.0)
+  const [pkgOverwrite, setPkgOverwrite] = React.useState(false)
+  const [pkgOutputMode, setPkgOutputMode] = React.useState<BatchPackageOutputMode>("zip")
+  const [pkgBundleName, setPkgBundleName] = React.useState("")
+  const [pkgTask, setPkgTask] = React.useState<BatchPackageTaskState | null>(null)
+  const [pkgStarting, setPkgStarting] = React.useState(false)
+  const [pkgCancelling, setPkgCancelling] = React.useState(false)
+  const [pkgError, setPkgError] = React.useState<string | null>(null)
+  const lastNotifiedTaskRef = React.useRef<string>("")
 
   const tagJobMap = React.useMemo(() => {
     const m = new Map<string, ImageSetJob>()
@@ -399,6 +472,211 @@ export function YoloBatchScreen({
     (acc, k) => acc + Math.max(0, Number(ratioWeights[k]) || 0),
     0
   )
+
+  // Batch Filter & Package derived data
+  const pkgCandidateJobs = React.useMemo(() => {
+    return jobs
+      .filter((j) => (j.counts?.completed ?? 0) > 0)
+      .filter((j) => (!pkgOnlyYolo ? true : isYoloAutoJob(j)))
+      .sort((a, b) => b.id - a.id)
+  }, [jobs, pkgOnlyYolo])
+
+  const pkgCategories = React.useMemo(() => {
+    const out: string[] = []
+    for (const j of pkgCandidateJobs) {
+      const cat = String(j.category || "").trim()
+      if (cat && !out.some((x) => x.toLowerCase() === cat.toLowerCase())) {
+        out.push(cat)
+      }
+    }
+    return out
+  }, [pkgCandidateJobs])
+
+  const pkgFilteredJobs = React.useMemo(() => {
+    const q = pkgSearch.trim().toLowerCase()
+    return pkgCandidateJobs.filter((j) => {
+      if (
+        pkgCategoryFilter !== "all" &&
+        String(j.category || "").trim().toLowerCase() !== pkgCategoryFilter.toLowerCase()
+      ) {
+        return false
+      }
+      if (!q) return true
+      return (
+        String(j.id).includes(q) ||
+        String(j.theme || "").toLowerCase().includes(q) ||
+        String(j.category || "").toLowerCase().includes(q)
+      )
+    })
+  }, [pkgCandidateJobs, pkgCategoryFilter, pkgSearch])
+
+  React.useEffect(() => {
+    if (pkgAutoInitRef.current || pkgCandidateJobs.length === 0) return
+    const next = new Set<number>()
+    for (const j of pkgCandidateJobs) {
+      if (j.status === "completed" || j.status === "completed_with_errors") {
+        next.add(j.id)
+      }
+    }
+    if (next.size > 0) {
+      setPkgSelectedIds(next)
+      pkgAutoInitRef.current = true
+    }
+  }, [pkgCandidateJobs])
+
+  const pkgSelectedJobs = React.useMemo(
+    () => jobs.filter((j) => pkgSelectedIds.has(j.id) && (j.counts?.completed ?? 0) > 0),
+    [jobs, pkgSelectedIds]
+  )
+  const pkgSelectedImageCount = React.useMemo(
+    () => pkgSelectedJobs.reduce((sum, j) => sum + (j.counts?.completed ?? 0), 0),
+    [pkgSelectedJobs]
+  )
+
+  // Recover active/latest batch package task on mount
+  React.useEffect(() => {
+    let active = true
+    fetchBatchPackageStatus()
+      .then((res) => {
+        if (active && res.task) {
+          setPkgTask(res.task)
+          if (res.task.status !== "running") {
+            lastNotifiedTaskRef.current = `${res.task.task_id}:${res.task.status}`
+          }
+        }
+      })
+      .catch(() => {
+        // ignore initial status fetch error
+      })
+    return () => {
+      active = false
+    }
+  }, [])
+
+  // Poll while batch package task is running
+  React.useEffect(() => {
+    if (!pkgTask || pkgTask.status !== "running") return
+    const taskId = pkgTask.task_id
+    const timer = window.setInterval(async () => {
+      try {
+        const res = await fetchBatchPackageStatus(taskId)
+        if (!res.task) return
+        setPkgTask(res.task)
+        if (res.task.status !== "running") {
+          const notifyKey = `${res.task.task_id}:${res.task.status}`
+          if (lastNotifiedTaskRef.current !== notifyKey) {
+            lastNotifiedTaskRef.current = notifyKey
+            if (res.task.status === "completed" && res.task.result) {
+              const r = res.task.result
+              const owNote = r.overwrite_originals
+                ? ` · ghi đè ${r.overwritten_images} ảnh gốc`
+                : ""
+              await onQueueStateChanged(
+                `Đóng gói hoàn tất: ${r.output_name} (${r.packaged_images} ảnh${owNote}).`,
+                "emerald"
+              )
+            } else if (res.task.status === "cancelled") {
+              await onQueueStateChanged("Đã hủy tiến trình đóng gói.", "amber")
+            } else if (res.task.status === "failed") {
+              await onQueueStateChanged(
+                `Đóng gói thất bại: ${res.task.error || "lỗi không xác định"}`,
+                "rose"
+              )
+            }
+          }
+        }
+      } catch {
+        // keep polling silently on transient error
+      }
+    }, 900)
+    return () => window.clearInterval(timer)
+  }, [pkgTask?.task_id, pkgTask?.status, onQueueStateChanged])
+
+  const togglePkgJob = (jobId: number) => {
+    setPkgSelectedIds((prev) => {
+      const next = new Set(prev)
+      if (next.has(jobId)) next.delete(jobId)
+      else next.add(jobId)
+      return next
+    })
+  }
+
+  const selectPkgCompleted = () => {
+    const next = new Set<number>()
+    for (const j of pkgFilteredJobs) {
+      if (j.status === "completed" || j.status === "completed_with_errors") {
+        next.add(j.id)
+      }
+    }
+    setPkgSelectedIds(next)
+  }
+
+  const selectPkgAllVisible = () => {
+    setPkgSelectedIds(new Set(pkgFilteredJobs.map((j) => j.id)))
+  }
+
+  const clearPkgSelection = () => {
+    setPkgSelectedIds(new Set())
+  }
+
+  const handleStartPackage = async () => {
+    if (pkgSelectedJobs.length === 0) {
+      setPkgError("Chọn ít nhất 1 job có ảnh đã hoàn tất để đóng gói.")
+      return
+    }
+    setPkgStarting(true)
+    setPkgError(null)
+    try {
+      const res = await startBatchPackage({
+        job_ids: pkgSelectedJobs.map((j) => j.id),
+        realism_preset: pkgPreset,
+        realism_strength: pkgStrength,
+        overwrite_originals: pkgPreset !== "off" ? pkgOverwrite : false,
+        output_mode: pkgOutputMode,
+        bundle_name: pkgBundleName.trim() || undefined,
+      })
+      setPkgTask(res.task)
+    } catch (err) {
+      setPkgError(
+        err instanceof Error ? err.message : "Không thể bắt đầu đóng gói."
+      )
+    } finally {
+      setPkgStarting(false)
+    }
+  }
+
+  const handleCancelPackage = async () => {
+    if (!pkgTask || pkgTask.status !== "running") return
+    setPkgCancelling(true)
+    setPkgError(null)
+    try {
+      const res = await cancelBatchPackage(pkgTask.task_id)
+      setPkgTask(res.task)
+    } catch (err) {
+      setPkgError(err instanceof Error ? err.message : "Không thể hủy tiến trình.")
+    } finally {
+      setPkgCancelling(false)
+    }
+  }
+
+  const handleOpenPackageFolder = async () => {
+    if (!pkgTask) return
+    setPkgError(null)
+    try {
+      await openBatchPackageFolder(pkgTask.task_id)
+    } catch (err) {
+      setPkgError(
+        err instanceof Error ? err.message : "Không thể mở thư mục chứa file."
+      )
+    }
+  }
+
+  const isPkgRunning = pkgTask?.status === "running"
+  const pkgProgress = pkgTask?.progress
+  const pkgPct =
+    pkgProgress && pkgProgress.total > 0
+      ? Math.min(100, Math.round((pkgProgress.processed / pkgProgress.total) * 100))
+      : 0
 
   return (
     <div className="mx-auto flex w-full max-w-6xl flex-col gap-5 p-4 md:p-6">
@@ -1009,6 +1287,450 @@ export function YoloBatchScreen({
           </div>
         </section>
       )}
+
+      {/* Section 3: Batch Filter & Flat Package */}
+      <section className="flex flex-col gap-4 rounded-lg border border-[#2A2A2A] bg-[#161616] p-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="space-y-0.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <DownloadSimple size={16} className="text-[#E5E5E5]" />
+              <h2 className="text-sm font-semibold text-[#F5F5F5]">
+                3. Đóng gói &amp; Áp Filter hàng loạt (Batch Filter &amp; Package)
+              </h2>
+              <StudioBadge tone="neutral" label="Gộp phẳng + 1 pin-import.csv" />
+            </div>
+            <p className="text-[11px] text-[#737373]">
+              Gom toàn bộ ảnh từ nhiều job thành 1 file `.zip` lớn (ZIP64) hoặc 1 thư mục gộp duy nhất kèm `pin-import.csv` tổng hợp.
+            </p>
+          </div>
+          <StudioBadge
+            tone={pkgSelectedImageCount > 0 ? "emerald" : "neutral"}
+            label={`${pkgSelectedJobs.length} job · ${pkgSelectedImageCount.toLocaleString()} ảnh`}
+          />
+        </div>
+
+        {pkgError && (
+          <div className="rounded-md border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
+            {pkgError}
+          </div>
+        )}
+
+        <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
+          {/* Left: Select jobs */}
+          <div className="flex flex-col gap-2.5 lg:col-span-6">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <label className="flex items-center gap-2 text-xs text-[#D4D4D4]">
+                <Switch
+                  checked={pkgOnlyYolo}
+                  onCheckedChange={(v) => setPkgOnlyYolo(v)}
+                />
+                <span>Chỉ job YOLO</span>
+              </label>
+              <select
+                value={pkgCategoryFilter}
+                onChange={(e) => setPkgCategoryFilter(e.target.value)}
+                className="h-8 rounded border border-[#2E2E2E] bg-[#222222] px-2 text-xs text-[#F5F5F5]"
+              >
+                <option value="all">Tất cả Category</option>
+                {pkgCategories.map((cat) => (
+                  <option key={cat} value={cat}>
+                    {cat}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="relative min-w-[160px] flex-1">
+                <MagnifyingGlass
+                  size={13}
+                  className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-[#737373]"
+                />
+                <input
+                  type="text"
+                  value={pkgSearch}
+                  onChange={(e) => setPkgSearch(e.target.value)}
+                  placeholder="Tìm job #ID hoặc tên tag..."
+                  className="h-8 w-full rounded border border-[#2E2E2E] bg-[#1C1C1C] pl-8 pr-2.5 text-xs text-[#F5F5F5] outline-none focus:border-[#737373]"
+                />
+              </div>
+              <div className="flex items-center gap-1.5 text-[11px]">
+                <button
+                  type="button"
+                  onClick={selectPkgCompleted}
+                  className="cursor-pointer rounded border border-[#2E2E2E] bg-[#222222] px-2 py-1 text-[#D4D4D4] hover:border-[#525252]"
+                >
+                  Chọn đã xong
+                </button>
+                <button
+                  type="button"
+                  onClick={selectPkgAllVisible}
+                  className="cursor-pointer rounded border border-[#2E2E2E] bg-[#222222] px-2 py-1 text-[#D4D4D4] hover:border-[#525252]"
+                >
+                  Tất cả có ảnh
+                </button>
+                <button
+                  type="button"
+                  onClick={clearPkgSelection}
+                  className="cursor-pointer rounded border border-[#2E2E2E] bg-[#222222] px-2 py-1 text-[#8A8A8A] hover:text-[#F5F5F5]"
+                >
+                  Bỏ chọn
+                </button>
+              </div>
+            </div>
+
+            <div className="flex max-h-[300px] flex-col divide-y divide-[#222222] overflow-y-auto rounded-md border border-[#262626] bg-[#121212]">
+              {pkgFilteredJobs.length === 0 ? (
+                <div className="p-6 text-center text-xs text-[#737373]">
+                  Không có job nào có ảnh đã hoàn tất khớp bộ lọc.
+                </div>
+              ) : (
+                pkgFilteredJobs.map((j) => {
+                  const checked = pkgSelectedIds.has(j.id)
+                  const doneCount = j.counts?.completed ?? 0
+                  const statusTone =
+                    j.status === "completed"
+                      ? "emerald"
+                      : j.status === "completed_with_errors"
+                        ? "amber"
+                        : j.status === "running"
+                          ? "sky"
+                          : "neutral"
+                  return (
+                    <button
+                      key={j.id}
+                      type="button"
+                      onClick={() => togglePkgJob(j.id)}
+                      className="flex cursor-pointer items-center justify-between gap-2 px-3 py-2 text-left text-xs hover:bg-[#1C1C1C]"
+                    >
+                      <span className="flex min-w-0 items-center gap-2">
+                        {checked ? (
+                          <CheckSquare size={14} className="shrink-0 text-emerald-400" />
+                        ) : (
+                          <Square size={14} className="shrink-0 text-[#525252]" />
+                        )}
+                        <span className="shrink-0 font-mono-tech text-[11px] text-[#737373]">
+                          #{j.id}
+                        </span>
+                        <span
+                          className={cn(
+                            "truncate",
+                            checked ? "text-[#FAFAFA]" : "text-[#8A8A8A]"
+                          )}
+                        >
+                          {j.theme}
+                        </span>
+                      </span>
+                      <span className="flex shrink-0 items-center gap-1.5">
+                        {j.category && (
+                          <span className="hidden rounded bg-[#222222] px-1.5 py-0.5 text-[10px] text-[#A3A3A3] sm:inline">
+                            {j.category}
+                          </span>
+                        )}
+                        <StudioBadge tone={statusTone} label={`${doneCount} ảnh`} />
+                      </span>
+                    </button>
+                  )
+                })
+              )}
+            </div>
+            <p className="text-[11px] text-[#737373]">
+              Đã chọn <strong className="text-[#F5F5F5]">{pkgSelectedJobs.length}</strong> job ·{" "}
+              <strong className="text-emerald-400">
+                {pkgSelectedImageCount.toLocaleString()}
+              </strong>{" "}
+              ảnh.
+            </p>
+          </div>
+
+          {/* Right: Filter & Output config */}
+          <div className="flex flex-col gap-3 lg:col-span-6">
+            <div className="flex flex-col gap-2 rounded-md border border-[#2A2A2A] bg-[#1C1C1C] p-3">
+              <label className="flex flex-col gap-1 text-xs text-[#A3A3A3]">
+                <span>Filter chống AI (tùy chọn)</span>
+                <select
+                  value={pkgPreset}
+                  onChange={(e) => setPkgPreset(e.target.value as RealismFinishPreset)}
+                  className="h-9 rounded border border-[#2E2E2E] bg-[#222222] px-2.5 text-xs text-[#F5F5F5] outline-none focus:border-[#737373]"
+                >
+                  {BATCH_FILTER_OPTIONS.map((opt) => (
+                    <option key={opt.id} value={opt.id}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <p className="text-[11px] text-[#737373]">
+                Lưu ý: các ảnh YOLO mới tạo vốn đã qua filter mặc định lúc xuất. Chọn{" "}
+                <strong className="text-[#D4D4D4]">Off</strong> nếu chỉ muốn gom đóng gói không lọc đúp.
+              </p>
+
+              {pkgPreset !== "off" && (
+                <>
+                  <div className="flex items-center justify-between gap-3 pt-1">
+                    <span className="text-xs text-[#D4D4D4]">
+                      Cường độ (Strength)
+                    </span>
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="range"
+                        min={0.4}
+                        max={1.6}
+                        step={0.05}
+                        value={pkgStrength}
+                        onChange={(e) => setPkgStrength(Number(e.target.value))}
+                        className="w-32 accent-emerald-400"
+                      />
+                      <span className="w-10 text-right font-mono-tech text-xs text-[#FAFAFA]">
+                        {pkgStrength.toFixed(2)}x
+                      </span>
+                    </div>
+                  </div>
+
+                  <label className="mt-1 flex items-center justify-between gap-3 rounded border border-[#2E2E2E] bg-[#161616] px-2.5 py-2">
+                    <div>
+                      <div className="text-xs font-medium text-[#F5F5F5]">
+                        Ghi đè trực tiếp lên ảnh gốc
+                      </div>
+                      <div className="text-[11px] text-[#737373]">
+                        Mặc định TẮT để giữ nguyên ảnh gốc, chỉ áp filter vào bản đóng gói.
+                      </div>
+                    </div>
+                    <Switch
+                      checked={pkgOverwrite}
+                      onCheckedChange={(v) => setPkgOverwrite(v)}
+                    />
+                  </label>
+
+                  {pkgOverwrite && (
+                    <div className="flex items-start gap-2 rounded-md border border-amber-500/35 bg-amber-500/10 px-2.5 py-2 text-[11px] text-amber-200">
+                      <WarningCircle size={14} weight="fill" className="mt-0.5 shrink-0" />
+                      <span>
+                        Cảnh báo: Sẽ ghi đè trực tiếp lên ảnh gốc trong thư mục từng job và cập nhật `md5`/`file_size`/`dhash` trong DB. Không thể hoàn tác.
+                      </span>
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+
+            <div className="flex flex-col gap-2.5 rounded-md border border-[#2A2A2A] bg-[#1C1C1C] p-3">
+              <div className="text-xs font-medium text-[#F5F5F5]">
+                Định dạng đầu ra (Gộp phẳng + 1 pin-import.csv)
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => setPkgOutputMode("zip")}
+                  className={cn(
+                    "cursor-pointer rounded-md border px-3 py-2 text-left text-xs transition",
+                    pkgOutputMode === "zip"
+                      ? "border-[#737373] bg-[#2A2A2A] text-[#FAFAFA]"
+                      : "border-[#2E2E2E] bg-[#161616] text-[#8A8A8A] hover:text-[#D4D4D4]"
+                  )}
+                >
+                  <div className="font-medium">1 file .zip lớn (ZIP64)</div>
+                  <div className="text-[10px] text-[#737373]">
+                    ZIP_STORED cực nhanh, tải &amp; mở Finder
+                  </div>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPkgOutputMode("folder")}
+                  className={cn(
+                    "cursor-pointer rounded-md border px-3 py-2 text-left text-xs transition",
+                    pkgOutputMode === "folder"
+                      ? "border-[#737373] bg-[#2A2A2A] text-[#FAFAFA]"
+                      : "border-[#2E2E2E] bg-[#161616] text-[#8A8A8A] hover:text-[#D4D4D4]"
+                  )}
+                >
+                  <div className="font-medium">1 thư mục gộp chưa nén</div>
+                  <div className="text-[10px] text-[#737373]">
+                    Lưu thẳng trên ổ cứng để import ngay
+                  </div>
+                </button>
+              </div>
+
+              <label className="flex flex-col gap-1 text-[11px] text-[#A3A3A3]">
+                <span>Tên gói (tùy chọn — để trống sẽ tự đặt theo ngày &amp; số job)</span>
+                <input
+                  type="text"
+                  value={pkgBundleName}
+                  onChange={(e) => setPkgBundleName(e.target.value)}
+                  placeholder="vd: yolo-models-dot-1"
+                  className="h-8 rounded border border-[#2E2E2E] bg-[#222222] px-2.5 text-xs text-[#F5F5F5] outline-none focus:border-[#737373]"
+                />
+              </label>
+
+              <div className="truncate text-[11px] text-[#737373]" title={exportRootDir || ""}>
+                Nơi lưu:{" "}
+                <span className="font-mono-tech text-[#A3A3A3]">
+                  {exportRootDir || "thư mục Export mặc định"}
+                </span>
+              </div>
+            </div>
+
+            <StudioButton
+              variant="primary"
+              loading={pkgStarting || isPkgRunning}
+              disabled={pkgSelectedJobs.length === 0 || isPkgRunning}
+              onClick={handleStartPackage}
+              icon={<DownloadSimple size={14} weight="bold" />}
+              className="mt-auto"
+            >
+              {isPkgRunning
+                ? "Đang xử lý gói..."
+                : `Bắt đầu Đóng gói (${pkgSelectedJobs.length} job · ${pkgSelectedImageCount.toLocaleString()} ảnh)`}
+            </StudioButton>
+          </div>
+        </div>
+
+        {/* Live Progress & Completed Result Banner */}
+        {pkgTask && (
+          <div
+            className={cn(
+              "flex flex-col gap-2.5 rounded-md border p-3.5 text-xs",
+              pkgTask.status === "completed"
+                ? "border-emerald-500/30 bg-emerald-500/5"
+                : pkgTask.status === "failed"
+                  ? "border-rose-500/30 bg-rose-500/10"
+                  : pkgTask.status === "cancelled"
+                    ? "border-amber-500/30 bg-amber-500/10"
+                    : "border-sky-500/30 bg-sky-500/5"
+            )}
+          >
+            {pkgTask.status === "running" && pkgProgress && (
+              <>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <StudioBadge tone="sky" label={getPhaseLabel(pkgProgress.phase)} />
+                    <span className="font-mono-tech text-[#FAFAFA]">
+                      {pkgProgress.processed.toLocaleString()} /{" "}
+                      {pkgProgress.total.toLocaleString()} ({pkgPct}%)
+                    </span>
+                    {pkgProgress.current_job_theme && (
+                      <span className="truncate text-[#A3A3A3]">
+                        #{pkgProgress.current_job_id} {pkgProgress.current_job_theme}
+                      </span>
+                    )}
+                  </div>
+                  <StudioButton
+                    variant="secondary"
+                    loading={pkgCancelling}
+                    disabled={pkgTask.cancel_requested}
+                    onClick={handleCancelPackage}
+                    icon={<X size={12} />}
+                    className="h-7 px-2.5 text-[11px]"
+                  >
+                    {pkgTask.cancel_requested ? "Đang hủy..." : "Hủy"}
+                  </StudioButton>
+                </div>
+                <div className="h-2 w-full overflow-hidden rounded-full bg-[#222222]">
+                  <div
+                    className="h-full bg-sky-400 transition-all duration-200"
+                    style={{ width: `${pkgPct}%` }}
+                  />
+                </div>
+                <div className="flex flex-wrap gap-3 text-[11px] text-[#A3A3A3]">
+                  <span>Đã đóng gói: {pkgProgress.packaged}</span>
+                  <span>Đã lọc: {pkgProgress.filtered}</span>
+                  <span>Ghi đè: {pkgProgress.overwritten}</span>
+                  {pkgProgress.failed > 0 && (
+                    <span className="text-rose-300">Lỗi: {pkgProgress.failed}</span>
+                  )}
+                </div>
+              </>
+            )}
+
+            {pkgTask.status === "completed" && pkgTask.result && (
+              <>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <StudioBadge tone="emerald" label="Hoàn tất" />
+                    <span className="font-medium text-[#FAFAFA]">
+                      {pkgTask.result.output_name}
+                    </span>
+                    <span className="font-mono-tech text-[11px] text-[#A3A3A3]">
+                      {formatBytes(pkgTask.result.file_size)}
+                    </span>
+                    <span className="text-[11px] text-[#8A8A8A]">
+                      {pkgTask.result.elapsed_sec.toFixed(1)}s
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <StudioButton
+                      variant="secondary"
+                      onClick={handleOpenPackageFolder}
+                      icon={<FolderOpen size={13} />}
+                      className="h-8 px-2.5 text-xs"
+                    >
+                      Mở trong Finder
+                    </StudioButton>
+                    {pkgTask.result.output_mode === "zip" && (
+                      <a
+                        href={getBatchPackageDownloadUrl(pkgTask.task_id)}
+                        download={pkgTask.result.output_name}
+                        className="inline-flex h-8 items-center gap-1.5 rounded-md border border-emerald-500/40 bg-emerald-500/15 px-3 text-xs font-medium text-emerald-200 transition hover:bg-emerald-500/25"
+                      >
+                        <DownloadSimple size={13} weight="bold" />
+                        Tải file .zip
+                      </a>
+                    )}
+                  </div>
+                </div>
+                <div className="flex flex-wrap gap-3 text-[11px] text-[#A3A3A3]">
+                  <span>
+                    Ảnh đóng gói:{" "}
+                    <strong className="text-[#FAFAFA]">
+                      {pkgTask.result.packaged_images.toLocaleString()}
+                    </strong>
+                  </span>
+                  <span>
+                    Dòng CSV:{" "}
+                    <strong className="text-[#FAFAFA]">
+                      {pkgTask.result.csv_rows.toLocaleString()}
+                    </strong>{" "}
+                    ({pkgTask.result.include_prompt_csv ? "8 cột" : "7 cột"})
+                  </span>
+                  {pkgTask.result.filtered_images > 0 && (
+                    <span>
+                      Đã lọc: {pkgTask.result.filtered_images} ({pkgTask.result.realism_preset} ·{" "}
+                      {pkgTask.result.realism_strength}x)
+                    </span>
+                  )}
+                  {pkgTask.result.overwritten_images > 0 && (
+                    <span className="text-amber-300">
+                      Đã ghi đè gốc: {pkgTask.result.overwritten_images}
+                    </span>
+                  )}
+                  {pkgTask.result.failed_images > 0 && (
+                    <span className="text-rose-300">
+                      Lỗi: {pkgTask.result.failed_images}
+                    </span>
+                  )}
+                </div>
+                <div className="truncate font-mono-tech text-[11px] text-[#737373]" title={pkgTask.result.output_path}>
+                  {pkgTask.result.output_path}
+                </div>
+              </>
+            )}
+
+            {pkgTask.status === "cancelled" && (
+              <div className="flex items-center gap-2 text-amber-200">
+                <StudioBadge tone="amber" label="Đã hủy" />
+                <span>Đã dọn sạch file tạm và hủy tiến trình đóng gói.</span>
+              </div>
+            )}
+
+            {pkgTask.status === "failed" && (
+              <div className="flex items-center gap-2 text-rose-200">
+                <StudioBadge tone="rose" label="Thất bại" />
+                <span>{pkgTask.error || "Có lỗi xảy ra khi đóng gói."}</span>
+              </div>
+            )}
+          </div>
+        )}
+      </section>
     </div>
   )
 }

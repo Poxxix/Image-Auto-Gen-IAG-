@@ -1,4 +1,6 @@
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import csv
+from datetime import datetime
 from io import BytesIO, StringIO
 import os
 from pathlib import Path
@@ -9,7 +11,7 @@ import subprocess
 import tempfile
 import threading
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 import zipfile
 from PIL import Image
 
@@ -27,7 +29,10 @@ from config import (
 )
 from database.db_manager import db, slugify_theme
 from modules.app_logging import logger
-from modules.realism_finisher import apply_natural_realism_finish_bytes
+from modules.realism_finisher import (
+    apply_natural_realism_finish_bytes,
+    normalize_realism_finish_preset,
+)
 from modules.reference_sources.image_utils import inspect_image_bytes
 
 CSV_FILENAME = "pin-import.csv"
@@ -907,3 +912,476 @@ def relocate_job_export_dir(job_id: int, new_root_dir: str) -> Dict[str, Any]:
     updated_job = db.update_job(job_id, export_dir=str(new_dir))
     sync_job_manifest(job_id, job=updated_job)
     return updated_job or db.get_job(job_id)  # type: ignore
+
+
+def open_path_in_os(target_path: Path) -> Dict[str, Any]:
+    """Opens a folder or reveals a file in the host OS file manager."""
+    resolved = Path(target_path).expanduser().resolve()
+    if not resolved.exists():
+        raise ValueError(f"Path does not exist: {resolved}")
+
+    sys_name = platform.system().lower()
+    if sys_name == "darwin":
+        cmd = ["open", "-R", str(resolved)] if resolved.is_file() else ["open", str(resolved)]
+    elif sys_name == "windows":
+        cmd = [f"explorer", f"/select,{resolved}"] if resolved.is_file() else ["explorer", str(resolved)]
+    else:
+        cmd = ["xdg-open", str(resolved.parent if resolved.is_file() else resolved)]
+    subprocess.Popen(cmd)
+    return {"opened": True, "path": str(resolved)}
+
+
+def _resolve_writable_output_root(output_root_dir: Optional[str]) -> Path:
+    raw_root = str(output_root_dir or "").strip()
+    if not raw_root:
+        try:
+            raw_root = str(db.get_settings(include_secrets=False).get("export_root_dir") or "").strip()
+        except Exception:
+            raw_root = ""
+    candidate = Path(raw_root).expanduser() if raw_root else EXPORTS_DIR
+    try:
+        candidate.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=str(candidate), prefix=".probe_", delete=True):
+            pass
+        return candidate.resolve()
+    except (PermissionError, OSError) as exc:
+        logger.warning(
+            "Batch export root '%s' is not writable (%s); falling back to '%s'.",
+            candidate,
+            exc,
+            EXPORTS_DIR,
+        )
+        EXPORTS_DIR.mkdir(parents=True, exist_ok=True)
+        return EXPORTS_DIR.resolve()
+
+
+def _sanitize_bundle_stem(raw_name: Optional[str], fallback: str) -> str:
+    txt = str(raw_name or "").strip()
+    if not txt:
+        return fallback
+    txt = txt.replace("\\", "/").split("/")[-1]
+    if txt.lower().endswith(".zip"):
+        txt = txt[:-4]
+    txt = txt.replace("..", "-")
+    txt = re.sub(r"[^A-Za-z0-9._-]+", "-", txt)
+    txt = re.sub(r"-{2,}", "-", txt).strip(".-_ ")
+    if not txt:
+        return fallback
+    return txt[:120]
+
+
+def run_batch_filter_and_package(
+    job_ids: List[int],
+    realism_preset: str = "off",
+    realism_strength: float = 1.0,
+    overwrite_originals: bool = False,
+    output_mode: str = "zip",
+    bundle_name: Optional[str] = None,
+    output_root_dir: Optional[str] = None,
+    include_prompt_csv: Optional[bool] = None,
+    max_workers: int = 4,
+    cancel_event: Optional[threading.Event] = None,
+    progress_cb: Optional[Callable[[Dict[str, Any]], None]] = None,
+) -> Dict[str, Any]:
+    """
+    Batch-applies an anti-AI realism filter (optional) and packages images from multiple
+    jobs into ONE flat bundle (`.zip` with ZIP64/`ZIP_STORED` OR uncompressed folder) with
+    a single unified `pin-import.csv` whose `File name` entries match 1:1.
+
+    - `realism_preset == "off"`: fast zero-decode copy/pack directly into ZIP or folder.
+    - `overwrite_originals == False` (default): non-destructive filter-into-package only.
+    - `overwrite_originals == True` (when preset != "off"): updates originals on disk and
+      refreshes `width`/`height`/`file_size`/`md5`/`dhash` in SQLite.
+    """
+    t0 = time.time()
+    eff_preset = normalize_realism_finish_preset(realism_preset, default="off")
+    eff_strength = round(max(0.25, min(1.8, float(realism_strength))), 2)
+    eff_mode = str(output_mode or "zip").strip().lower()
+    if eff_mode not in ("zip", "folder"):
+        raise ValueError(f"Unsupported output_mode '{output_mode}'. Expected 'zip' or 'folder'.")
+    eff_overwrite = bool(overwrite_originals) and (eff_preset != "off")
+
+    seen_jids: set[int] = set()
+    valid_jobs: List[Dict[str, Any]] = []
+    for raw_jid in job_ids or []:
+        try:
+            jid = int(raw_jid)
+        except (TypeError, ValueError):
+            continue
+        if jid in seen_jids:
+            continue
+        seen_jids.add(jid)
+        job = db.get_job(jid)
+        if job:
+            valid_jobs.append(job)
+
+    if not valid_jobs:
+        raise ValueError("Không tìm thấy job hợp lệ nào trong danh sách đã chọn.")
+
+    if include_prompt_csv is not None:
+        eff_include_prompt = bool(include_prompt_csv)
+    else:
+        eff_include_prompt = any(should_job_include_prompt_csv(j) for j in valid_jobs)
+
+    def _emit(payload: Dict[str, Any]) -> None:
+        if progress_cb is not None:
+            try:
+                progress_cb(payload)
+            except Exception:
+                pass
+
+    _emit(
+        {
+            "phase": "scanning",
+            "processed": 0,
+            "total": 0,
+            "packaged": 0,
+            "filtered": 0,
+            "overwritten": 0,
+            "failed": 0,
+            "current_job_id": None,
+            "current_job_theme": "",
+            "current_file": "",
+        }
+    )
+
+    items: List[Dict[str, Any]] = []
+    used_names_lower: set[str] = set()
+    order_idx = 0
+
+    for job in valid_jobs:
+        jid = int(job["id"])
+        export_dir = Path(str(job.get("export_dir") or ""))
+        gens = sorted(
+            job.get("generations") or [],
+            key=lambda g: int(g.get("index_num") or 0),
+        )
+        for gen in gens:
+            if not _generation_has_saved_image(export_dir, gen):
+                continue
+            img_path_str = str(gen.get("image_path") or "").strip()
+            src_path = Path(img_path_str) if img_path_str and Path(img_path_str).exists() else (export_dir / str(gen.get("image_file") or ""))
+            if not src_path.is_file():
+                continue
+
+            raw_fname = Path(str(gen.get("image_file") or src_path.name)).name
+            unique_name = raw_fname
+            if unique_name.lower() in used_names_lower:
+                p_name = Path(raw_fname)
+                stem_base = p_name.stem
+                suffix = p_name.suffix
+                cand = f"{stem_base}-j{jid}{suffix}"
+                k = 2
+                while cand.lower() in used_names_lower:
+                    cand = f"{stem_base}-j{jid}-{k}{suffix}"
+                    k += 1
+                unique_name = cand
+            used_names_lower.add(unique_name.lower())
+
+            csv_row = build_generation_csv_row(job, gen, include_prompt=eff_include_prompt)
+            csv_row[0] = unique_name
+
+            items.append(
+                {
+                    "order": order_idx,
+                    "job_id": jid,
+                    "job_theme": str(job.get("theme") or f"Job #{jid}"),
+                    "gen_id": int(gen["id"]),
+                    "index_num": int(gen.get("index_num") or 0),
+                    "src_path": src_path,
+                    "unique_name": unique_name,
+                    "csv_row": csv_row,
+                }
+            )
+            order_idx += 1
+
+    total = len(items)
+    if total == 0:
+        raise ValueError("Không tìm thấy ảnh hợp lệ nào trong các job đã chọn.")
+
+    out_root = _resolve_writable_output_root(output_root_dir)
+    ts = datetime.now().strftime("%Y-%m-%d_%H%M%S")
+    cats = {str(j.get("category") or "").strip() for j in valid_jobs if str(j.get("category") or "").strip()}
+    cat_slug = slugify_theme(next(iter(cats)), max_len=24) if len(cats) == 1 else "batch"
+    auto_stem = f"yolo-batch-{ts}-{cat_slug}-{len(valid_jobs)}jobs"
+    base_stem = _sanitize_bundle_stem(bundle_name, fallback=auto_stem)
+
+    bundle_stem = base_stem
+    collision_idx = 2
+    while True:
+        cand_path = (out_root / f"{bundle_stem}.zip") if eff_mode == "zip" else (out_root / bundle_stem)
+        if not cand_path.exists():
+            final_path = cand_path
+            break
+        bundle_stem = f"{base_stem}-{collision_idx}"
+        collision_idx += 1
+
+    tid = threading.get_ident()
+    tmp_zip_path: Optional[Path] = None
+    staging_dir: Optional[Path] = None
+    zf: Optional[zipfile.ZipFile] = None
+
+    processed = 0
+    packaged = 0
+    filtered = 0
+    overwritten = 0
+    failed = 0
+    total_written_bytes = 0
+    errors: List[str] = []
+    succeeded_rows_ordered: List[tuple[int, List[str]]] = []
+    modified_job_counts: Dict[int, int] = {}
+
+    def _cleanup_staging() -> None:
+        nonlocal zf
+        if zf is not None:
+            try:
+                zf.close()
+            except Exception:
+                pass
+            zf = None
+        if tmp_zip_path is not None and tmp_zip_path.exists():
+            try:
+                tmp_zip_path.unlink(missing_ok=True)
+            except Exception:
+                pass
+        if staging_dir is not None and staging_dir.exists():
+            shutil.rmtree(staging_dir, ignore_errors=True)
+
+    def _cancelled_result() -> Dict[str, Any]:
+        _cleanup_staging()
+        elapsed = round(time.time() - t0, 2)
+        return {
+            "status": "cancelled",
+            "output_mode": eff_mode,
+            "output_path": "",
+            "output_name": "",
+            "output_dir": str(out_root),
+            "file_size": 0,
+            "total_jobs": len(valid_jobs),
+            "total_images": total,
+            "packaged_images": packaged,
+            "filtered_images": filtered,
+            "overwritten_images": overwritten,
+            "failed_images": failed,
+            "csv_rows": 0,
+            "include_prompt_csv": eff_include_prompt,
+            "realism_preset": eff_preset,
+            "realism_strength": eff_strength,
+            "overwrite_originals": eff_overwrite,
+            "elapsed_sec": elapsed,
+            "errors": errors[:50],
+        }
+
+    def _progress_snapshot(phase: str, item: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        return {
+            "phase": phase,
+            "processed": processed,
+            "total": total,
+            "packaged": packaged,
+            "filtered": filtered,
+            "overwritten": overwritten,
+            "failed": failed,
+            "current_job_id": item["job_id"] if item else None,
+            "current_job_theme": item["job_theme"] if item else "",
+            "current_file": item["unique_name"] if item else "",
+        }
+
+    try:
+        if eff_mode == "zip":
+            tmp_zip_path = out_root / f".{bundle_stem}.{tid}.tmp.zip"
+            zf = zipfile.ZipFile(
+                tmp_zip_path,
+                "w",
+                compression=zipfile.ZIP_STORED,
+                allowZip64=True,
+            )
+        else:
+            staging_dir = out_root / f".{bundle_stem}.{tid}.staging"
+            staging_dir.mkdir(parents=True, exist_ok=True)
+
+        phase_name = "packaging" if eff_preset == "off" else "filtering"
+        _emit(_progress_snapshot(phase_name, items[0]))
+
+        if eff_preset == "off":
+            for item in items:
+                if cancel_event is not None and cancel_event.is_set():
+                    return _cancelled_result()
+                src_path: Path = item["src_path"]
+                unique_name: str = item["unique_name"]
+                try:
+                    if zf is not None:
+                        zf.write(src_path, arcname=f"{bundle_stem}/{unique_name}")
+                    elif staging_dir is not None:
+                        shutil.copy2(src_path, staging_dir / unique_name)
+                    total_written_bytes += src_path.stat().st_size
+                    succeeded_rows_ordered.append((item["order"], item["csv_row"]))
+                    packaged += 1
+                except Exception as exc:
+                    failed += 1
+                    if len(errors) < 50:
+                        errors.append(f"#{item['job_id']} {unique_name}: {exc}")
+                processed += 1
+                if processed == 1 or processed == total or (processed % 5 == 0):
+                    _emit(_progress_snapshot(phase_name, item))
+        else:
+            workers = max(1, min(6, int(max_workers or 4)))
+            max_in_flight = workers * 3
+
+            def _filter_one(it: Dict[str, Any]) -> tuple[Dict[str, Any], bytes, Optional[Dict[str, Any]]]:
+                raw_bytes = it["src_path"].read_bytes()
+                out_bytes = apply_natural_realism_finish_bytes(
+                    raw_bytes,
+                    strength=eff_strength,
+                    seed=int(it["job_id"]) * 997 + int(it["index_num"]),
+                    target_format=None,
+                    de_mush=False,
+                    preset=eff_preset,
+                )
+                info = inspect_image_bytes(out_bytes) if eff_overwrite else None
+                return it, out_bytes, info
+
+            item_iter = iter(items)
+            exhausted = False
+            cancelled = False
+
+            with ThreadPoolExecutor(max_workers=workers) as executor:
+                in_flight: Dict[Any, Dict[str, Any]] = {}
+
+                while not exhausted and len(in_flight) < max_in_flight:
+                    if cancel_event is not None and cancel_event.is_set():
+                        cancelled = True
+                        break
+                    try:
+                        nxt = next(item_iter)
+                    except StopIteration:
+                        exhausted = True
+                        break
+                    fut = executor.submit(_filter_one, nxt)
+                    in_flight[fut] = nxt
+
+                while in_flight:
+                    done_set, _ = wait(in_flight.keys(), return_when=FIRST_COMPLETED)
+                    for fut in done_set:
+                        it = in_flight.pop(fut)
+                        if cancel_event is not None and cancel_event.is_set():
+                            cancelled = True
+                            continue
+                        try:
+                            res_item, out_bytes, info = fut.result()
+                            unique_name = res_item["unique_name"]
+                            src_path = res_item["src_path"]
+
+                            if zf is not None:
+                                zf.writestr(f"{bundle_stem}/{unique_name}", out_bytes)
+                            elif staging_dir is not None:
+                                _atomic_write_bytes(staging_dir / unique_name, out_bytes)
+                            total_written_bytes += len(out_bytes)
+
+                            if eff_overwrite:
+                                _atomic_write_bytes(src_path, out_bytes)
+                                db_updates: Dict[str, Any] = {}
+                                if info:
+                                    for key in ("width", "height", "file_size", "md5", "dhash"):
+                                        if key in info:
+                                            db_updates[key] = info[key]
+                                if db_updates:
+                                    db.update_generation(int(res_item["gen_id"]), **db_updates)
+                                overwritten += 1
+                                jid = int(res_item["job_id"])
+                                modified_job_counts[jid] = modified_job_counts.get(jid, 0) + 1
+
+                            succeeded_rows_ordered.append((res_item["order"], res_item["csv_row"]))
+                            packaged += 1
+                            filtered += 1
+                            del out_bytes
+                        except Exception as exc:
+                            failed += 1
+                            if len(errors) < 50:
+                                errors.append(f"#{it['job_id']} {it['unique_name']}: {exc}")
+                        processed += 1
+                        _emit(_progress_snapshot(phase_name, it))
+
+                    if cancelled or (cancel_event is not None and cancel_event.is_set()):
+                        cancelled = True
+                        continue
+
+                    while not exhausted and len(in_flight) < max_in_flight:
+                        if cancel_event is not None and cancel_event.is_set():
+                            cancelled = True
+                            break
+                        try:
+                            nxt = next(item_iter)
+                        except StopIteration:
+                            exhausted = True
+                            break
+                        fut = executor.submit(_filter_one, nxt)
+                        in_flight[fut] = nxt
+
+            if cancelled:
+                return _cancelled_result()
+
+        if cancel_event is not None and cancel_event.is_set():
+            return _cancelled_result()
+
+        _emit(_progress_snapshot("finalizing"))
+
+        succeeded_rows_ordered.sort(key=lambda pair: pair[0])
+        buf = StringIO()
+        writer = csv.writer(buf, quoting=csv.QUOTE_MINIMAL, lineterminator="\r\n")
+        writer.writerow(CSV_HEADERS if eff_include_prompt else CSV_HEADERS_NO_PROMPT)
+        for _, row in succeeded_rows_ordered:
+            writer.writerow(row)
+        csv_bytes = buf.getvalue().encode("utf-8")
+
+        if zf is not None and tmp_zip_path is not None:
+            zf.writestr(f"{bundle_stem}/{CSV_FILENAME}", csv_bytes)
+            zf.close()
+            zf = None
+            _safe_replace(tmp_zip_path, final_path)
+            tmp_zip_path = None
+            final_size = final_path.stat().st_size
+        elif staging_dir is not None:
+            _atomic_write_bytes(staging_dir / CSV_FILENAME, csv_bytes)
+            os.replace(staging_dir, final_path)
+            staging_dir = None
+            final_size = total_written_bytes + len(csv_bytes)
+        else:
+            final_size = 0
+
+        if eff_overwrite and modified_job_counts:
+            for jid, cnt in modified_job_counts.items():
+                try:
+                    db.log_activity(
+                        f"Batch filter overwritten {cnt} images ({eff_preset} · {eff_strength:.2f}x).",
+                        level="INFO",
+                        stage="EXPORT",
+                        job_id=jid,
+                    )
+                except Exception:
+                    pass
+
+        elapsed = round(time.time() - t0, 2)
+        return {
+            "status": "completed",
+            "output_mode": eff_mode,
+            "output_path": str(final_path),
+            "output_name": final_path.name,
+            "output_dir": str(out_root),
+            "file_size": int(final_size),
+            "total_jobs": len(valid_jobs),
+            "total_images": total,
+            "packaged_images": packaged,
+            "filtered_images": filtered,
+            "overwritten_images": overwritten,
+            "failed_images": failed,
+            "csv_rows": len(succeeded_rows_ordered),
+            "include_prompt_csv": eff_include_prompt,
+            "realism_preset": eff_preset,
+            "realism_strength": eff_strength,
+            "overwrite_originals": eff_overwrite,
+            "elapsed_sec": elapsed,
+            "errors": errors[:50],
+        }
+    except Exception:
+        _cleanup_staging()
+        raise
